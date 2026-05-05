@@ -14,6 +14,17 @@ DD4X is a modular file manager built in Rust.
 - Keep UI logic (TUI) separate from storage logic (Core).
 - Use `tokio` for all asynchronous operations.
 
+#### Implementing a New StorageBackend
+To add a new storage type (e.g., S3, Google Drive):
+1.  **Implement the Trait**: Create a new struct in `src/core/` and implement `StorageBackend`.
+    - `list_directory`: Return file metadata for a given path.
+    - `get_metadata`: Return metadata for a single file/directory.
+    - `calculate_hash`: Provide a unique hash (BLAKE3 for local, or backend-provided hashes like SHA1 for OneDrive).
+    - `read_file`: Return the raw bytes of a file.
+    - `delete_file`: Permanently remove a file.
+2.  **Add Configuration**: Update `src/core/config.rs` to include settings for the new backend.
+3.  **Update Factory**: Ensure the TUI can instantiate the new backend based on the current path or configuration.
+
 ### Testing Standards
 - Follow TDD: Write tests before implementation.
 - Target 80%+ coverage using `cargo-tarpaulin`.

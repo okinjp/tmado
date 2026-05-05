@@ -1,6 +1,7 @@
 pub mod local;
 pub mod cache;
 pub mod onedrive;
+pub mod rclone;
 pub mod config;
 pub mod terminal;
 

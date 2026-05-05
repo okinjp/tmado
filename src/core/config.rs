@@ -17,9 +17,57 @@ pub struct Config {
     pub duplicate_preview: bool,
     #[serde(default)]
     pub editor_command: Option<String>,
+    #[serde(default)]
+    pub storage: StorageConfig,
     #[serde(default = "default_actions")]
     pub actions: Vec<ActionConfig>,
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct StorageConfig {
+    #[serde(default)]
+    pub local: LocalConfig,
+    #[serde(default)]
+    pub onedrive: OneDriveConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LocalConfig {
+    #[serde(default = "default_local_path")]
+    pub default_path: PathBuf,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self { default_path: default_local_path() }
+    }
+}
+
+fn default_local_path() -> PathBuf { PathBuf::from(".") }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct OneDriveConfig {
+    #[serde(default = "default_onedrive_client_id")]
+    pub client_id: String,
+    #[serde(default = "default_onedrive_tenant_id")]
+    pub tenant_id: String,
+    #[serde(default = "default_onedrive_redirect_uri")]
+    pub redirect_uri: String,
+}
+
+impl Default for OneDriveConfig {
+    fn default() -> Self {
+        Self {
+            client_id: default_onedrive_client_id(),
+            tenant_id: default_onedrive_tenant_id(),
+            redirect_uri: default_onedrive_redirect_uri(),
+        }
+    }
+}
+
+fn default_onedrive_client_id() -> String { "common".to_string() } // Placeholder
+fn default_onedrive_tenant_id() -> String { "common".to_string() }
+fn default_onedrive_redirect_uri() -> String { "http://localhost:8080".to_string() }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ActionConfig {
@@ -59,6 +107,7 @@ impl Default for Config {
             show_current: true,
             duplicate_preview: true,
             editor_command: None,
+            storage: StorageConfig::default(),
             actions: default_actions(),
         }
     }
