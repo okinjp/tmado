@@ -1,0 +1,78 @@
+use anyhow::Result;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use vt100::Parser;
+
+pub struct TerminalSession {
+    pub pty_master: Box<dyn MasterPty + Send>,
+    pub parser: Arc<Mutex<Parser>>,
+    pub writer: Box<dyn Write + Send>,
+    pub child: Box<dyn Child + Send + Sync>,
+}
+
+impl TerminalSession {
+    pub fn new(command: &str, cwd: &std::path::Path, rows: u16, cols: u16) -> Result<Self> {
+        let pty_system = native_pty_system();
+        let pty_pair = pty_system.openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", command]);
+        cmd.cwd(cwd);
+        
+        let child = pty_pair.slave.spawn_command(cmd)?;
+        let writer = pty_pair.master.take_writer()?;
+        
+        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 1000)));
+        let parser_clone = Arc::clone(&parser);
+        let mut reader = pty_pair.master.try_clone_reader()?;
+
+        thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buffer) {
+                if n == 0 { break; }
+                let mut parser = parser_clone.lock().unwrap();
+                parser.process(&buffer[..n]);
+            }
+        });
+
+        Ok(Self {
+            pty_master: pty_pair.master,
+            parser,
+            writer,
+            child,
+        })
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        self.pty_master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        let mut parser = self.parser.lock().unwrap();
+        parser.set_size(rows, cols);
+        Ok(())
+    }
+
+    pub fn send_input(&mut self, input: &[u8]) -> Result<()> {
+        self.writer.write_all(input)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+}

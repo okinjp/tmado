@@ -1,0 +1,60 @@
+# --- Rust Standard ---
+/target
+# Cargo.lock is tracked for applications
+
+# --- Project Specific ---
+.env
+dd4x.toml
+*.db
+*.db-journal
+*.log
+
+# --- IDEs & Editors ---
+# VS Code
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+
+# IntelliJ IDEA
+.idea/
+*.iml
+
+# Vim / Neovim
+.*.swp
+.*.swo
+.netrwhist
+undo/
+tags
+Session.vim
+
+# --- OS Specific ---
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# Windows
+$RECYCLE.BIN/
+Desktop.ini
+
+# --- Build Tools & Others ---
+Cargo.toml.orig
+*.rs.bk
+debug/
+release/

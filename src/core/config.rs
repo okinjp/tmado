@@ -1,0 +1,86 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Config {
+    #[serde(default = "default_confirm_quit")]
+    pub confirm_quit: bool,
+    #[serde(default = "default_preview_max_size")]
+    pub preview_max_size: u64,
+    #[serde(default = "default_theme_color")]
+    pub theme_color: String,
+    #[serde(default = "default_show_dotdot")]
+    pub show_dotdot: bool,
+    #[serde(default = "default_show_current")]
+    pub show_current: bool,
+    #[serde(default = "default_duplicate_preview")]
+    pub duplicate_preview: bool,
+    #[serde(default)]
+    pub editor_command: Option<String>,
+    #[serde(default = "default_actions")]
+    pub actions: Vec<ActionConfig>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ActionConfig {
+    pub name: String,
+    pub command: String,
+    pub shortcut: Option<char>,
+    #[serde(default = "default_action_confirm")]
+    pub confirm: bool,
+}
+
+fn default_action_confirm() -> bool { false }
+
+fn default_confirm_quit() -> bool { true }
+fn default_preview_max_size() -> u64 { 1_048_576 } // 1MB
+fn default_theme_color() -> String { "Yellow".to_string() }
+fn default_show_dotdot() -> bool { true }
+fn default_show_current() -> bool { true }
+fn default_duplicate_preview() -> bool { true }
+
+fn default_actions() -> Vec<ActionConfig> {
+    vec![
+        ActionConfig { name: "Copy (cp)".to_string(), command: "cp -r {0} {1:destination}".to_string(), shortcut: Some('c'), confirm: true },
+        ActionConfig { name: "Move (mv)".to_string(), command: "mv {0} {1:destination}".to_string(), shortcut: Some('m'), confirm: true },
+        ActionConfig { name: "Remove (rm)".to_string(), command: "rm -rf {0}".to_string(), shortcut: Some('x'), confirm: true },
+        ActionConfig { name: "Chmod".to_string(), command: "chmod {1:mode} {0}".to_string(), shortcut: None, confirm: true },
+        ActionConfig { name: "Chown".to_string(), command: "chown {1:owner} {0}".to_string(), shortcut: None, confirm: true },
+    ]
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            confirm_quit: true,
+            preview_max_size: 1_048_576,
+            theme_color: "Yellow".to_string(),
+            show_dotdot: true,
+            show_current: true,
+            duplicate_preview: true,
+            editor_command: None,
+            actions: default_actions(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: Option<PathBuf>) -> Self {
+        if let Some(config_path) = path {
+            if let Ok(content) = std::fs::read_to_string(config_path) {
+                if let Ok(config) = toml::from_str(&content) {
+                    return config;
+                }
+            }
+        }
+        
+        let local_path = PathBuf::from("dd4x.toml");
+        if let Ok(content) = std::fs::read_to_string(local_path) {
+            if let Ok(config) = toml::from_str(&content) {
+                return config;
+            }
+        }
+        
+        Self::default()
+    }
+}

@@ -1,0 +1,51 @@
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use std::path::PathBuf;
+use chrono::{DateTime, Utc};
+use std::sync::{Arc, Mutex};
+
+pub struct Cache {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Cache {
+    pub fn new(db_path: &PathBuf) -> Result<Self> {
+        let conn = Connection::open(db_path)?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS file_metadata (
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                modified TEXT,
+                hash TEXT
+            )",
+            [],
+        )?;
+        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    pub fn update_hash(&self, path: &PathBuf, size: u64, modified: Option<DateTime<Utc>>, hash: &str) -> Result<()> {
+        let modified_str = modified.map(|m| m.to_rfc3339());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO file_metadata (path, size, modified, hash)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![path.to_string_lossy(), size, modified_str, hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_hash(&self, path: &PathBuf, size: u64, modified: Option<DateTime<Utc>>) -> Result<Option<String>> {
+        let modified_str = modified.map(|m| m.to_rfc3339());
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT hash FROM file_metadata WHERE path = ?1 AND size = ?2 AND modified = ?3",
+        )?;
+        let mut rows = stmt.query(params![path.to_string_lossy(), size, modified_str])?;
+
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+}

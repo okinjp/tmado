@@ -1,0 +1,23 @@
+# Sample Configuration for DD4X
+
+[general]
+# Theme options: "dark" or "light"
+theme = "dark"
+
+[cache]
+# Path to the SQLite cache database
+path = "dd4x_cache.db"
+
+[storage.local]
+# Root directory for local explorer
+root = "."
+
+[storage.onedrive]
+# Your Azure AD Application Client ID
+client_id = "00000000-0000-0000-0000-000000000000"
+# Scopes required for file access
+scopes = ["Files.Read", "Files.ReadWrite", "User.Read"]
+
+[preview]
+# Maximum file size (in bytes) to attempt text preview
+max_size = 1048576 # 1MB
