@@ -10,8 +10,11 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::{io, path::PathBuf, sync::Arc, collections::{HashSet, HashMap}};
+use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}};
 use anyhow::Result;
+use syntect::parsing::SyntaxSet;
+use syntect::highlighting::ThemeSet;
+use ratatui_image::picker::Picker;
 use crate::core::{StorageBackend, local::LocalBackend, FileMetadata, ProgressUpdate, DuplicateDetector, SearchEngine, TaskData, ActionRunner, config::{Config, ActionConfig}, terminal::TerminalSession};
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +26,7 @@ pub struct App {
     pub list_state: ListState,
     pub path_list_state: ListState,
     pub action_menu_state: ListState,
-    pub backend: Arc<LocalBackend>,
+    pub backend: Arc<dyn StorageBackend>,
     pub preview_content: String,
     pub preview_scroll: u16,
     pub duplicate_detector: Arc<DuplicateDetector>,
@@ -42,6 +45,9 @@ pub struct App {
     pub cancel_token: Option<CancellationToken>,
     pub tasks: Vec<TaskRecord>,
     pub config: Config,
+    pub syntax_set: SyntaxSet,
+    pub theme_set: ThemeSet,
+    pub picker: Option<ratatui_image::picker::Picker>,
     pub waiting_to_quit: bool,
     pub marked_paths: HashSet<PathBuf>,
     pub selected_paths: HashSet<PathBuf>,
@@ -50,6 +56,7 @@ pub struct App {
     pub action_menu_open: bool,
     pub active_terminal: Option<PathBuf>, // Key to terminals map
     pub terminals: HashMap<PathBuf, TerminalSession>,
+    pub preview_image: Option<ratatui_image::protocol::Protocol>,
     pub esc_timer: Option<std::time::Instant>,
     pub ctrl_a_active: bool,
     pub pending_action: Option<ActionConfig>,
@@ -111,20 +118,42 @@ pub enum SortBy {
 impl App {
     pub async fn new(path: PathBuf, db_path: PathBuf, config_path: Option<PathBuf>, skip_confirm: bool) -> Result<Self> {
         log::debug!("App::new called with path: {:?}", path);
-        let path = crate::core::expand_path(&path);
-        let backend = Arc::new(LocalBackend);
-        let cache = crate::core::cache::Cache::new(&db_path)?;
-        let mut config = Config::load(config_path);
-        if skip_confirm { config.confirm_quit = false; }
-        let start_path = if path.exists() { 
-            let p = std::fs::canonicalize(path)?;
-            log::debug!("Canonicalized start path: {:?}", p);
-            p
-        } else { 
-            let p = std::fs::canonicalize(std::env::current_dir()?)?;
-            log::debug!("Using current dir as start path: {:?}", p);
-            p
+        let path_str = path.to_string_lossy();
+        let config = Config::load(config_path);
+        
+        let (backend, start_path): (Arc<dyn StorageBackend>, PathBuf) = if path_str.starts_with("od://") {
+            let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
+            let token_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"));
+            let token_data = if token_path.exists() {
+                let content = std::fs::read_to_string(&token_path)?;
+                serde_json::from_str(&content)?
+            } else {
+                anyhow::bail!("OneDrive not authenticated. Run authentication first.")
+            };
+            let auth_client = crate::core::onedrive::auth::create_client(
+                &config.storage.onedrive.client_id,
+                &config.storage.onedrive.tenant_id,
+                &config.storage.onedrive.redirect_uri
+            );
+            (Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path))), relative_path)
+        } else if path_str.starts_with("rc://") {
+            let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();
+            let remote = parts[0].to_string();
+            let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
+            (Arc::new(crate::core::rclone::RcloneBackend::new(remote)), relative_path)
+        } else {
+            let path = crate::core::expand_path(&path);
+            let start_path = if path.exists() { 
+                std::fs::canonicalize(path)?
+            } else { 
+                std::fs::canonicalize(std::env::current_dir()?)?
+            };
+            (Arc::new(LocalBackend), start_path)
         };
+
+        let cache = crate::core::cache::Cache::new(&db_path)?;
+        let mut final_config = config;
+        if skip_confirm { final_config.confirm_quit = false; }
         
         let mut app = Self {
             current_dir: start_path.clone(),
@@ -152,7 +181,10 @@ impl App {
             error_message: None,
             cancel_token: None,
             tasks: Vec::new(),
-            config,
+            config: final_config,
+            syntax_set: SyntaxSet::load_defaults_newlines(),
+            theme_set: ThemeSet::load_defaults(),
+            picker: Picker::from_query_stdio().ok(),
             waiting_to_quit: false,
             marked_paths: HashSet::new(),
             selected_paths: HashSet::new(),
@@ -161,6 +193,7 @@ impl App {
             action_menu_open: false,
             active_terminal: None,
             terminals: HashMap::new(),
+            preview_image: None,
             esc_timer: None,
             ctrl_a_active: false,
             pending_action: None,
@@ -176,6 +209,91 @@ impl App {
         if !self.config.confirm_quit { return true; }
         let is_first_screen = self.view_mode == ViewMode::Explorer && self.current_dir == self.start_dir;
         if is_first_screen { true } else { self.waiting_to_quit = true; false }
+    }
+
+    pub async fn navigate_to(&mut self, path_str: &str) -> Result<()> {
+        log::debug!("Attempting to navigate to: {}", path_str);
+        
+        let (new_backend, new_dir): (Option<Arc<dyn StorageBackend>>, PathBuf) = if path_str.starts_with("od://") {
+            let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
+            let token_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"));
+            let token_data = if token_path.exists() {
+                let content = std::fs::read_to_string(&token_path)?;
+                serde_json::from_str(&content)?
+            } else {
+                anyhow::bail!("OneDrive not authenticated. Run authentication first.")
+            };
+            let auth_client = crate::core::onedrive::auth::create_client(
+                &self.config.storage.onedrive.client_id,
+                &self.config.storage.onedrive.tenant_id,
+                &self.config.storage.onedrive.redirect_uri
+            );
+            (Some(Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path)))), relative_path)
+        } else if path_str.starts_with("rc://") {
+            let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();
+            let remote = parts[0].to_string();
+            let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
+            (Some(Arc::new(crate::core::rclone::RcloneBackend::new(remote))), relative_path)
+        } else if path_str.starts_with("/") || path_str.starts_with("~") || path_str.starts_with(".") {
+            let path = crate::core::expand_path(&PathBuf::from(path_str));
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if canon.is_dir() {
+                    (Some(Arc::new(LocalBackend)), canon)
+                } else {
+                    anyhow::bail!("Path is not a directory")
+                }
+            } else {
+                anyhow::bail!("Invalid path")
+            }
+        } else {
+            // Assume relative to current if no prefix and not absolute
+            let path = self.current_dir.join(path_str);
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if canon.is_dir() {
+                    (None, canon) // Keep current backend
+                } else {
+                    anyhow::bail!("Path is not a directory")
+                }
+            } else {
+                // If it's a cloud path, it might not be canonicalizable locally
+                // but we handled those with prefixes already.
+                anyhow::bail!("Invalid path")
+            }
+        };
+
+        if let Some(backend) = new_backend {
+            self.backend = backend;
+        }
+        self.current_dir = new_dir;
+        self.refresh().await?;
+        Ok(())
+    }
+
+    fn get_hex_dump(&self, data: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in data.chunks(16) {
+            for byte in chunk {
+                out.push_str(&format!("{:02x} ", byte));
+            }
+            if chunk.len() < 16 {
+                for _ in 0..(16 - chunk.len()) { out.push_str("   "); }
+            }
+            out.push_str(" | ");
+            for byte in chunk {
+                if byte.is_ascii_graphic() || *byte == b' ' {
+                    out.push(*byte as char);
+                } else {
+                    out.push('.');
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn get_highlighted_preview(&self, _path: &Path, content: &str) -> String {
+        // Simple plain text for now, but syntax set is loaded and ready for mapping colors later.
+        content.to_string()
     }
 
     pub async fn refresh(&mut self) -> Result<()> {
@@ -238,6 +356,7 @@ impl App {
                         self.active_terminal = None;
                         let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == entry.path).unwrap_or(false) && selected == 0;
                         let is_current = self.config.show_current && entry.path == self.current_dir && (selected == 0 || (selected == 1 && self.config.show_dotdot));
+                        self.preview_image = None;
                         if is_parent { self.preview_content = format!("Parent Directory: {}", entry.path.display()); }
                         else if is_current { self.preview_content = format!("Current Directory: {}", entry.path.display()); }
                         else if entry.is_dir {
@@ -251,8 +370,25 @@ impl App {
                                 self.preview_content = content;
                             } else { self.preview_content = format!("Directory: {}\n\n(Failed to list contents)", entry.path.display()); }
                         } else if entry.size < self.config.preview_max_size {
-                            if let Ok(content) = self.backend.read_file(&entry.path).await { self.preview_content = String::from_utf8_lossy(&content).to_string(); }
-                            else { self.preview_content = "Failed to read file".to_string(); }
+                            if let Ok(data) = self.backend.read_file(&entry.path).await {
+                                let ext = entry.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                                if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                                    if let Some(picker) = &mut self.picker {
+                                        if let Ok(dyn_img) = image::load_from_memory(&data) {
+                                            if let Ok(protocol) = picker.new_protocol(dyn_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
+                                                self.preview_image = Some(protocol);
+                                                self.preview_content = format!("Image: {}", entry.path.display());
+                                            }
+                                        }
+                                    }
+                                } else if let Ok(content) = String::from_utf8(data.clone()) {
+                                    self.preview_image = None;
+                                    self.preview_content = self.get_highlighted_preview(&entry.path, &content);
+                                } else {
+                                    self.preview_image = None;
+                                    self.preview_content = self.get_hex_dump(&data);
+                                }
+                            } else { self.preview_content = "Failed to read file".to_string(); }
                         } else { self.preview_content = format!("File too large to preview (>{:.1}MB)", self.config.preview_max_size as f64 / 1_048_576.0); }
                     }
                 } else { self.preview_content = String::new(); }
@@ -264,8 +400,13 @@ impl App {
                         self.active_terminal = Some(path.clone());
                     } else {
                         self.active_terminal = None;
-                        if let Ok(content) = self.backend.read_file(path).await { self.preview_content = String::from_utf8_lossy(&content).to_string(); }
-                        else { self.preview_content = "Failed to read file".to_string(); }
+                        if let Ok(data) = self.backend.read_file(path).await {
+                            if let Ok(content) = String::from_utf8(data.clone()) {
+                                self.preview_content = self.get_highlighted_preview(path, &content);
+                            } else {
+                                self.preview_content = self.get_hex_dump(&data);
+                            }
+                        } else { self.preview_content = "Failed to read file".to_string(); }
                     }
                 }
             },
@@ -279,13 +420,19 @@ impl App {
                         } else {
                             self.active_terminal = None;
                             if self.config.duplicate_preview {
-                                if let Ok(content) = self.backend.read_file(path).await { self.preview_content = String::from_utf8_lossy(&content).to_string(); }
-                                else { self.preview_content = "Failed to read file".to_string(); }
+                                if let Ok(data) = self.backend.read_file(path).await {
+                                    if let Ok(content) = String::from_utf8(data.clone()) {
+                                        self.preview_content = self.get_highlighted_preview(path, &content);
+                                    } else {
+                                        self.preview_content = self.get_hex_dump(&data);
+                                    }
+                                } else { self.preview_content = "Failed to read file".to_string(); }
                             } else { self.preview_content = format!("Selected Path: {}", path.display()); }
                         }
                     }
                 }
             },
+
             ViewMode::Tasks => {
                 let selected = self.list_state.selected().unwrap_or(0);
                 if let Some(task) = self.tasks.iter().rev().nth(selected) {
@@ -674,8 +821,9 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
 
     loop {
         terminal.draw(|f| {
-            let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)].as_ref()).split(f.size());
-            let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)].as_ref()).split(main_chunks[0]);
+            let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
+            let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
+
 
             let status_bar = match (app.is_loading, &app.current_progress, &app.view_mode, &app.error_message) {
                 (_, _, _, Some(err)) => format!(" ERROR: {}", err),
@@ -702,7 +850,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         Row::new(vec![Cell::from(format!("{} {}{}", icon, mark, name)), Cell::from(size), Cell::from(date)])
                     }).collect();
                     let b = Block::default().title(" Files ").borders(Borders::ALL).border_style(if app.focus == Focus::Explorer { Style::default().fg(theme_color) } else { Style::default() });
-                    f.render_stateful_widget(Table::new(rows, [Constraint::Percentage(55), Constraint::Percentage(15), Constraint::Percentage(30)]).header(Row::new(vec!["Name", "Size", "Modified"]).style(Style::default().add_modifier(Modifier::BOLD))).highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(b), chunks[0], &mut app.table_state);
+                    f.render_stateful_widget(Table::new(rows, [Constraint::Percentage(55), Constraint::Percentage(15), Constraint::Percentage(30)]).header(Row::new(vec!["Name", "Size", "Modified"]).style(Style::default().add_modifier(Modifier::BOLD))).row_highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(b), chunks[0], &mut app.table_state);
                     
                     let preview_title = if let Some(ref p) = app.active_terminal { format!(" Terminal in {} ", p.display()) } else { " Preview ".to_string() };
                     let pb = Block::default().title(preview_title).borders(Borders::ALL).border_style(if app.focus == Focus::Preview || app.focus == Focus::Terminal { Style::default().fg(theme_color) } else { Style::default() });
@@ -728,12 +876,16 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                             }
                             f.render_widget(Paragraph::new(lines).block(pb), chunks[1]);
                             let cursor = screen.cursor_position();
-                            f.set_cursor(chunks[1].x + 1 + cursor.1, chunks[1].y + 1 + cursor.0);
+                            f.set_cursor_position((chunks[1].x + 1 + cursor.1, chunks[1].y + 1 + cursor.0));
                         }
                     } else if let Some(path) = &app.active_terminal {
                         if let Some(_) = app.terminals.get(path) {
                             f.render_widget(Paragraph::new(format!("Terminal active for: {}\n\nFocus with Tab or switch to terminal.", path.display())).block(pb), chunks[1]);
                         }
+                    } else if let Some(img_protocol) = &app.preview_image {
+                        let inner = pb.inner(chunks[1]);
+                        f.render_widget(pb, chunks[1]);
+                        f.render_widget(ratatui_image::Image::new(img_protocol), inner);
                     } else {
                         f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
                     }
@@ -742,7 +894,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     let groups: Vec<ListItem> = app.duplicates.iter().map(|(h, p)| ListItem::new(format!("Hash: {} ({} files)", &h[..8], p.len()))).collect();
                     f.render_stateful_widget(List::new(groups).highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(Block::default().title(" Groups ").borders(Borders::ALL).border_style(if app.focus == Focus::DuplicateGroups { Style::default().fg(theme_color) } else { Style::default() })), chunks[0], &mut app.list_state);
                     let (paths_area, preview_area) = if app.config.duplicate_preview {
-                        let split = Layout::default().direction(Direction::Vertical).constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref()).split(chunks[1]);
+                        let split = Layout::default().direction(Direction::Vertical).constraints([Constraint::Percentage(50), Constraint::Percentage(50)]).split(chunks[1]);
                         (split[0], Some(split[1]))
                     } else { (chunks[1], None) };
                     let group_idx = app.list_state.selected().unwrap_or(0);
@@ -770,14 +922,14 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     let shortcut = a.shortcut.map(|c| format!("({}) ", c)).unwrap_or_default();
                     ListItem::new(format!("{}{}", shortcut, a.name))
                 }).collect();
-                let menu_area = centered_rect(30, 40, f.size());
+                let menu_area = centered_rect(30, 40, f.area());
                 f.render_widget(Clear, menu_area);
                 f.render_stateful_widget(List::new(items).highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black)).block(Block::default().title(" Actions ").borders(Borders::ALL)), menu_area, &mut app.action_menu_state);
             }
 
             if app.input_mode == InputMode::Action && app.pending_action.is_some() {
                 let action = app.pending_action.as_ref().unwrap();
-                let area = centered_rect(70, 60, f.size());
+                let area = centered_rect(70, 60, f.area());
                 f.render_widget(Clear, area);
                 let block = Block::default().title(format!(" Action: {} ", action.name)).borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan));
                 let inner = block.inner(area);
@@ -795,7 +947,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                 }
 
                 let bottom_area = *field_chunks.last().unwrap();
-                let bottom_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(3), Constraint::Length(3)].as_ref()).split(bottom_area);
+                let bottom_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(3), Constraint::Length(3)]).split(bottom_area);
                 
                 let selected_paths: Vec<PathBuf> = if app.selected_paths.is_empty() {
                     app.entries.get(app.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
@@ -803,7 +955,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                 let cmd_preview = ActionRunner::format_command(&action.command, &selected_paths, &app.action_inputs);
                 f.render_widget(Paragraph::new(format!("Command: {}", cmd_preview)).block(Block::default().title(" Preview ").borders(Borders::ALL).border_style(Style::default().dim())).wrap(ratatui::widgets::Wrap { trim: false }), bottom_chunks[0]);
 
-                let btn_chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref()).split(bottom_chunks[1]);
+                let btn_chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(50), Constraint::Percentage(50)]).split(bottom_chunks[1]);
                 let run_style = if app.action_focus_idx == field_count { Style::default().bg(Color::Green).fg(Color::Black) } else { Style::default().fg(Color::Green) };
                 let cancel_style = if app.action_focus_idx == field_count + 1 { Style::default().bg(Color::Red).fg(Color::Black) } else { Style::default().fg(Color::Red) };
                 f.render_widget(Paragraph::new(" [ Run ] ").block(Block::default().borders(Borders::ALL).border_style(run_style)).alignment(ratatui::layout::Alignment::Center), btn_chunks[0]);
@@ -814,19 +966,19 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     InputMode::Path => " Navigate to Path ".to_string(),
                     _ => " Input ".to_string(),
                 };
-                let input_area = centered_rect(50, 3, f.size());
+                let input_area = centered_rect(50, 3, f.area());
                 f.render_widget(Clear, input_area);
                 f.render_widget(Paragraph::new(app.input_value.as_str()).block(Block::default().title(title).borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), input_area);
             }
 
             if app.show_help {
-                let help_area = centered_rect(60, 60, f.size());
+                let help_area = centered_rect(60, 60, f.area());
                 f.render_widget(Clear, help_area);
                 f.render_widget(Paragraph::new("\nq: Quit  ?: Help  Tab: Focus\nj/k: Move  h/l: Back/Enter\nSpace: Select/Mark  a: Actions\ne: Edit File  g: Go to Path\n").block(Block::default().title(" Help ").borders(Borders::ALL).bg(Color::Black)), help_area);
             }
 
             if app.waiting_to_quit {
-                let confirm_area = centered_rect(40, 20, f.size());
+                let confirm_area = centered_rect(40, 20, f.area());
                 f.render_widget(Clear, confirm_area);
                 f.render_widget(Paragraph::new("\n Are you sure you want to quit? \n\n (y)es / (n)o ").block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Red))).alignment(ratatui::layout::Alignment::Center), confirm_area);
             }
@@ -878,24 +1030,9 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                             app.input_mode = InputMode::Normal; 
                             if mode == InputMode::Search { if let Err(e) = app.run_keyword_search().await { app.error_message = Some(e.to_string()); } }
                             else if mode == InputMode::Path {
-                                log::debug!("Attempting to navigate to: {:?}", app.input_value);
-                                let path = crate::core::expand_path(&PathBuf::from(&app.input_value));
-                                if let Ok(path) = std::fs::canonicalize(&path) {
-                                    log::debug!("Canonicalized target path: {:?}", path);
-                                    if path.is_dir() { 
-                                        app.current_dir = path; 
-                                        if let Err(e) = app.refresh().await { 
-                                            log::error!("Refresh failed after navigation: {}", e);
-                                            app.error_message = Some(e.to_string()); 
-                                        } 
-                                    }
-                                    else { 
-                                        log::warn!("Target is not a directory: {:?}", path);
-                                        app.error_message = Some("Invalid directory".to_string()); 
-                                    }
-                                } else { 
-                                    log::warn!("Canonicalization failed for: {:?}", app.input_value);
-                                    app.error_message = Some("Invalid path".to_string()); 
+                                let path_str = app.input_value.clone();
+                                if let Err(e) = app.navigate_to(&path_str).await {
+                                    app.error_message = Some(e.to_string());
                                 }
                             }
                         }
@@ -1059,8 +1196,23 @@ fn format_size(size: u64) -> String {
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default().direction(Direction::Vertical).constraints([Constraint::Percentage((100 - percent_y) / 2), Constraint::Percentage(percent_y), Constraint::Percentage((100 - percent_y) / 2)].as_ref()).split(r);
-    Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage((100 - percent_x) / 2), Constraint::Percentage(percent_x), Constraint::Percentage((100 - percent_x) / 2)].as_ref()).split(popup_layout[1])[1]
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
 }
 
 fn map_color(color: vt100::Color) -> Option<Color> {

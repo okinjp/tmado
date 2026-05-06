@@ -85,6 +85,27 @@ impl StorageBackend for RcloneBackend {
         }
     }
 
+    async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
+        let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
+        let mut child = Command::new("rclone")
+            .args(["rcat", &full_path])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(data).await?;
+        stdin.flush().await?;
+        drop(stdin);
+
+        let status = child.wait().await?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(anyhow!("rclone rcat failed"))
+        }
+    }
+
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
         let status = Command::new("rclone")

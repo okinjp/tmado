@@ -169,6 +169,25 @@ impl StorageBackend for OneDriveBackend {
         Ok(response.bytes().await?.to_vec())
     }
 
+    async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
+        let token = self.get_valid_token().await?;
+        let url = format!("{}/drive/root:{}:/content", self.base_url, path.to_string_lossy());
+        let response = self.client
+            .put(url)
+            .bearer_auth(token)
+            .body(data.to_vec())
+            .send()
+            .await?;
+        
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let status = response.status();
+            let text = response.text().await?;
+            anyhow::bail!("Failed to upload file to OneDrive: {} - {}", status, text)
+        }
+    }
+
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let token = self.get_valid_token().await?;
         let url = format!("{}/drive/root:{}", self.base_url, path.to_string_lossy());

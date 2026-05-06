@@ -10,7 +10,7 @@ tokio-util = { version = "0.7", features = ["full"] }
 async-trait = "0.1"
 
 # TUI
-ratatui = "0.26"
+ratatui = "0.30"
 crossterm = { version = "0.27", features = ["event-stream"] }
 
 # Database & Hashing
@@ -24,8 +24,9 @@ serde_json = "1.0"
 oauth2 = "4.4"
 
 # Previews & Utils
-# syntect = "5.2"
-# image = "0.25"
+syntect = "5.2"
+image = "0.25"
+ratatui-image = { version = "10.0", default-features = false, features = ["crossterm"] }
 # zip = "1.1"
 # tar = "0.4"
 # flate2 = "1.0"

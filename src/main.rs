@@ -44,6 +44,13 @@ async fn main() -> anyhow::Result<()> {
         log::debug!("Logger initialized");
     }
 
+    // Start RPC server in background
+    tokio::spawn(async {
+        if let Err(e) = rpc::start_server("127.0.0.1", 5000).await {
+            log::error!("RPC server error: {:?}", e);
+        }
+    });
+
     // We can pass these args down to run_tui
     if let Err(e) = tui::run_tui(args.path, args.yes, args.config).await {
         log::error!("Application error: {:?}", e);

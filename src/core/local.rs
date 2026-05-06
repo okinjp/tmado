@@ -78,6 +78,11 @@ impl StorageBackend for LocalBackend {
         Ok(fs::read(path).await?)
     }
 
+    async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
+        fs::write(path, data).await?;
+        Ok(())
+    }
+
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         fs::remove_file(path).await?;
         Ok(())

@@ -54,7 +54,19 @@ pub trait StorageBackend: Send + Sync {
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String>;
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>>;
+    async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()>;
     async fn delete_file(&self, path: &PathBuf) -> Result<()>;
+}
+
+pub async fn copy_between_backends(
+    src_backend: &dyn StorageBackend,
+    src_path: &PathBuf,
+    dest_backend: &dyn StorageBackend,
+    dest_path: &PathBuf,
+) -> Result<()> {
+    let data = src_backend.read_file(src_path).await?;
+    dest_backend.write_file(dest_path, &data).await?;
+    Ok(())
 }
 
 pub struct DuplicateDetector {
