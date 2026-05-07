@@ -15,7 +15,9 @@ use anyhow::Result;
 use syntect::parsing::SyntaxSet;
 use syntect::highlighting::ThemeSet;
 use ratatui_image::picker::Picker;
-use crate::core::{StorageBackend, local::LocalBackend, FileMetadata, ProgressUpdate, DuplicateDetector, SearchEngine, TaskData, ActionRunner, config::{Config, ActionConfig}, terminal::TerminalSession};
+use sysinfo::System;
+use image::GenericImageView;
+use crate::core::{StorageBackend, local::LocalBackend, FileMetadata, ProgressUpdate, DuplicateDetector, SearchEngine, TaskData, ActionRunner, config::{Config, ActionConfig, ImageScaleMode, ImageBackground}, terminal::TerminalSession};
 use tokio_util::sync::CancellationToken;
 
 pub struct App {
@@ -57,6 +59,13 @@ pub struct App {
     pub active_terminal: Option<PathBuf>, // Key to terminals map
     pub terminals: HashMap<PathBuf, TerminalSession>,
     pub preview_image: Option<ratatui_image::protocol::Protocol>,
+    pub preview_image_dims: (u32, u32),
+    pub preview_zoom: f32,
+    pub preview_pan: (i32, i32),
+    pub image_scale_mode: ImageScaleMode,
+    pub image_background: ImageBackground,
+    pub show_guide_overlay: bool,
+    pub total_memory: u64,
     pub esc_timer: Option<std::time::Instant>,
     pub ctrl_a_active: bool,
     pub pending_action: Option<ActionConfig>,
@@ -155,6 +164,10 @@ impl App {
         let mut final_config = config;
         if skip_confirm { final_config.confirm_quit = false; }
         
+        let mut sys = System::new_all();
+        sys.refresh_memory();
+        let total_memory = sys.total_memory();
+
         let mut app = Self {
             current_dir: start_path.clone(),
             start_dir: start_path,
@@ -181,7 +194,7 @@ impl App {
             error_message: None,
             cancel_token: None,
             tasks: Vec::new(),
-            config: final_config,
+            config: final_config.clone(),
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
             picker: Picker::from_query_stdio().ok(),
@@ -194,6 +207,13 @@ impl App {
             active_terminal: None,
             terminals: HashMap::new(),
             preview_image: None,
+            preview_image_dims: (0, 0),
+            preview_zoom: 1.0,
+            preview_pan: (0, 0),
+            image_scale_mode: final_config.image_scale_mode,
+            image_background: final_config.image_background,
+            show_guide_overlay: false,
+            total_memory,
             esc_timer: None,
             ctrl_a_active: false,
             pending_action: None,
@@ -344,6 +364,47 @@ impl App {
         }
     }
 
+    async fn handle_image_preview(&mut self, path: &Path, data: Vec<u8>) -> Result<()> {
+        let mem_limit = self.total_memory / 100;
+        if data.len() as u64 > mem_limit {
+            self.preview_image = None;
+            self.preview_content = format!("Image too large (>1% RAM, {:.1}MB)", data.len() as f64 / 1_048_576.0);
+            return Ok(());
+        }
+
+        if let Some(picker) = &mut self.picker {
+            match image::load_from_memory(&data) {
+                Ok(mut dyn_img) => {
+                    // Memory optimization: Downscale if image is extremely large (e.g. > 4000px)
+                    let (w, h) = dyn_img.dimensions();
+                    if w > 4000 || h > 4000 {
+                        dyn_img = dyn_img.thumbnail(4000, 4000);
+                    }
+
+                    if let Ok(protocol) = picker.new_protocol(dyn_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
+                        self.preview_image = Some(protocol);
+                        self.preview_image_dims = (w, h);
+                        self.preview_zoom = 1.0;
+                        self.preview_pan = (0, 0);
+                        self.image_scale_mode = ImageScaleMode::FitAll; // Default to FitAll for new images
+                        self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
+                    } else {
+                        self.preview_image = None;
+                        self.preview_content = "Failed to create image protocol".to_string();
+                    }
+                }
+                Err(e) => {
+                    self.preview_image = None;
+                    self.preview_content = format!("Failed to load image: {}", e);
+                }
+            }
+        } else {
+            self.preview_image = None;
+            self.preview_content = "Image picker not available".to_string();
+        }
+        Ok(())
+    }
+
     pub async fn update_preview(&mut self) -> Result<()> {
         self.preview_scroll = 0;
         match self.view_mode {
@@ -369,42 +430,47 @@ impl App {
                                 if sub_entries.len() > 20 { content.push_str("..."); }
                                 self.preview_content = content;
                             } else { self.preview_content = format!("Directory: {}\n\n(Failed to list contents)", entry.path.display()); }
-                        } else if entry.size < self.config.preview_max_size {
+                        } else {
                             if let Ok(data) = self.backend.read_file(&entry.path).await {
-                                let ext = entry.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                                let path = entry.path.clone();
+                                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                                 if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                                    if let Some(picker) = &mut self.picker {
-                                        if let Ok(dyn_img) = image::load_from_memory(&data) {
-                                            if let Ok(protocol) = picker.new_protocol(dyn_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
-                                                self.preview_image = Some(protocol);
-                                                self.preview_content = format!("Image: {}", entry.path.display());
-                                            }
-                                        }
+                                    self.handle_image_preview(&path, data).await?;
+                                } else if entry.size < self.config.preview_max_size {
+                                    if let Ok(content) = String::from_utf8(data.clone()) {
+                                        self.preview_image = None;
+                                        self.preview_content = self.get_highlighted_preview(&path, &content);
+                                    } else {
+                                        self.preview_image = None;
+                                        self.preview_content = self.get_hex_dump(&data);
                                     }
-                                } else if let Ok(content) = String::from_utf8(data.clone()) {
-                                    self.preview_image = None;
-                                    self.preview_content = self.get_highlighted_preview(&entry.path, &content);
                                 } else {
                                     self.preview_image = None;
-                                    self.preview_content = self.get_hex_dump(&data);
+                                    self.preview_content = format!("File too large to preview (>{:.1}MB)", self.config.preview_max_size as f64 / 1_048_576.0);
                                 }
                             } else { self.preview_content = "Failed to read file".to_string(); }
-                        } else { self.preview_content = format!("File too large to preview (>{:.1}MB)", self.config.preview_max_size as f64 / 1_048_576.0); }
+                        }
                     }
                 } else { self.preview_content = String::new(); }
             },
             ViewMode::Search => {
                 let selected = self.list_state.selected().unwrap_or(0);
-                if let Some(path) = self.search_results.get(selected) {
-                    if self.terminals.contains_key(path) {
-                        self.active_terminal = Some(path.clone());
+                if let Some(path) = self.search_results.get(selected).cloned() {
+                    if self.terminals.contains_key(&path) {
+                        self.active_terminal = Some(path);
                     } else {
                         self.active_terminal = None;
-                        if let Ok(data) = self.backend.read_file(path).await {
-                            if let Ok(content) = String::from_utf8(data.clone()) {
-                                self.preview_content = self.get_highlighted_preview(path, &content);
+                        if let Ok(data) = self.backend.read_file(&path).await {
+                            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                            if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                                self.handle_image_preview(&path, data).await?;
                             } else {
-                                self.preview_content = self.get_hex_dump(&data);
+                                self.preview_image = None;
+                                if let Ok(content) = String::from_utf8(data.clone()) {
+                                    self.preview_content = self.get_highlighted_preview(&path, &content);
+                                } else {
+                                    self.preview_content = self.get_hex_dump(&data);
+                                }
                             }
                         } else { self.preview_content = "Failed to read file".to_string(); }
                     }
@@ -414,17 +480,23 @@ impl App {
                 let group_idx = self.list_state.selected().unwrap_or(0);
                 if let Some((_, paths)) = self.duplicates.get(group_idx) {
                     let path_idx = self.path_list_state.selected().unwrap_or(0);
-                    if let Some(path) = paths.get(path_idx) {
-                        if self.terminals.contains_key(path) {
-                            self.active_terminal = Some(path.clone());
+                    if let Some(path) = paths.get(path_idx).cloned() {
+                        if self.terminals.contains_key(&path) {
+                            self.active_terminal = Some(path);
                         } else {
                             self.active_terminal = None;
                             if self.config.duplicate_preview {
-                                if let Ok(data) = self.backend.read_file(path).await {
-                                    if let Ok(content) = String::from_utf8(data.clone()) {
-                                        self.preview_content = self.get_highlighted_preview(path, &content);
+                                if let Ok(data) = self.backend.read_file(&path).await {
+                                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                                    if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                                        self.handle_image_preview(&path, data).await?;
                                     } else {
-                                        self.preview_content = self.get_hex_dump(&data);
+                                        self.preview_image = None;
+                                        if let Ok(content) = String::from_utf8(data.clone()) {
+                                            self.preview_content = self.get_highlighted_preview(&path, &content);
+                                        } else {
+                                            self.preview_content = self.get_hex_dump(&data);
+                                        }
                                     }
                                 } else { self.preview_content = "Failed to read file".to_string(); }
                             } else { self.preview_content = format!("Selected Path: {}", path.display()); }
@@ -463,12 +535,28 @@ impl App {
         Ok(())
     }
 
-    pub fn move_selection(&mut self, delta: i32) {
+    pub fn move_selection(&mut self, mut delta: i32) {
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
+
+        if (self.focus == Focus::Preview || self.focus == Focus::Terminal) && self.preview_image.is_none() {
+            if delta > 0 { self.preview_scroll = self.preview_scroll.saturating_add(delta as u16); }
+            else { self.preview_scroll = self.preview_scroll.saturating_sub(delta.unsigned_abs() as u16); }
+            return;
+        }
+
+        if self.focus == Focus::Preview && self.preview_image.is_some() {
+            // Panning logic: arrow up/down
+            self.preview_pan.1 = self.preview_pan.1 + (delta * 5);
+            return;
+        }
+
         let (current, max): (usize, usize) = match self.view_mode {
             ViewMode::Explorer => {
                 if self.action_menu_open { (self.action_menu_state.selected().unwrap_or(0), self.config.actions.len()) }
                 else if self.focus == Focus::Explorer { (self.table_state.selected().unwrap_or(0), self.entries.len()) }
-                else { (self.preview_scroll as usize, 1000) }
+                else { (0, 0) } // Handled above for Preview
             },
             ViewMode::Duplicates => {
                 if self.focus == Focus::DuplicateGroups { (self.list_state.selected().unwrap_or(0), self.duplicates.len()) }
@@ -476,17 +564,11 @@ impl App {
                     let group_idx = self.list_state.selected().unwrap_or(0);
                     let paths_len = self.duplicates.get(group_idx).map(|(_, p)| p.len()).unwrap_or(0);
                     (self.path_list_state.selected().unwrap_or(0), paths_len)
-                } else { (self.preview_scroll as usize, 1000) }
+                } else { (0, 0) } // Handled above for Preview
             },
             ViewMode::Search => (self.list_state.selected().unwrap_or(0), self.search_results.len()),
             ViewMode::Tasks => (self.list_state.selected().unwrap_or(0), self.tasks.len()),
         };
-
-        if self.focus == Focus::Preview || self.focus == Focus::Terminal {
-            if delta > 0 { self.preview_scroll = self.preview_scroll.saturating_add(delta as u16); }
-            else { self.preview_scroll = self.preview_scroll.saturating_sub(delta.unsigned_abs() as u16); }
-            return;
-        }
 
         if max == 0 { return; }
         let next = if delta > 0 { (current + delta as usize).min(max.saturating_sub(1)) } 
@@ -495,14 +577,48 @@ impl App {
         match self.view_mode {
             ViewMode::Explorer => {
                 if self.action_menu_open { self.action_menu_state.select(Some(next)); }
-                else { self.table_state.select(Some(next)); }
+                else if self.focus == Focus::Explorer { self.table_state.select(Some(next)); }
             },
             ViewMode::Duplicates => {
                 if self.focus == Focus::DuplicateGroups { self.list_state.select(Some(next)); self.path_list_state.select(Some(0)); }
-                else { self.path_list_state.select(Some(next)); }
+                else if self.focus == Focus::DuplicatePaths { self.path_list_state.select(Some(next)); }
             },
             ViewMode::Search | ViewMode::Tasks => self.list_state.select(Some(next)),
         }
+    }
+
+    pub fn move_preview_horizontal(&mut self, mut delta: i32) {
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
+        if self.focus == Focus::Preview && self.preview_image.is_some() {
+            self.preview_pan.0 += delta * 5;
+        }
+    }
+
+    pub fn zoom_preview(&mut self, delta: f32) {
+        if self.focus == Focus::Preview && self.preview_image.is_some() {
+            self.preview_zoom = (self.preview_zoom + delta).clamp(0.1, 10.0);
+        }
+    }
+
+    pub fn cycle_image_scale_mode(&mut self) {
+        self.image_scale_mode = match self.image_scale_mode {
+            ImageScaleMode::FitAll => ImageScaleMode::FitWidth,
+            ImageScaleMode::FitWidth => ImageScaleMode::FitHeight,
+            ImageScaleMode::FitHeight => ImageScaleMode::ActualSize,
+            ImageScaleMode::ActualSize => ImageScaleMode::FitAll,
+        };
+        self.preview_zoom = 1.0;
+        self.preview_pan = (0, 0);
+    }
+
+    pub fn cycle_image_background(&mut self) {
+        self.image_background = match self.image_background {
+            ImageBackground::None => ImageBackground::Gray,
+            ImageBackground::Gray => ImageBackground::Checkerboard,
+            ImageBackground::Checkerboard => ImageBackground::None,
+        };
     }
 
     pub fn toggle_focus(&mut self) {
@@ -515,6 +631,8 @@ impl App {
             (_, f) => f,
         };
     }
+
+    pub fn toggle_guide_overlay(&mut self) { self.show_guide_overlay = !self.show_guide_overlay; }
 
     pub fn toggle_help(&mut self) { self.show_help = !self.show_help; }
 
@@ -830,9 +948,14 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                 (true, Some(ProgressUpdate::Running { current, total, message }), _, _) => if *total > 0 { format!(" [{}/{}] {}", current, *total, message) } else { format!(" [{}] {}", current, message) },
                 (true, Some(ProgressUpdate::Started(msg)), _, _) => format!(" {}", msg),
                 (true, _, _, _) => " Processing... (Esc to cancel)".to_string(),
-                (false, _, ViewMode::Explorer, _) => format!(" Explorer | {} | {} selected | s: Search, d: Dups, a: Actions, q: Quit", app.current_dir.display(), app.selected_paths.len()),
-                (false, _, ViewMode::Duplicates, _) => format!(" Duplicates | {} marked | Space: Mark, x: Delete, Esc: Back", app.marked_paths.len()),
-                _ => format!(" {:?} | Esc: Back", app.view_mode),
+                (false, _, ViewMode::Explorer, _) if app.focus == Focus::Preview => {
+                    if app.preview_image.is_some() { " Image Preview | +/-: Zoom, Arrows: Pan, m: Mode, b: BG, Tab: Back, ?: Help ".to_string() }
+                    else { " Text Preview | Arrows: Scroll, Tab: Back, ?: Help ".to_string() }
+                },
+                (false, _, ViewMode::Explorer, _) => format!(" Explorer | {} | {} selected | s:Search, d:Dups, a:Actions, ?:Help, q:Quit", app.current_dir.display(), app.selected_paths.len()),
+                (false, _, ViewMode::Duplicates, _) => " Duplicates | Space:Mark, x:Delete, A:All, I:Invert, N/O:Smart, ?:Help, Esc:Back ".to_string(),
+                (false, _, ViewMode::Search, _) => " Search Results | Enter:Go, ?:Help, Esc:Back ".to_string(),
+                (false, _, ViewMode::Tasks, _) => " Task History | Enter:Details/Jump, x/c:Cancel, Esc:Back ".to_string(),
             };
             let status_style = if app.error_message.is_some() { Style::default().bg(Color::Red).fg(Color::White) } else { Style::default().bg(Color::White).fg(Color::Black) };
             f.render_widget(Paragraph::new(status_bar).style(status_style), main_chunks[1]);
@@ -885,7 +1008,71 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     } else if let Some(img_protocol) = &app.preview_image {
                         let inner = pb.inner(chunks[1]);
                         f.render_widget(pb, chunks[1]);
-                        f.render_widget(ratatui_image::Image::new(img_protocol), inner);
+                        
+                        // Draw background efficiently
+                        match app.image_background {
+                            ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
+                            ImageBackground::Checkerboard => {
+                                let mut checkerboard = Vec::new();
+                                for y in 0..inner.height {
+                                    let mut line = Vec::new();
+                                    for x in 0..inner.width {
+                                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
+                                        line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
+                                    }
+                                    checkerboard.push(ratatui::text::Line::from(line));
+                                }
+                                f.render_widget(Paragraph::new(checkerboard), inner);
+                            }
+                            ImageBackground::None => {}
+                        }
+
+                        let zoom = app.preview_zoom;
+                        let (px, py) = app.preview_pan;
+                        let (iw, ih) = app.preview_image_dims;
+                        
+                        let mut target_area = inner;
+                        if iw > 0 && ih > 0 {
+                            match app.image_scale_mode {
+                                ImageScaleMode::FitAll => {}
+                                ImageScaleMode::FitWidth => {
+                                    let aspect = (ih as f32) / (iw as f32);
+                                    target_area.height = (target_area.width as f32 * aspect * 2.0) as u16;
+                                }
+                                ImageScaleMode::FitHeight => {
+                                    let aspect = (iw as f32) / (ih as f32);
+                                    target_area.width = (target_area.height as f32 * aspect * 0.5) as u16;
+                                }
+                                ImageScaleMode::ActualSize => {
+                                    target_area.width = (iw as f32 * 0.5) as u16;
+                                    target_area.height = ih as u16;
+                                }
+                            }
+                        }
+
+                        if zoom != 1.0 {
+                            target_area.width = (target_area.width as f32 * zoom) as u16;
+                            target_area.height = (target_area.height as f32 * zoom) as u16;
+                        }
+                        
+                        // Use i32 for viewport calculation
+                        let view_x = (inner.x as i32) + px;
+                        let view_y = (inner.y as i32) + py;
+                        
+                        // Centering if smaller
+                        let final_x = if target_area.width < inner.width { (inner.x as i32) + (inner.width as i32 - target_area.width as i32) / 2 } else { view_x };
+                        let final_y = if target_area.height < inner.height { (inner.y as i32) + (inner.height as i32 - target_area.height as i32) / 2 } else { view_y };
+                        
+                        // We provide a rect that can start off-screen
+                        // ratatui-image handles the actual terminal-level clipping
+                        let render_rect = Rect {
+                            x: final_x.max(0).min(u16::MAX as i32) as u16,
+                            y: final_y.max(0).min(u16::MAX as i32) as u16,
+                            width: target_area.width,
+                            height: target_area.height,
+                        };
+                        
+                        f.render_widget(ratatui_image::Image::new(img_protocol), render_rect);
                     } else {
                         f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
                     }
@@ -903,7 +1090,67 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         ListItem::new(format!("{}{}", mark, p.display()))
                     }).collect()).unwrap_or_default();
                     f.render_stateful_widget(List::new(paths).highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(Block::default().title(" Paths ").borders(Borders::ALL).border_style(if app.focus == Focus::DuplicatePaths { Style::default().fg(theme_color) } else { Style::default() })), paths_area, &mut app.path_list_state);
-                    if let Some(p_area) = preview_area { f.render_widget(Paragraph::new(app.preview_content.as_str()).block(Block::default().title(" Preview ").borders(Borders::ALL).border_style(if app.focus == Focus::Preview { Style::default().fg(theme_color) } else { Style::default() })).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), p_area); }
+                    if let Some(p_area) = preview_area {
+                        let pb = Block::default().title(" Preview ").borders(Borders::ALL).border_style(if app.focus == Focus::Preview { Style::default().fg(theme_color) } else { Style::default() });
+                        if let Some(img_protocol) = &app.preview_image {
+                            let inner = pb.inner(p_area);
+                            f.render_widget(pb, p_area);
+                            
+                            match app.image_background {
+                                ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
+                                ImageBackground::Checkerboard => {
+                                    let mut checkerboard = Vec::new();
+                                    for y in 0..inner.height {
+                                        let mut line = Vec::new();
+                                        for x in 0..inner.width {
+                                            let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
+                                            line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
+                                        }
+                                        checkerboard.push(ratatui::text::Line::from(line));
+                                    }
+                                    f.render_widget(Paragraph::new(checkerboard), inner);
+                                }
+                                ImageBackground::None => {}
+                            }
+
+                            let zoom = app.preview_zoom;
+                            let (px, py) = app.preview_pan;
+                            let (iw, ih) = app.preview_image_dims;
+                            
+                            let mut target_area = inner;
+                            if iw > 0 && ih > 0 {
+                                match app.image_scale_mode {
+                                    ImageScaleMode::FitAll => {}
+                                    ImageScaleMode::FitWidth => {
+                                        let aspect = (ih as f32) / (iw as f32);
+                                        target_area.height = (target_area.width as f32 * aspect * 2.0).max(inner.height as f32) as u16;
+                                    }
+                                    ImageScaleMode::FitHeight => {
+                                        let aspect = (iw as f32) / (ih as f32);
+                                        target_area.width = (target_area.height as f32 * aspect * 0.5).max(target_area.width as f32) as u16;
+                                    }
+                                    ImageScaleMode::ActualSize => {
+                                        target_area.width = (iw as f32 * 0.5) as u16;
+                                        target_area.height = ih as u16;
+                                    }
+                                }
+                            }
+
+                            if zoom != 1.0 {
+                                target_area.width = (target_area.width as f32 * zoom) as u16;
+                                target_area.height = (target_area.height as f32 * zoom) as u16;
+                            }
+                            
+                            let final_x = if target_area.width < inner.width { inner.x + (inner.width - target_area.width) / 2 }
+                                         else { inner.x.saturating_add_signed(px as i16) };
+                            let final_y = if target_area.height < inner.height { inner.y + (inner.height - target_area.height) / 2 }
+                                         else { inner.y.saturating_add_signed(py as i16) };
+                            
+                            f.render_widget(ratatui_image::Image::new(img_protocol), Rect::new(final_x, final_y, target_area.width, target_area.height));
+                        } else {
+                            f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), p_area);
+                        }
+                    }
                 }
                 ViewMode::Search | ViewMode::Tasks => {
                     let title = match app.view_mode { ViewMode::Search => " Search Results ", ViewMode::Tasks => " Task History ", _ => "" };
@@ -913,7 +1160,65 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         _ => Vec::new(),
                     };
                     f.render_stateful_widget(List::new(items).highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(Block::default().title(title).borders(Borders::ALL).border_style(if app.focus == Focus::Explorer { Style::default().fg(theme_color) } else { Style::default() })), chunks[0], &mut app.list_state);
-                    f.render_widget(Paragraph::new(app.preview_content.as_str()).block(Block::default().title(" Details ").borders(Borders::ALL)).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
+                    let pb = Block::default().title(" Details ").borders(Borders::ALL).border_style(if app.focus == Focus::Preview { Style::default().fg(theme_color) } else { Style::default() });
+                    if let Some(img_protocol) = &app.preview_image {
+                        let inner = pb.inner(chunks[1]);
+                        f.render_widget(pb, chunks[1]);
+
+                        match app.image_background {
+                            ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
+                            ImageBackground::Checkerboard => {
+                                let mut checkerboard = Vec::new();
+                                for y in 0..inner.height {
+                                    let mut line = Vec::new();
+                                    for x in 0..inner.width {
+                                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
+                                        line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
+                                    }
+                                    checkerboard.push(ratatui::text::Line::from(line));
+                                }
+                                f.render_widget(Paragraph::new(checkerboard), inner);
+                            }
+                            ImageBackground::None => {}
+                        }
+
+                        let zoom = app.preview_zoom;
+                        let (px, py) = app.preview_pan;
+                        let (iw, ih) = app.preview_image_dims;
+                        
+                        let mut target_area = inner;
+                        if iw > 0 && ih > 0 {
+                            match app.image_scale_mode {
+                                ImageScaleMode::FitAll => {}
+                                ImageScaleMode::FitWidth => {
+                                    let aspect = (ih as f32) / (iw as f32);
+                                    target_area.height = (target_area.width as f32 * aspect * 2.0).max(inner.height as f32) as u16;
+                                }
+                                ImageScaleMode::FitHeight => {
+                                    let aspect = (iw as f32) / (ih as f32);
+                                    target_area.width = (target_area.height as f32 * aspect * 0.5).max(target_area.width as f32) as u16;
+                                }
+                                ImageScaleMode::ActualSize => {
+                                    target_area.width = (iw as f32 * 0.5) as u16;
+                                    target_area.height = ih as u16;
+                                }
+                            }
+                        }
+
+                        if zoom != 1.0 {
+                            target_area.width = (target_area.width as f32 * zoom) as u16;
+                            target_area.height = (target_area.height as f32 * zoom) as u16;
+                        }
+                        
+                        let final_x = if target_area.width < inner.width { inner.x + (inner.width - target_area.width) / 2 }
+                                     else { inner.x.saturating_add_signed(px as i16) };
+                        let final_y = if target_area.height < inner.height { inner.y + (inner.height - target_area.height) / 2 }
+                                     else { inner.y.saturating_add_signed(py as i16) };
+                        
+                        f.render_widget(ratatui_image::Image::new(img_protocol), Rect::new(final_x, final_y, target_area.width, target_area.height));
+                    } else {
+                        f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
+                    }
                 }
             }
 
@@ -971,10 +1276,32 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                 f.render_widget(Paragraph::new(app.input_value.as_str()).block(Block::default().title(title).borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), input_area);
             }
 
-            if app.show_help {
-                let help_area = centered_rect(60, 60, f.area());
-                f.render_widget(Clear, help_area);
-                f.render_widget(Paragraph::new("\nq: Quit  ?: Help  Tab: Focus\nj/k: Move  h/l: Back/Enter\nSpace: Select/Mark  a: Actions\ne: Edit File  g: Go to Path\n").block(Block::default().title(" Help ").borders(Borders::ALL).bg(Color::Black)), help_area);
+            if app.show_guide_overlay {
+                let area = centered_rect(80, 80, f.area());
+                f.render_widget(Clear, area);
+                let guide_text = match app.view_mode {
+                    ViewMode::Explorer => {
+                        if app.focus == Focus::Preview {
+                            if app.preview_image.is_some() {
+                                "\n [ Image Preview Mode ]\n\n +/- or z/x : Zoom In/Out\n Arrow Keys : Pan Image\n Tab        : Back to Explorer\n Esc        : Back to Explorer\n ?          : Close this guide"
+                            } else {
+                                "\n [ Text Preview Mode ]\n\n Arrow Keys : Scroll Text\n Tab        : Back to Explorer\n Esc        : Back to Explorer\n ?          : Close this guide"
+                            }
+                        } else {
+                            "\n [ Explorer Mode ]\n\n q          : Quit\n j / k      : Move Selection\n h / l      : Parent Dir / Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path (od://, rc:// supported)\n t          : Task History\n n / z / D  : Sort by Name / Size / Date\n Tab        : Focus Preview\n ?          : Close this guide"
+                        }
+                    },
+                    ViewMode::Duplicates => {
+                         "\n [ Duplicates Mode ]\n\n Space      : Mark individual file\n A          : Mark ALL in group\n I          : Invert marks in group\n N / O      : Smart mark (Keep Newest / Oldest)\n x          : Delete all marked\n Esc        : Back to Explorer\n ?          : Close this guide"
+                    },
+                    ViewMode::Search => {
+                         "\n [ Search Results Mode ]\n\n Enter      : Go to file in Explorer\n Esc        : Back to Explorer\n ?          : Close this guide"
+                    },
+                    ViewMode::Tasks => {
+                         "\n [ Task History Mode ]\n\n Enter      : Jump to result / Show details\n x / c      : Cancel running task\n Esc        : Back to Explorer\n ?          : Close this guide"
+                    }
+                };
+                f.render_widget(Paragraph::new(guide_text).block(Block::default().title(" Detailed Help (Context Aware) ").borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), area);
             }
 
             if app.waiting_to_quit {
@@ -1003,6 +1330,23 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                             app.ctrl_a_active = false;
                             if let Some(input) = key_to_bytes(key) { let _ = session.send_input(&input); }
                         }
+                    }
+                }
+                else if app.focus == Focus::Preview {
+                    match key.code {
+                        KeyCode::Char('+') | KeyCode::Char('=') => app.zoom_preview(0.1),
+                        KeyCode::Char('-') | KeyCode::Char('_') => app.zoom_preview(-0.1),
+                        KeyCode::Char('z') => app.zoom_preview(0.1),
+                        KeyCode::Char('x') => app.zoom_preview(-0.1),
+                        KeyCode::Char('m') => app.cycle_image_scale_mode(),
+                        KeyCode::Char('b') => app.cycle_image_background(),
+                        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+                        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+                        KeyCode::Left | KeyCode::Char('h') => app.move_preview_horizontal(-1),
+                        KeyCode::Right | KeyCode::Char('l') => app.move_preview_horizontal(1),
+                        KeyCode::Tab => app.toggle_focus(),
+                        KeyCode::Esc => { app.focus = Focus::Explorer; }
+                        _ => {}
                     }
                 }
                 else if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') { app.cancel_task(); }
@@ -1089,7 +1433,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                 } else {
                     match key.code {
                         KeyCode::Char('q') => if app.request_quit() { break; },
-                        KeyCode::Char('?') => app.toggle_help(),
+                        KeyCode::Char('?') => app.toggle_guide_overlay(),
                         KeyCode::Tab => { app.error_message = None; app.toggle_focus(); },
                         KeyCode::Char('a') if app.view_mode == ViewMode::Explorer => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); }
                         KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); }

@@ -1,10 +1,29 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+pub enum ImageScaleMode {
+    #[default]
+    FitAll,
+    FitWidth,
+    FitHeight,
+    ActualSize,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+pub enum ImageBackground {
+    None,
+    Gray,
+    #[default]
+    Checkerboard,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default = "default_confirm_quit")]
     pub confirm_quit: bool,
+    #[serde(default = "default_reverse_scroll")]
+    pub reverse_scroll: bool,
     #[serde(default = "default_preview_max_size")]
     pub preview_max_size: u64,
     #[serde(default = "default_theme_color")]
@@ -15,6 +34,10 @@ pub struct Config {
     pub show_current: bool,
     #[serde(default = "default_duplicate_preview")]
     pub duplicate_preview: bool,
+    #[serde(default)]
+    pub image_scale_mode: ImageScaleMode,
+    #[serde(default)]
+    pub image_background: ImageBackground,
     #[serde(default)]
     pub editor_command: Option<String>,
     #[serde(default)]
@@ -81,6 +104,9 @@ pub struct ActionConfig {
 fn default_action_confirm() -> bool { false }
 
 fn default_confirm_quit() -> bool { true }
+
+fn default_reverse_scroll() -> bool { false }
+
 fn default_preview_max_size() -> u64 { 1_048_576 } // 1MB
 fn default_theme_color() -> String { "Yellow".to_string() }
 fn default_show_dotdot() -> bool { true }
@@ -101,11 +127,14 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             confirm_quit: true,
+            reverse_scroll: false,
             preview_max_size: 1_048_576,
             theme_color: "Yellow".to_string(),
             show_dotdot: true,
             show_current: true,
             duplicate_preview: true,
+            image_scale_mode: ImageScaleMode::default(),
+            image_background: ImageBackground::default(),
             editor_command: None,
             storage: StorageConfig::default(),
             actions: default_actions(),
