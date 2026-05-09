@@ -16,7 +16,7 @@ use syntect::parsing::SyntaxSet;
 use syntect::highlighting::ThemeSet;
 use ratatui_image::picker::Picker;
 use sysinfo::System;
-use image::GenericImageView;
+use image::{GenericImageView, imageops};
 use crate::core::{StorageBackend, local::LocalBackend, FileMetadata, ProgressUpdate, DuplicateDetector, SearchEngine, TaskData, ActionRunner, config::{Config, ActionConfig, ImageScaleMode, ImageBackground}, terminal::TerminalSession};
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +58,7 @@ pub struct App {
     pub action_menu_open: bool,
     pub active_terminal: Option<PathBuf>, // Key to terminals map
     pub terminals: HashMap<PathBuf, TerminalSession>,
+    pub original_image: Option<image::DynamicImage>,
     pub preview_image: Option<ratatui_image::protocol::Protocol>,
     pub preview_image_dims: (u32, u32),
     pub preview_zoom: f32,
@@ -197,7 +198,10 @@ impl App {
             config: final_config.clone(),
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
-            picker: Picker::from_query_stdio().ok(),
+            picker: Picker::from_query_stdio().ok().or_else(|| {
+                log::warn!("Terminal query failed, falling back to Halfblocks");
+                Some(Picker::halfblocks())
+            }),
             waiting_to_quit: false,
             marked_paths: HashSet::new(),
             selected_paths: HashSet::new(),
@@ -206,6 +210,7 @@ impl App {
             action_menu_open: false,
             active_terminal: None,
             terminals: HashMap::new(),
+            original_image: None,
             preview_image: None,
             preview_image_dims: (0, 0),
             preview_zoom: 1.0,
@@ -316,6 +321,83 @@ impl App {
         content.to_string()
     }
 
+    fn render_image_preview(&mut self, f: &mut ratatui::Frame, area: Rect, block: Block) {
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        if self.original_image.is_none() || self.preview_image.is_none() { return; }
+        let orig = self.original_image.as_ref().unwrap();
+
+        // Draw background
+        match self.image_background {
+            ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
+            ImageBackground::Checkerboard => {
+                let mut checkerboard = Vec::new();
+                for y in 0..inner.height {
+                    let mut line = Vec::new();
+                    for x in 0..inner.width {
+                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
+                        line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
+                    }
+                    checkerboard.push(ratatui::text::Line::from(line));
+                }
+                f.render_widget(Paragraph::new(checkerboard), inner);
+            }
+            ImageBackground::None => {}
+        }
+
+        if let Some(picker) = &mut self.picker {
+            let (iw, ih) = (orig.width() as f32, orig.height() as f32);
+            let fs = picker.font_size();
+            let cell_aspect = if fs.0 > 0 && fs.1 > 0 { fs.0 as f32 / fs.1 as f32 } else { 0.5 };
+            
+            // Calculate total virtual size based on mode and zoom
+            let aspect = iw / ih;
+
+            let (tw, th) = match self.image_scale_mode {
+                ImageScaleMode::FitAll => {
+                    let v_aspect = (inner.width as f32) / (inner.height as f32 / cell_aspect);
+                    if aspect > v_aspect {
+                        (inner.width as f32, inner.width as f32 / aspect * cell_aspect)
+                    } else {
+                        (inner.height as f32 / cell_aspect * aspect, inner.height as f32)
+                    }
+                }
+                ImageScaleMode::FitWidth => (inner.width as f32, inner.width as f32 / aspect * cell_aspect),
+                ImageScaleMode::FitHeight => (inner.height as f32 / cell_aspect * aspect, inner.height as f32),
+                ImageScaleMode::ActualSize => (iw * cell_aspect, ih),
+            };
+
+            let zoom = self.preview_zoom;
+            let final_tw = tw * zoom;
+            let final_th = th * zoom;
+
+            // Pan state
+            let (px, py) = self.preview_pan;
+            
+            // Viewport in virtual coords
+            let vx = if final_tw <= inner.width as f32 { (final_tw - inner.width as f32) / 2.0 } else { -px as f32 };
+            let vy = if final_th <= inner.height as f32 { (final_th - inner.height as f32) / 2.0 } else { -py as f32 };
+
+            // Determine which pixels of the original image to crop
+            let rw = iw / final_tw;
+            let rh = ih / final_th;
+
+            let crop_x = (vx * rw).max(0.0) as u32;
+            let crop_y = (vy * rh).max(0.0) as u32;
+            let crop_w = (inner.width as f32 * rw).min(iw - crop_x as f32) as u32;
+            let crop_h = (inner.height as f32 * rh).min(ih - crop_y as f32) as u32;
+
+            if crop_w > 0 && crop_h > 0 {
+                let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
+                // Create protocol for just the visible area
+                if let Ok(new_protocol) = picker.new_protocol(cropped, inner, ratatui_image::Resize::Fit(None)) {
+                    f.render_widget(ratatui_image::Image::new(&new_protocol), inner);
+                }
+            }
+        }
+    }
+
     pub async fn refresh(&mut self) -> Result<()> {
         log::debug!("Refreshing directory: {:?}", self.current_dir);
         let mut entries = self.backend.list_directory(&self.current_dir).await?;
@@ -374,19 +456,23 @@ impl App {
 
         if let Some(picker) = &mut self.picker {
             match image::load_from_memory(&data) {
-                Ok(mut dyn_img) => {
-                    // Memory optimization: Downscale if image is extremely large (e.g. > 4000px)
+                Ok(dyn_img) => {
                     let (w, h) = dyn_img.dimensions();
+                    // Store original for panning/cropping
+                    self.original_image = Some(dyn_img.clone());
+                    
+                    // Initial preview: scaled to FitAll for metadata
+                    let mut preview_img = dyn_img;
                     if w > 4000 || h > 4000 {
-                        dyn_img = dyn_img.thumbnail(4000, 4000);
+                        preview_img = preview_img.thumbnail(4000, 4000);
                     }
 
-                    if let Ok(protocol) = picker.new_protocol(dyn_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
+                    if let Ok(protocol) = picker.new_protocol(preview_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
                         self.preview_image = Some(protocol);
                         self.preview_image_dims = (w, h);
                         self.preview_zoom = 1.0;
                         self.preview_pan = (0, 0);
-                        self.image_scale_mode = ImageScaleMode::FitAll; // Default to FitAll for new images
+                        self.image_scale_mode = self.config.image_scale_mode; // Reset to user default
                         self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
                     } else {
                         self.preview_image = None;
@@ -547,8 +633,8 @@ impl App {
         }
 
         if self.focus == Focus::Preview && self.preview_image.is_some() {
-            // Panning logic: arrow up/down
-            self.preview_pan.1 = self.preview_pan.1 + (delta * 5);
+            // Pixel-based panning: shift viewport
+            self.preview_pan.1 += delta * 20; 
             return;
         }
 
@@ -592,7 +678,7 @@ impl App {
             delta = -delta;
         }
         if self.focus == Focus::Preview && self.preview_image.is_some() {
-            self.preview_pan.0 += delta * 5;
+            self.preview_pan.0 += delta * 20;
         }
     }
 
@@ -1005,74 +1091,8 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         if let Some(_) = app.terminals.get(path) {
                             f.render_widget(Paragraph::new(format!("Terminal active for: {}\n\nFocus with Tab or switch to terminal.", path.display())).block(pb), chunks[1]);
                         }
-                    } else if let Some(img_protocol) = &app.preview_image {
-                        let inner = pb.inner(chunks[1]);
-                        f.render_widget(pb, chunks[1]);
-                        
-                        // Draw background efficiently
-                        match app.image_background {
-                            ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
-                            ImageBackground::Checkerboard => {
-                                let mut checkerboard = Vec::new();
-                                for y in 0..inner.height {
-                                    let mut line = Vec::new();
-                                    for x in 0..inner.width {
-                                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
-                                        line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
-                                    }
-                                    checkerboard.push(ratatui::text::Line::from(line));
-                                }
-                                f.render_widget(Paragraph::new(checkerboard), inner);
-                            }
-                            ImageBackground::None => {}
-                        }
-
-                        let zoom = app.preview_zoom;
-                        let (px, py) = app.preview_pan;
-                        let (iw, ih) = app.preview_image_dims;
-                        
-                        let mut target_area = inner;
-                        if iw > 0 && ih > 0 {
-                            match app.image_scale_mode {
-                                ImageScaleMode::FitAll => {}
-                                ImageScaleMode::FitWidth => {
-                                    let aspect = (ih as f32) / (iw as f32);
-                                    target_area.height = (target_area.width as f32 * aspect * 2.0) as u16;
-                                }
-                                ImageScaleMode::FitHeight => {
-                                    let aspect = (iw as f32) / (ih as f32);
-                                    target_area.width = (target_area.height as f32 * aspect * 0.5) as u16;
-                                }
-                                ImageScaleMode::ActualSize => {
-                                    target_area.width = (iw as f32 * 0.5) as u16;
-                                    target_area.height = ih as u16;
-                                }
-                            }
-                        }
-
-                        if zoom != 1.0 {
-                            target_area.width = (target_area.width as f32 * zoom) as u16;
-                            target_area.height = (target_area.height as f32 * zoom) as u16;
-                        }
-                        
-                        // Use i32 for viewport calculation
-                        let view_x = (inner.x as i32) + px;
-                        let view_y = (inner.y as i32) + py;
-                        
-                        // Centering if smaller
-                        let final_x = if target_area.width < inner.width { (inner.x as i32) + (inner.width as i32 - target_area.width as i32) / 2 } else { view_x };
-                        let final_y = if target_area.height < inner.height { (inner.y as i32) + (inner.height as i32 - target_area.height as i32) / 2 } else { view_y };
-                        
-                        // We provide a rect that can start off-screen
-                        // ratatui-image handles the actual terminal-level clipping
-                        let render_rect = Rect {
-                            x: final_x.max(0).min(u16::MAX as i32) as u16,
-                            y: final_y.max(0).min(u16::MAX as i32) as u16,
-                            width: target_area.width,
-                            height: target_area.height,
-                        };
-                        
-                        f.render_widget(ratatui_image::Image::new(img_protocol), render_rect);
+                    } else if let Some(_) = &app.preview_image {
+                        app.render_image_preview(f, chunks[1], pb);
                     } else {
                         f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
                     }
@@ -1092,61 +1112,8 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     f.render_stateful_widget(List::new(paths).highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(Block::default().title(" Paths ").borders(Borders::ALL).border_style(if app.focus == Focus::DuplicatePaths { Style::default().fg(theme_color) } else { Style::default() })), paths_area, &mut app.path_list_state);
                     if let Some(p_area) = preview_area {
                         let pb = Block::default().title(" Preview ").borders(Borders::ALL).border_style(if app.focus == Focus::Preview { Style::default().fg(theme_color) } else { Style::default() });
-                        if let Some(img_protocol) = &app.preview_image {
-                            let inner = pb.inner(p_area);
-                            f.render_widget(pb, p_area);
-                            
-                            match app.image_background {
-                                ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
-                                ImageBackground::Checkerboard => {
-                                    let mut checkerboard = Vec::new();
-                                    for y in 0..inner.height {
-                                        let mut line = Vec::new();
-                                        for x in 0..inner.width {
-                                            let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
-                                            line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
-                                        }
-                                        checkerboard.push(ratatui::text::Line::from(line));
-                                    }
-                                    f.render_widget(Paragraph::new(checkerboard), inner);
-                                }
-                                ImageBackground::None => {}
-                            }
-
-                            let zoom = app.preview_zoom;
-                            let (px, py) = app.preview_pan;
-                            let (iw, ih) = app.preview_image_dims;
-                            
-                            let mut target_area = inner;
-                            if iw > 0 && ih > 0 {
-                                match app.image_scale_mode {
-                                    ImageScaleMode::FitAll => {}
-                                    ImageScaleMode::FitWidth => {
-                                        let aspect = (ih as f32) / (iw as f32);
-                                        target_area.height = (target_area.width as f32 * aspect * 2.0).max(inner.height as f32) as u16;
-                                    }
-                                    ImageScaleMode::FitHeight => {
-                                        let aspect = (iw as f32) / (ih as f32);
-                                        target_area.width = (target_area.height as f32 * aspect * 0.5).max(target_area.width as f32) as u16;
-                                    }
-                                    ImageScaleMode::ActualSize => {
-                                        target_area.width = (iw as f32 * 0.5) as u16;
-                                        target_area.height = ih as u16;
-                                    }
-                                }
-                            }
-
-                            if zoom != 1.0 {
-                                target_area.width = (target_area.width as f32 * zoom) as u16;
-                                target_area.height = (target_area.height as f32 * zoom) as u16;
-                            }
-                            
-                            let final_x = if target_area.width < inner.width { inner.x + (inner.width - target_area.width) / 2 }
-                                         else { inner.x.saturating_add_signed(px as i16) };
-                            let final_y = if target_area.height < inner.height { inner.y + (inner.height - target_area.height) / 2 }
-                                         else { inner.y.saturating_add_signed(py as i16) };
-                            
-                            f.render_widget(ratatui_image::Image::new(img_protocol), Rect::new(final_x, final_y, target_area.width, target_area.height));
+                        if let Some(_) = &app.preview_image {
+                            app.render_image_preview(f, p_area, pb);
                         } else {
                             f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), p_area);
                         }
@@ -1161,61 +1128,8 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     };
                     f.render_stateful_widget(List::new(items).highlight_style(Style::default().bg(Color::Blue).fg(Color::White)).block(Block::default().title(title).borders(Borders::ALL).border_style(if app.focus == Focus::Explorer { Style::default().fg(theme_color) } else { Style::default() })), chunks[0], &mut app.list_state);
                     let pb = Block::default().title(" Details ").borders(Borders::ALL).border_style(if app.focus == Focus::Preview { Style::default().fg(theme_color) } else { Style::default() });
-                    if let Some(img_protocol) = &app.preview_image {
-                        let inner = pb.inner(chunks[1]);
-                        f.render_widget(pb, chunks[1]);
-
-                        match app.image_background {
-                            ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
-                            ImageBackground::Checkerboard => {
-                                let mut checkerboard = Vec::new();
-                                for y in 0..inner.height {
-                                    let mut line = Vec::new();
-                                    for x in 0..inner.width {
-                                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
-                                        line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
-                                    }
-                                    checkerboard.push(ratatui::text::Line::from(line));
-                                }
-                                f.render_widget(Paragraph::new(checkerboard), inner);
-                            }
-                            ImageBackground::None => {}
-                        }
-
-                        let zoom = app.preview_zoom;
-                        let (px, py) = app.preview_pan;
-                        let (iw, ih) = app.preview_image_dims;
-                        
-                        let mut target_area = inner;
-                        if iw > 0 && ih > 0 {
-                            match app.image_scale_mode {
-                                ImageScaleMode::FitAll => {}
-                                ImageScaleMode::FitWidth => {
-                                    let aspect = (ih as f32) / (iw as f32);
-                                    target_area.height = (target_area.width as f32 * aspect * 2.0).max(inner.height as f32) as u16;
-                                }
-                                ImageScaleMode::FitHeight => {
-                                    let aspect = (iw as f32) / (ih as f32);
-                                    target_area.width = (target_area.height as f32 * aspect * 0.5).max(target_area.width as f32) as u16;
-                                }
-                                ImageScaleMode::ActualSize => {
-                                    target_area.width = (iw as f32 * 0.5) as u16;
-                                    target_area.height = ih as u16;
-                                }
-                            }
-                        }
-
-                        if zoom != 1.0 {
-                            target_area.width = (target_area.width as f32 * zoom) as u16;
-                            target_area.height = (target_area.height as f32 * zoom) as u16;
-                        }
-                        
-                        let final_x = if target_area.width < inner.width { inner.x + (inner.width - target_area.width) / 2 }
-                                     else { inner.x.saturating_add_signed(px as i16) };
-                        let final_y = if target_area.height < inner.height { inner.y + (inner.height - target_area.height) / 2 }
-                                     else { inner.y.saturating_add_signed(py as i16) };
-                        
-                        f.render_widget(ratatui_image::Image::new(img_protocol), Rect::new(final_x, final_y, target_area.width, target_area.height));
+                    if let Some(_) = &app.preview_image {
+                        app.render_image_preview(f, chunks[1], pb);
                     } else {
                         f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
                     }

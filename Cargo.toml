@@ -26,8 +26,9 @@ oauth2 = "4.4"
 # Previews & Utils
 syntect = "5.2"
 image = "0.25"
-ratatui-image = { version = "10.0", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "10.0", default-features = false, features = ["crossterm", "image-defaults", "tokio"] }
 sysinfo = "0.30"
+
 # zip = "1.1"
 # tar = "0.4"
 # flate2 = "1.0"
