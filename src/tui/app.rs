@@ -69,6 +69,9 @@ pub struct App {
     pub action_inputs: Vec<String>,
     pub action_placeholders: Vec<(usize, String)>,
     pub action_focus_idx: usize,
+    pub explorer_area: Rect,
+    pub preview_area: Rect,
+    pub last_click: Option<(std::time::Instant, u16, u16)>,
 }
 
 pub struct TaskRecord {
@@ -216,6 +219,9 @@ impl App {
             action_inputs: Vec::new(),
             action_placeholders: Vec::new(),
             action_focus_idx: 0,
+            explorer_area: Rect::default(),
+            preview_area: Rect::default(),
+            last_click: None,
         };
         app.refresh().await?;
         Ok(app)

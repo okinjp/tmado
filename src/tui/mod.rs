@@ -6,7 +6,7 @@ use ratatui::{
     style::{Color, Modifier, Style, Stylize},
 };
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind, MouseButton},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -73,6 +73,9 @@ pub struct App {
     pub action_inputs: Vec<String>,
     pub action_placeholders: Vec<(usize, String)>,
     pub action_focus_idx: usize,
+    pub explorer_area: Rect,
+    pub preview_area: Rect,
+    pub last_click: Option<(std::time::Instant, u16, u16)>,
 }
 
 pub struct TaskRecord {
@@ -225,6 +228,9 @@ impl App {
             action_inputs: Vec::new(),
             action_placeholders: Vec::new(),
             action_focus_idx: 0,
+            explorer_area: Rect::default(),
+            preview_area: Rect::default(),
+            last_click: None,
         };
         app.refresh().await?;
         Ok(app)
@@ -707,6 +713,62 @@ impl App {
         };
     }
 
+    pub async fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let (x, y) = (mouse.column, mouse.row);
+                if x >= self.explorer_area.x && x < self.explorer_area.x + self.explorer_area.width &&
+                   y >= self.explorer_area.y && y < self.explorer_area.y + self.explorer_area.height {
+                    self.focus = Focus::Explorer;
+                    
+                    // Click to select
+                    let header_height = 1;
+                    let border_height = 1;
+                    let top_offset = self.explorer_area.y + border_height + header_height;
+                    if y >= top_offset && y < self.explorer_area.y + self.explorer_area.height - border_height {
+                        let clicked_row = (y - top_offset) as usize;
+                        let offset = self.table_state.offset();
+                        let index = offset + clicked_row;
+                        if index < self.entries.len() {
+                            self.table_state.select(Some(index));
+                            let _ = self.update_preview().await;
+                        }
+                    }
+
+                    let now = std::time::Instant::now();
+                    if let Some((last_time, last_x, last_y)) = self.last_click {
+                        if now.duration_since(last_time).as_millis() < 500 && x == last_x && y == last_y {
+                            // Double click action
+                            if self.view_mode == ViewMode::Explorer {
+                                let selected = self.table_state.selected().unwrap_or(0);
+                                if let Some(entry) = self.entries.get(selected).cloned() {
+                                    if entry.is_dir {
+                                        self.current_dir = entry.path;
+                                        self.refresh().await?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.last_click = Some((now, x, y));
+                } else if x >= self.preview_area.x && x < self.preview_area.x + self.preview_area.width &&
+                          y >= self.preview_area.y && y < self.preview_area.y + self.preview_area.height {
+                    self.focus = Focus::Preview;
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                self.move_selection(-3);
+                let _ = self.update_preview().await;
+            }
+            MouseEventKind::ScrollDown => {
+                self.move_selection(3);
+                let _ = self.update_preview().await;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn toggle_focus(&mut self) {
         self.focus = match (self.view_mode.clone(), self.focus) {
             (ViewMode::Explorer, Focus::Explorer) => Focus::Preview,
@@ -1027,7 +1089,9 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
         terminal.draw(|f| {
             let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
             let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
-
+            
+            app.explorer_area = chunks[0];
+            app.preview_area = chunks[1];
 
             let status_bar = match (app.is_loading, &app.current_progress, &app.view_mode, &app.error_message) {
                 (_, _, _, Some(err)) => format!(" ERROR: {}", err),
@@ -1226,9 +1290,13 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
         })?;
 
         if event::poll(std::time::Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if app.waiting_to_quit { match key.code { KeyCode::Char('y') | KeyCode::Char('Y') => break, KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.waiting_to_quit = false, _ => {} } }
-                else if app.focus == Focus::Terminal && app.active_terminal.is_some() {
+            match event::read()? {
+                Event::Mouse(mouse) => {
+                    app.handle_mouse_event(mouse).await?;
+                }
+                Event::Key(key) => {
+                    if app.waiting_to_quit { match key.code { KeyCode::Char('y') | KeyCode::Char('Y') => break, KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.waiting_to_quit = false, _ => {} } }
+                    else if app.focus == Focus::Terminal && app.active_terminal.is_some() {
                     let path = app.active_terminal.as_ref().unwrap().clone();
                     let session = app.terminals.get_mut(&path).unwrap();
                     match key.code {
@@ -1423,7 +1491,9 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     }
                 }
             }
+            _ => {}
         }
+    }
         
         // Terminal Auto-Focus check
         let mut to_remove = None;
@@ -1526,6 +1596,37 @@ mod tests {
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.refresh().await?;
         assert_eq!(app.table_state.selected().is_some(), true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_app_mouse_focus() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        
+        app.explorer_area = Rect::new(0, 0, 10, 10);
+        app.preview_area = Rect::new(10, 0, 10, 10);
+        
+        // Click explorer
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        }).await?;
+        assert_eq!(app.focus, Focus::Explorer);
+        
+        // Click preview
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        }).await?;
+        assert_eq!(app.focus, Focus::Preview);
+        
         Ok(())
     }
 }
