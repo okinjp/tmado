@@ -4,8 +4,10 @@ use ratatui::{
     style::{Color, Style},
     Frame,
 };
+use crossterm::event::{Event, KeyCode};
+use anyhow::Result;
 use crate::tui::app::{App, Focus, ViewMode};
-use crate::tui::components::Component;
+use crate::tui::components::{Component, Message};
 use crate::tui::utils::centered_rect;
 
 pub struct GuideOverlayComponent;
@@ -51,5 +53,18 @@ impl Component for GuideOverlayComponent {
                 .block(Block::default().title(" Guide ").borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), 
             area
         );
+    }
+
+    async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if let Event::Key(key) = event {
+            match key.code {
+                KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                    app.show_guide_overlay = false;
+                    return Ok(Message::Consume);
+                }
+                _ => {}
+            }
+        }
+        Ok(Message::None)
     }
 }

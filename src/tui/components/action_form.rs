@@ -4,9 +4,11 @@ use ratatui::{
     style::{Color, Style, Stylize},
     Frame,
 };
+use crossterm::event::{Event, KeyCode};
+use anyhow::Result;
 use std::path::PathBuf;
 use crate::tui::app::{App, InputMode};
-use crate::tui::components::Component;
+use crate::tui::components::{Component, Message};
 use crate::tui::utils::centered_rect;
 use crate::core::ActionRunner;
 
@@ -100,5 +102,49 @@ impl Component for ActionFormComponent {
                 .alignment(ratatui::layout::Alignment::Center), 
             btn_chunks[1]
         );
+    }
+
+    async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if let Event::Key(key) = event {
+            let field_count = app.action_placeholders.len();
+            match key.code {
+                KeyCode::Tab | KeyCode::Down => { 
+                    app.action_focus_idx = (app.action_focus_idx + 1) % (field_count + 2); 
+                    return Ok(Message::Consume);
+                }
+                KeyCode::BackTab | KeyCode::Up => { 
+                    app.action_focus_idx = if app.action_focus_idx == 0 { field_count + 1 } else { app.action_focus_idx - 1 }; 
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Enter => {
+                    if app.action_focus_idx < field_count { 
+                        app.action_focus_idx += 1; 
+                    } else if app.action_focus_idx == field_count { 
+                        if let Err(e) = app.execute_pending_action() { 
+                            return Ok(Message::Error(e.to_string())); 
+                        } 
+                    } else { 
+                        app.input_mode = InputMode::Normal; 
+                        app.pending_action = None; 
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Esc => { 
+                    app.input_mode = InputMode::Normal; 
+                    app.pending_action = None; 
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char(c) if app.action_focus_idx < field_count => { 
+                    app.action_inputs[app.action_focus_idx].push(c); 
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Backspace if app.action_focus_idx < field_count => { 
+                    app.action_inputs[app.action_focus_idx].pop(); 
+                    return Ok(Message::Consume);
+                }
+                _ => {}
+            }
+        }
+        Ok(Message::None)
     }
 }

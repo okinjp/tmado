@@ -4,8 +4,10 @@ use ratatui::{
     style::{Color, Modifier, Style, Stylize},
     Frame,
 };
+use crossterm::event::{Event, KeyCode};
+use anyhow::Result;
 use crate::tui::app::{App, Focus, ViewMode};
-use crate::tui::components::Component;
+use crate::tui::components::{Component, Message};
 use crate::tui::utils::map_color;
 
 pub struct PreviewComponent;
@@ -60,6 +62,10 @@ impl Component for PreviewComponent {
                     lines.push(ratatui::text::Line::from(line));
                 }
                 f.render_widget(Paragraph::new(lines).block(pb), area);
+                
+                // Set cursor position for terminal
+                let cursor = screen.cursor_position();
+                f.set_cursor_position((area.x + 1 + cursor.1, area.y + 1 + cursor.0));
             }
         } else {
             match app.view_mode {
@@ -86,5 +92,28 @@ impl Component for PreviewComponent {
                 }
             }
         }
+    }
+
+    async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if let Event::Key(key) = event {
+            match key.code {
+                KeyCode::Char('+') | KeyCode::Char('=') => { app.zoom_preview(0.1); return Ok(Message::Consume); }
+                KeyCode::Char('-') | KeyCode::Char('_') => { app.zoom_preview(-0.1); return Ok(Message::Consume); }
+                KeyCode::Char('z') => { app.zoom_preview(0.1); return Ok(Message::Consume); }
+                KeyCode::Char('x') => { app.zoom_preview(-0.1); return Ok(Message::Consume); }
+                KeyCode::Char('m') => { app.cycle_image_scale_mode(); return Ok(Message::Consume); }
+                KeyCode::Char('b') => { app.cycle_image_background(); return Ok(Message::Consume); }
+                
+                KeyCode::Up | KeyCode::Char('k') => { app.move_selection(-1); return Ok(Message::Consume); }
+                KeyCode::Down | KeyCode::Char('j') => { app.move_selection(1); return Ok(Message::Consume); }
+                KeyCode::Left | KeyCode::Char('h') => { app.move_preview_horizontal(-1); return Ok(Message::Consume); }
+                KeyCode::Right | KeyCode::Char('l') => { app.move_preview_horizontal(1); return Ok(Message::Consume); }
+                
+                KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
+                KeyCode::Esc => { app.focus = Focus::Explorer; return Ok(Message::Consume); }
+                _ => {}
+            }
+        }
+        Ok(Message::None)
     }
 }

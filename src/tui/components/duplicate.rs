@@ -4,8 +4,10 @@ use ratatui::{
     style::{Color, Style},
     Frame,
 };
+use crossterm::event::{Event, KeyCode};
+use anyhow::Result;
 use crate::tui::app::{App, Focus, ViewMode};
-use crate::tui::components::Component;
+use crate::tui::components::{Component, Message};
 
 pub struct DuplicateComponent;
 
@@ -104,5 +106,30 @@ impl Component for DuplicateComponent {
                 );
             }
         }
+    }
+
+    async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if let Event::Key(key) = event {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => { app.move_selection(-1); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                KeyCode::Down | KeyCode::Char('j') => { app.move_selection(1); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                KeyCode::Char(' ') => { app.toggle_mark(); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                KeyCode::Char('A') => { app.mark_all_in_group(); return Ok(Message::Consume); }
+                KeyCode::Char('I') => { app.invert_marks_in_group(); return Ok(Message::Consume); }
+                KeyCode::Char('N') => { let _ = app.mark_smart(true).await; return Ok(Message::Consume); }
+                KeyCode::Char('O') => { let _ = app.mark_smart(false).await; return Ok(Message::Consume); }
+                KeyCode::Char('x') => { if !app.marked_paths.is_empty() { let _ = app.delete_marked().await; } return Ok(Message::Consume); }
+                
+                KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
+                KeyCode::Esc => { 
+                    app.view_mode = ViewMode::Explorer; 
+                    app.focus = Focus::Explorer; 
+                    let _ = app.refresh().await; 
+                    return Ok(Message::Consume); 
+                }
+                _ => {}
+            }
+        }
+        Ok(Message::None)
     }
 }

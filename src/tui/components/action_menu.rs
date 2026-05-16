@@ -4,8 +4,13 @@ use ratatui::{
     style::{Color, Style},
     Frame,
 };
-use crate::tui::app::App;
-use crate::tui::components::Component;
+use crossterm::event::{Event, KeyCode};
+use anyhow::Result;
+use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
+use crate::tui::app::{App, InputMode, TaskStatus, TaskRecord};
+use crate::core::{ActionRunner, TaskData};
+use crate::tui::components::{Component, Message};
 use crate::tui::utils::centered_rect;
 
 pub struct ActionMenuComponent;
@@ -43,5 +48,54 @@ impl Component for ActionMenuComponent {
             menu_area, 
             &mut app.action_menu_state
         );
+    }
+
+    async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if let Event::Key(key) = event {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => { 
+                    app.action_menu_open = false; 
+                    app.menu_position = None; 
+                    return Ok(Message::Consume); 
+                }
+                KeyCode::Up | KeyCode::Char('k') => { app.move_selection(-1); return Ok(Message::Consume); }
+                KeyCode::Down | KeyCode::Char('j') => { app.move_selection(1); return Ok(Message::Consume); }
+                KeyCode::Enter => {
+                    let idx = app.action_menu_state.selected().unwrap_or(0);
+                    let action = app.config.actions.get(idx).cloned();
+                    app.action_menu_open = false;
+                    if let Some(a) = action {
+                        let placeholders = ActionRunner::get_placeholders(&a.command);
+                        if !a.confirm && placeholders.is_empty() {
+                            let selected: Vec<PathBuf> = if app.selected_paths.is_empty() {
+                                app.entries.get(app.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
+                            } else { app.selected_paths.iter().cloned().collect() };
+                            let cmd_str = ActionRunner::format_command(&a.command, &selected, &[]);
+                            let target = app.current_dir.join("__action__");
+                            if let Err(e) = app.start_terminal(target.clone(), &cmd_str, 20, 60) {
+                                return Ok(Message::Error(e.to_string()));
+                            } else {
+                                let task_id = app.tasks.len();
+                                let token = CancellationToken::new();
+                                app.tasks.push(TaskRecord {
+                                    id: task_id, description: format!("Action: {}", a.name), status: TaskStatus::Running,
+                                    data: Some(TaskData::Editor(target)), timestamp: chrono::Local::now(),
+                                    cwd: app.current_dir.clone(), cancel_token: Some(token),
+                                });
+                            }
+                        } else {
+                            app.pending_action = Some(a);
+                            app.action_placeholders = placeholders;
+                            app.action_inputs = vec!["".to_string(); app.action_placeholders.len()];
+                            app.action_focus_idx = 0;
+                            app.input_mode = InputMode::Action;
+                        }
+                    }
+                    return Ok(Message::Consume);
+                }
+                _ => {}
+            }
+        }
+        Ok(Message::None)
     }
 }
