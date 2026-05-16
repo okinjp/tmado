@@ -15,6 +15,8 @@ use anyhow::Result;
 mod app;
 mod components;
 mod utils;
+mod events;
+mod handler;
 
 pub use app::{App, Focus, ViewMode, InputMode, TaskStatus};
 use components::{Component, Message};
@@ -29,6 +31,9 @@ use components::duplicate::DuplicateComponent;
 use components::search::SearchComponent;
 use crate::core::{ProgressUpdate, TaskData};
 use crate::tui::utils::{centered_rect};
+use crate::tui::events::{TuiEvent, BackendEvent};
+use crate::tui::handler::EventHandler;
+use std::time::Duration;
 
 pub async fn run_tui(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>) -> Result<()> {
     setup_terminal()?;
@@ -65,6 +70,10 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             return Err(e);
         }
     };
+
+    let mut event_handler = EventHandler::new(Duration::from_millis(250));
+    let _ = event_handler.watch(&app.current_dir);
+    let mut last_watched_dir = app.current_dir.clone();
 
     let mut explorer = ExplorerComponent::new();
     let mut preview = PreviewComponent::new();
@@ -111,67 +120,87 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             }
         })?;
 
-        if event::poll(std::time::Duration::from_millis(50))? {
-            let event = event::read()?;
-            
-            // Priority 1: Waiting to quit
-            if app.waiting_to_quit {
-                if let Event::Key(key) = &event {
-                    match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') => break,
-                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.waiting_to_quit = false,
-                        _ => {}
+        if let Some(tui_event) = event_handler.next().await {
+            match tui_event {
+                TuiEvent::Input(event) => {
+                    // Priority 1: Waiting to quit
+                    if app.waiting_to_quit {
+                        if let Event::Key(key) = &event {
+                            match key.code {
+                                KeyCode::Char('y') | KeyCode::Char('Y') => break,
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.waiting_to_quit = false,
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Priority 2: Guide Overlay
+                    if app.show_guide_overlay {
+                        if let Message::Consume = guide_overlay.handle_event(&event, &mut app).await? {
+                            continue;
+                        }
+                    }
+
+                    // Priority 3: Action Menu
+                    if app.action_menu_open {
+                        if let Message::Consume = action_menu.handle_event(&event, &mut app).await? {
+                            continue;
+                        }
+                    }
+
+                    // Priority 4: Input Overlays
+                    if app.input_mode == InputMode::Action {
+                        if let Message::Consume = action_form.handle_event(&event, &mut app).await? {
+                            continue;
+                        }
+                    } else if app.input_mode != InputMode::Normal {
+                        if let Message::Consume = input_box.handle_event(&event, &mut app).await? {
+                            continue;
+                        }
+                    }
+
+                    // Priority 5: Focused Component
+                    let msg = match app.focus {
+                        Focus::Explorer => explorer.handle_event(&event, &mut app).await?,
+                        Focus::Preview => preview.handle_event(&event, &mut app).await?,
+                        Focus::Terminal => handle_terminal_event(&mut app, &event).await?,
+                        Focus::DuplicateGroups | Focus::DuplicatePaths => duplicate.handle_event(&event, &mut app).await?,
+                    };
+
+                    match msg {
+                        Message::Quit => break,
+                        Message::Consume => {}
+                        Message::Error(e) => app.error_message = Some(e),
+                        _ => {
+                            if let Event::Key(key) = &event {
+                                if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+                                    app.cancel_task();
+                                }
+                            }
+                        }
                     }
                 }
-                continue;
-            }
-
-            // Priority 2: Guide Overlay
-            if app.show_guide_overlay {
-                if let Message::Consume = guide_overlay.handle_event(&event, &mut app).await? {
-                    continue;
-                }
-            }
-
-            // Priority 3: Action Menu
-            if app.action_menu_open {
-                if let Message::Consume = action_menu.handle_event(&event, &mut app).await? {
-                    continue;
-                }
-            }
-
-            // Priority 4: Input Overlays
-            if app.input_mode == InputMode::Action {
-                if let Message::Consume = action_form.handle_event(&event, &mut app).await? {
-                    continue;
-                }
-            } else if app.input_mode != InputMode::Normal {
-                if let Message::Consume = input_box.handle_event(&event, &mut app).await? {
-                    continue;
-                }
-            }
-
-            // Priority 5: Focused Component
-            let msg = match app.focus {
-                Focus::Explorer => explorer.handle_event(&event, &mut app).await?,
-                Focus::Preview => preview.handle_event(&event, &mut app).await?,
-                Focus::Terminal => {
-                    // Terminal logic still in mod.rs for now or we can move it to terminal component
-                    handle_terminal_event(&mut app, &event).await?
-                }
-                Focus::DuplicateGroups | Focus::DuplicatePaths => duplicate.handle_event(&event, &mut app).await?,
-            };
-
-            match msg {
-                Message::Quit => break,
-                Message::Consume => {}
-                Message::Error(e) => app.error_message = Some(e),
-                _ => {
-                    // Global fallbacks
-                    if let Event::Key(key) = &event {
-                        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
-                            app.cancel_task();
+                TuiEvent::Backend(backend_event) => {
+                    match backend_event {
+                        BackendEvent::FileChanged(path) => {
+                            if let Some(parent) = path.parent() {
+                                if parent == app.current_dir {
+                                    let _ = app.refresh().await;
+                                }
+                            }
                         }
+                        BackendEvent::TaskFinished(msg) => {
+                            app.error_message = Some(format!("Task Finished: {}", msg));
+                        }
+                    }
+                }
+                TuiEvent::Tick => {
+                    // Refresh watcher if dir changed
+                    if app.current_dir != last_watched_dir {
+                        let _ = event_handler.unwatch(&last_watched_dir);
+                        let _ = event_handler.watch(&app.current_dir);
+                        last_watched_dir = app.current_dir.clone();
                     }
                 }
             }
