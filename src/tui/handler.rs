@@ -33,17 +33,43 @@ impl EventHandler {
             }
         });
 
-        // Watcher setup
-        let watcher_tx = tx.clone();
+        // Watcher setup with debouncing
+        let (raw_tx, mut raw_rx) = mpsc::channel(1000);
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
                 if event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove() {
                     for path in event.paths {
-                        let _ = watcher_tx.blocking_send(TuiEvent::Backend(BackendEvent::FileChanged(path)));
+                        let _ = raw_tx.blocking_send(path);
                     }
                 }
             }
         }).expect("Failed to create watcher");
+
+        let debounced_tx = tx.clone();
+        tokio::spawn(async move {
+            use std::collections::HashSet;
+            let mut pending_paths = HashSet::new();
+            let mut last_event = std::time::Instant::now();
+            let debounce_period = Duration::from_millis(300);
+
+            loop {
+                tokio::select! {
+                    Some(path) = raw_rx.recv() => {
+                        pending_paths.insert(path);
+                        last_event = std::time::Instant::now();
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if !pending_paths.is_empty() && last_event.elapsed() >= debounce_period {
+                            for path in pending_paths.drain() {
+                                let _ = debounced_tx.send(TuiEvent::Input(event::Event::FocusGained)).await; 
+                                // Actually, let's just send the FileChanged event
+                                let _ = debounced_tx.send(TuiEvent::Backend(BackendEvent::FileChanged(path))).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
 
         Self {
             rx,

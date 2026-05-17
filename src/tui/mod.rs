@@ -85,44 +85,50 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
     let mut duplicate = DuplicateComponent::new();
     let mut search = SearchComponent::new();
 
+    let mut should_redraw = true;
+
     loop {
-        terminal.draw(|f| {
-            let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
-            let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
-            
-            app.explorer_area = chunks[0];
-            app.preview_area = chunks[1];
+        if should_redraw {
+            terminal.draw(|f| {
+                let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
+                let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
+                
+                app.explorer_area = chunks[0];
+                app.preview_area = chunks[1];
 
-            status_bar.draw(f, main_chunks[1], &mut app);
+                status_bar.draw(f, main_chunks[1], &mut app);
 
-            match app.view_mode {
-                ViewMode::Explorer => {
-                    explorer.draw(f, chunks[0], &mut app);
-                    preview.draw(f, chunks[1], &mut app);
+                match app.view_mode {
+                    ViewMode::Explorer => {
+                        explorer.draw(f, chunks[0], &mut app);
+                        preview.draw(f, chunks[1], &mut app);
+                    }
+                    ViewMode::Duplicates => {
+                        duplicate.draw(f, main_chunks[0], &mut app);
+                    }
+                    ViewMode::Search | ViewMode::Tasks => {
+                        search.draw(f, main_chunks[0], &mut app);
+                    }
                 }
-                ViewMode::Duplicates => {
-                    duplicate.draw(f, main_chunks[0], &mut app);
-                }
-                ViewMode::Search | ViewMode::Tasks => {
-                    search.draw(f, main_chunks[0], &mut app);
-                }
-            }
 
-            action_menu.draw(f, f.area(), &mut app);
-            action_form.draw(f, f.area(), &mut app);
-            input_box.draw(f, f.area(), &mut app);
-            guide_overlay.draw(f, f.area(), &mut app);
+                action_menu.draw(f, f.area(), &mut app);
+                action_form.draw(f, f.area(), &mut app);
+                input_box.draw(f, f.area(), &mut app);
+                guide_overlay.draw(f, f.area(), &mut app);
 
-            if app.waiting_to_quit {
-                let confirm_area = centered_rect(40, 20, f.area());
-                f.render_widget(Clear, confirm_area);
-                f.render_widget(Paragraph::new("\n Are you sure you want to quit? \n\n (y)es / (n)o ").block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Red))).alignment(ratatui::layout::Alignment::Center), confirm_area);
-            }
-        })?;
+                if app.waiting_to_quit {
+                    let confirm_area = centered_rect(40, 20, f.area());
+                    f.render_widget(Clear, confirm_area);
+                    f.render_widget(Paragraph::new("\n Are you sure you want to quit? \n\n (y)es / (n)o ").block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Red))).alignment(ratatui::layout::Alignment::Center), confirm_area);
+                }
+            })?;
+            should_redraw = false;
+        }
 
         if let Some(tui_event) = event_handler.next().await {
             match tui_event {
                 TuiEvent::Input(event) => {
+                    should_redraw = true;
                     // Priority 1: Waiting to quit
                     if app.waiting_to_quit {
                         if let Event::Key(key) = &event {
@@ -182,6 +188,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     }
                 }
                 TuiEvent::Backend(backend_event) => {
+                    should_redraw = true;
                     match backend_event {
                         BackendEvent::FileChanged(path) => {
                             if let Some(parent) = path.parent() {
@@ -196,11 +203,16 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     }
                 }
                 TuiEvent::Tick => {
+                    // Redraw if loading (for progress bar) or terminal is active (for blink/output)
+                    if app.is_loading || app.active_terminal.is_some() {
+                        should_redraw = true;
+                    }
                     // Refresh watcher if dir changed
                     if app.current_dir != last_watched_dir {
                         let _ = event_handler.unwatch(&last_watched_dir);
                         let _ = event_handler.watch(&app.current_dir);
                         last_watched_dir = app.current_dir.clone();
+                        should_redraw = true;
                     }
                 }
             }
@@ -215,12 +227,23 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     if let Some(last) = app.tasks.iter_mut().rev().find(|t| matches!(t.data, Some(TaskData::Editor(_)))) {
                         last.status = TaskStatus::Finished;
                     }
+                    should_redraw = true;
                 }
             }
         }
-        if let Some(path) = to_remove { app.terminals.remove(&path); app.active_terminal = None; if app.focus == Focus::Terminal { app.focus = Focus::Explorer; } }
+        if let Some(path) = to_remove { app.terminals.remove(&path); app.active_terminal = None; if app.focus == Focus::Terminal { app.focus = Focus::Explorer; } should_redraw = true; }
 
-        if let Some(ref mut rx) = app.progress_rx { while let Ok(update) = rx.try_recv() { app.current_progress = Some(update.clone()); match update { ProgressUpdate::Finished(_, data) => { app.is_loading = false; app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Finished; last.data = data; } } ProgressUpdate::Error(e) => { app.is_loading = false; app.error_message = Some(e.clone()); app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Error(e); } } _ => {} } } }
+        if let Some(ref mut rx) = app.progress_rx { 
+            while let Ok(update) = rx.try_recv() { 
+                app.current_progress = Some(update.clone()); 
+                should_redraw = true;
+                match update { 
+                    ProgressUpdate::Finished(_, data) => { app.is_loading = false; app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Finished; last.data = data; } } 
+                    ProgressUpdate::Error(e) => { app.is_loading = false; app.error_message = Some(e.clone()); app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Error(e); } } 
+                    _ => {} 
+                } 
+            } 
+        }
     }
     Ok(())
 }

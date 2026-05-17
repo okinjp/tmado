@@ -47,8 +47,8 @@ pub struct App {
     pub cancel_token: Option<CancellationToken>,
     pub tasks: Vec<TaskRecord>,
     pub config: Config,
-    pub syntax_set: SyntaxSet,
-    pub theme_set: ThemeSet,
+    pub syntax_set: Option<Arc<SyntaxSet>>,
+    pub theme_set: Option<Arc<ThemeSet>>,
     pub picker: Option<ratatui_image::picker::Picker>,
     pub waiting_to_quit: bool,
     pub marked_paths: HashSet<PathBuf>,
@@ -200,8 +200,8 @@ impl App {
             cancel_token: None,
             tasks: Vec::new(),
             config: final_config.clone(),
-            syntax_set: SyntaxSet::load_defaults_newlines(),
-            theme_set: ThemeSet::load_defaults(),
+            syntax_set: None,
+            theme_set: None,
             picker: Picker::from_query_stdio().ok().or_else(|| {
                 log::warn!("Terminal query failed, falling back to Halfblocks");
                 Some(Picker::halfblocks())
@@ -297,6 +297,17 @@ impl App {
         self.current_dir = new_dir;
         self.refresh().await?;
         Ok(())
+    }
+
+    pub fn ensure_syntax_highlighter(&mut self) {
+        if self.syntax_set.is_none() {
+            log::debug!("Loading syntax set...");
+            self.syntax_set = Some(Arc::new(SyntaxSet::load_defaults_newlines()));
+        }
+        if self.theme_set.is_none() {
+            log::debug!("Loading theme set...");
+            self.theme_set = Some(Arc::new(ThemeSet::load_defaults()));
+        }
     }
 
     fn get_hex_dump(&self, data: &[u8]) -> String {
