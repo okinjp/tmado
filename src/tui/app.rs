@@ -981,16 +981,65 @@ impl App {
             let selected: Vec<PathBuf> = if self.selected_paths.is_empty() {
                 self.entries.get(self.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
             } else { self.selected_paths.iter().cloned().collect() };
-            let cmd_str = ActionRunner::format_command(&a.command, &selected, &self.action_inputs);
-            let target = self.current_dir.join("__action__");
-            self.start_terminal(target.clone(), &cmd_str, 20, 60)?;
-            let task_id = self.tasks.len();
-            let token = CancellationToken::new();
-            self.tasks.push(TaskRecord {
-                id: task_id, description: format!("Action: {}", a.name), status: TaskStatus::Running,
-                data: Some(TaskData::Editor(target)), timestamp: chrono::Local::now(),
-                cwd: self.current_dir.clone(), cancel_token: Some(token),
-            });
+            
+            let commands = ActionRunner::format_command(&a.command, &selected, &self.action_inputs, a.bulk, &a.separator);
+            
+            if commands.is_empty() { return Ok(()); }
+
+            if commands.len() == 1 {
+                // Single command (Bulk mode or 1 file): Run in terminal
+                let cmd_str = &commands[0];
+                let target = self.current_dir.join("__action__");
+                self.start_terminal(target.clone(), cmd_str, 20, 60)?;
+                let task_id = self.tasks.len();
+                let token = CancellationToken::new();
+                self.tasks.push(TaskRecord {
+                    id: task_id, description: format!("Action: {}", a.name), status: TaskStatus::Running,
+                    data: Some(TaskData::Editor(target)), timestamp: chrono::Local::now(),
+                    cwd: self.current_dir.clone(), cancel_token: Some(token),
+                });
+            } else {
+                // Multiple commands (Parallel mode or chunked bulk): Run in background
+                let (tx, rx) = tokio::sync::mpsc::channel(100);
+                self.progress_rx = Some(rx);
+                self.is_loading = true;
+                
+                let task_id = self.tasks.len();
+                let token = CancellationToken::new();
+                self.tasks.push(TaskRecord {
+                    id: task_id, description: format!("Bulk Action: {} ({} cmds)", a.name, commands.len()), 
+                    status: TaskStatus::Running, data: None, timestamp: chrono::Local::now(),
+                    cwd: self.current_dir.clone(), cancel_token: Some(token.clone()),
+                });
+
+                let commands_clone = commands.clone();
+                let cwd = self.current_dir.clone();
+                tokio::spawn(async move {
+                    use std::process::Command;
+                    let total = commands_clone.len();
+                    for (i, cmd) in commands_clone.iter().enumerate() {
+                        if token.is_cancelled() { break; }
+                        let _ = tx.send(ProgressUpdate::Running { 
+                            current: (i + 1) as u64, 
+                            total: total as u64, 
+                            message: format!("Executing: {}", cmd) 
+                        }).await;
+                        
+                        // Execute shell command
+                        let status = if cfg!(target_os = "windows") {
+                            Command::new("cmd").args(["/C", cmd]).current_dir(&cwd).status()
+                        } else {
+                            Command::new("sh").args(["-c", cmd]).current_dir(&cwd).status()
+                        };
+
+                        if let Err(e) = status {
+                            let _ = tx.send(ProgressUpdate::Error(format!("Command failed: {}", e))).await;
+                            return;
+                        }
+                    }
+                    let _ = tx.send(ProgressUpdate::Finished("Completed all commands".to_string(), None)).await;
+                });
+            }
         }
         self.input_mode = InputMode::Normal;
         Ok(())

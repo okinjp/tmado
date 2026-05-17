@@ -101,9 +101,15 @@ pub struct ActionConfig {
     pub shortcut: Option<char>,
     #[serde(default = "default_action_confirm")]
     pub confirm: bool,
+    #[serde(default = "default_bulk_support")]
+    pub bulk: bool,
+    #[serde(default = "default_separator")]
+    pub separator: String,
 }
 
 fn default_action_confirm() -> bool { false }
+fn default_bulk_support() -> bool { true }
+fn default_separator() -> String { " ".to_string() }
 
 fn default_confirm_quit() -> bool { true }
 
@@ -118,11 +124,11 @@ fn default_duplicate_preview() -> bool { true }
 
 fn default_actions() -> Vec<ActionConfig> {
     vec![
-        ActionConfig { name: "Copy (cp)".to_string(), command: "cp -r {0} {1:destination}".to_string(), shortcut: Some('c'), confirm: true },
-        ActionConfig { name: "Move (mv)".to_string(), command: "mv {0} {1:destination}".to_string(), shortcut: Some('m'), confirm: true },
-        ActionConfig { name: "Remove (rm)".to_string(), command: "rm -rf {0}".to_string(), shortcut: Some('x'), confirm: true },
-        ActionConfig { name: "Chmod".to_string(), command: "chmod {1:mode} {0}".to_string(), shortcut: None, confirm: true },
-        ActionConfig { name: "Chown".to_string(), command: "chown {1:owner} {0}".to_string(), shortcut: None, confirm: true },
+        ActionConfig { name: "Copy (cp)".to_string(), command: "cp -r {0} {1:destination}".to_string(), shortcut: Some('c'), confirm: true, bulk: true, separator: " ".to_string() },
+        ActionConfig { name: "Move (mv)".to_string(), command: "mv {0} {1:destination}".to_string(), shortcut: Some('m'), confirm: true, bulk: true, separator: " ".to_string() },
+        ActionConfig { name: "Remove (rm)".to_string(), command: "rm -rf {0}".to_string(), shortcut: Some('x'), confirm: true, bulk: true, separator: " ".to_string() },
+        ActionConfig { name: "Chmod".to_string(), command: "chmod {1:mode} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string() },
+        ActionConfig { name: "Chown".to_string(), command: "chown {1:owner} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string() },
     ]
 }
 
