@@ -542,6 +542,7 @@ impl App {
         // Start background load
         let token = CancellationToken::new();
         self.preview_token = Some(token.clone());
+        let debounce_ms = self.config.preview_debounce_ms;
         
         let tx = match &self.event_tx {
             Some(tx) => tx.clone(),
@@ -558,6 +559,11 @@ impl App {
         
         tokio::spawn(async move {
             use crate::tui::events::{TuiEvent, BackendEvent, PreviewData};
+            
+            // Debounce: Wait a bit before starting heavy work
+            if debounce_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+            }
             
             if token.is_cancelled() { return; }
 

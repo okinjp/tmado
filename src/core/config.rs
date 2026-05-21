@@ -26,6 +26,8 @@ pub struct Config {
     pub reverse_scroll: bool,
     #[serde(default = "default_preview_max_size")]
     pub preview_max_size: u64,
+    #[serde(default = "default_preview_debounce_ms")]
+    pub preview_debounce_ms: u64,
     #[serde(default = "default_theme_color")]
     pub theme_color: String,
     #[serde(default = "default_show_hidden")]
@@ -116,6 +118,8 @@ fn default_confirm_quit() -> bool { true }
 fn default_reverse_scroll() -> bool { false }
 
 fn default_preview_max_size() -> u64 { 1_048_576 } // 1MB
+fn default_preview_debounce_ms() -> u64 { 50 }
+
 fn default_theme_color() -> String { "Yellow".to_string() }
 fn default_show_hidden() -> bool { false }
 fn default_show_dotdot() -> bool { true }
@@ -138,6 +142,7 @@ impl Default for Config {
             confirm_quit: true,
             reverse_scroll: false,
             preview_max_size: 1_048_576,
+            preview_debounce_ms: 50,
             theme_color: "Yellow".to_string(),
             show_hidden: false,
             show_dotdot: true,
