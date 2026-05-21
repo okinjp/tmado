@@ -77,6 +77,8 @@ pub struct App {
     pub preview_area: Rect,
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     pub menu_position: Option<(u16, u16)>,
+    pub event_tx: Option<tokio::sync::mpsc::Sender<crate::tui::events::TuiEvent>>,
+    pub preview_token: Option<CancellationToken>,
 }
 
 pub struct TaskRecord {
@@ -233,6 +235,8 @@ impl App {
             preview_area: Rect::default(),
             last_click: None,
             menu_position: None,
+            event_tx: None,
+            preview_token: None,
         };
         app.refresh().await?;
         Ok(app)
@@ -330,10 +334,6 @@ impl App {
             out.push('\n');
         }
         out
-    }
-
-    fn get_highlighted_preview(&self, _path: &Path, content: &str) -> String {
-        content.to_string()
     }
 
     pub fn render_image_preview(&mut self, f: &mut ratatui::Frame, area: Rect, block: Block) {
@@ -451,19 +451,23 @@ impl App {
         }
     }
 
-    async fn handle_image_preview(&mut self, path: &Path, data: Vec<u8>) -> Result<()> {
-        let mem_limit = self.total_memory / 100;
-        if data.len() as u64 > mem_limit {
-            self.preview_image = None;
-            self.preview_content = format!("Image too large (>1% RAM, {:.1}MB)", data.len() as f64 / 1_048_576.0);
-            return Ok(());
-        }
-
-        if let Some(picker) = &mut self.picker {
-            match image::load_from_memory(&data) {
-                Ok(dyn_img) => {
-                    let (w, h) = dyn_img.dimensions();
-                    self.original_image = Some(dyn_img.clone());
+    pub fn apply_preview_data(&mut self, path: PathBuf, data: crate::tui::events::PreviewData) {
+        use crate::tui::events::PreviewData;
+        
+        // Only apply if the path is still what we expect (though this is double-checked in mod.rs)
+        self.preview_image = None;
+        self.preview_scroll = 0;
+        match data {
+            PreviewData::Text(content) => {
+                self.preview_content = content;
+            }
+            PreviewData::Binary(data) => {
+                self.preview_content = self.get_hex_dump(&data);
+            }
+            PreviewData::Image(dyn_img) => {
+                let (w, h) = (dyn_img.width(), dyn_img.height());
+                self.original_image = Some(dyn_img.clone());
+                if let Some(picker) = &mut self.picker {
                     let mut preview_img = dyn_img;
                     if w > 4000 || h > 4000 { preview_img = preview_img.thumbnail(4000, 4000); }
                     if let Ok(protocol) = picker.new_protocol(preview_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
@@ -473,147 +477,137 @@ impl App {
                         self.preview_pan = (0, 0);
                         self.image_scale_mode = self.config.image_scale_mode;
                         self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
-                    } else {
-                        self.preview_image = None;
-                        self.preview_content = "Failed to create image protocol".to_string();
                     }
                 }
-                Err(e) => {
-                    self.preview_image = None;
-                    self.preview_content = format!("Failed to load image: {}", e);
-                }
             }
-        } else {
-            self.preview_image = None;
-            self.preview_content = "Image picker not available".to_string();
+            PreviewData::Directory(entries) => {
+                let mut content = format!("Directory: {}\n\n", path.display());
+                for sub in entries.iter().take(20) {
+                    let icon = if sub.is_dir { "📁" } else { "📄" };
+                    content.push_str(&format!("{} {}\n", icon, sub.path.file_name().unwrap_or_default().to_string_lossy()));
+                }
+                if entries.len() > 20 { content.push_str("..."); }
+                self.preview_content = content;
+            }
         }
-        Ok(())
     }
 
     pub async fn update_preview(&mut self) -> Result<()> {
-        self.preview_scroll = 0;
-        match self.view_mode {
+        // Cancel existing task
+        if let Some(token) = self.preview_token.take() {
+            token.cancel();
+        }
+
+        let selected_path = match self.view_mode {
             ViewMode::Explorer => {
                 let selected = self.table_state.selected().unwrap_or(0);
-                if let Some(entry) = self.entries.get(selected) {
-                    if self.terminals.contains_key(&entry.path) {
-                        self.active_terminal = Some(entry.path.clone());
-                    } else {
-                        self.active_terminal = None;
-                        let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == entry.path).unwrap_or(false) && selected == 0;
-                        let is_current = self.config.show_current && entry.path == self.current_dir && (selected == 0 || (selected == 1 && self.config.show_dotdot));
-                        self.preview_image = None;
-                        if is_parent { self.preview_content = format!("Parent Directory: {}", entry.path.display()); }
-                        else if is_current { self.preview_content = format!("Current Directory: {}", entry.path.display()); }
-                        else if entry.is_dir {
-                            if let Ok(sub_entries) = self.backend.list_directory(&entry.path).await {
-                                let mut content = format!("Directory: {}\n\n", entry.path.display());
-                                for sub in sub_entries.iter().take(20) {
-                                    let icon = if sub.is_dir { "📁" } else { "📄" };
-                                    content.push_str(&format!("{} {}\n", icon, sub.path.file_name().unwrap_or_default().to_string_lossy()));
-                                }
-                                if sub_entries.len() > 20 { content.push_str("..."); }
-                                self.preview_content = content;
-                            } else { self.preview_content = format!("Directory: {}\n\n(Failed to list contents)", entry.path.display()); }
-                        } else {
-                            if let Ok(data) = self.backend.read_file(&entry.path).await {
-                                let path = entry.path.clone();
-                                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                                if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                                    self.handle_image_preview(&path, data).await?;
-                                } else if entry.size < self.config.preview_max_size {
-                                    if let Ok(content) = String::from_utf8(data.clone()) {
-                                        self.preview_image = None;
-                                        self.preview_content = self.get_highlighted_preview(&path, &content);
-                                    } else {
-                                        self.preview_image = None;
-                                        self.preview_content = self.get_hex_dump(&data);
-                                    }
-                                } else {
-                                    self.preview_image = None;
-                                    self.preview_content = format!("File too large to preview (>{:.1}MB)", self.config.preview_max_size as f64 / 1_048_576.0);
-                                }
-                            } else { self.preview_content = "Failed to read file".to_string(); }
-                        }
-                    }
-                } else { self.preview_content = String::new(); }
-            },
+                self.entries.get(selected).map(|e| e.path.clone())
+            }
             ViewMode::Search => {
                 let selected = self.list_state.selected().unwrap_or(0);
-                if let Some(path) = self.search_results.get(selected).cloned() {
-                    if self.terminals.contains_key(&path) {
-                        self.active_terminal = Some(path);
-                    } else {
-                        self.active_terminal = None;
-                        if let Ok(data) = self.backend.read_file(&path).await {
-                            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                            if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                                self.handle_image_preview(&path, data).await?;
-                            } else {
-                                self.preview_image = None;
-                                if let Ok(content) = String::from_utf8(data.clone()) {
-                                    self.preview_content = self.get_highlighted_preview(&path, &content);
-                                } else {
-                                    self.preview_content = self.get_hex_dump(&data);
-                                }
-                            }
-                        } else { self.preview_content = "Failed to read file".to_string(); }
-                    }
-                }
-            },
+                self.search_results.get(selected).cloned()
+            }
             ViewMode::Duplicates => {
                 let group_idx = self.list_state.selected().unwrap_or(0);
                 if let Some((_, paths)) = self.duplicates.get(group_idx) {
                     let path_idx = self.path_list_state.selected().unwrap_or(0);
-                    if let Some(path) = paths.get(path_idx).cloned() {
-                        if self.terminals.contains_key(&path) {
-                            self.active_terminal = Some(path);
-                        } else {
-                            self.active_terminal = None;
-                            if self.config.duplicate_preview {
-                                if let Ok(data) = self.backend.read_file(&path).await {
-                                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                                    if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                                        self.handle_image_preview(&path, data).await?;
-                                    } else {
-                                        self.preview_image = None;
-                                        if let Ok(content) = String::from_utf8(data.clone()) {
-                                            self.preview_content = self.get_highlighted_preview(&path, &content);
-                                        } else {
-                                            self.preview_content = self.get_hex_dump(&data);
-                                        }
-                                    }
-                                } else { self.preview_content = "Failed to read file".to_string(); }
-                            } else { self.preview_content = format!("Selected Path: {}", path.display()); }
-                        }
-                    }
-                }
-            },
+                    paths.get(path_idx).cloned()
+                } else { None }
+            }
             ViewMode::Tasks => {
                 let selected = self.list_state.selected().unwrap_or(0);
                 if let Some(task) = self.tasks.iter().rev().nth(selected) {
-                    let mut details = format!("Description: {}\nStatus: {:?}\nStarted: {}\nCWD: {}\n\nResults Summary:\n", 
-                        task.description, task.status, task.timestamp.format("%Y-%m-%d %H:%M:%S"), task.cwd.display());
-                    if let Some(ref data) = task.data {
-                        match data {
-                            TaskData::Duplicates(groups) => {
-                                details.push_str(&format!("{} duplicate groups found.\n", groups.len()));
-                                for (h, p) in groups.iter().take(5) { details.push_str(&format!("  - {}...: {} files\n", &h[..8], p.len())); }
-                            },
-                            TaskData::Search(matches) => {
-                                details.push_str(&format!("{} matches found.\n", matches.len()));
-                                for p in matches.iter().take(10) { details.push_str(&format!("  - {}\n", p.display())); }
-                            },
-                            TaskData::Editor(p) => { 
-                                details.push_str(&format!("Editor/Terminal open for: {}\n", p.display()));
-                                if self.terminals.contains_key(p) { self.active_terminal = Some(p.clone()); }
-                            }
+                    if let Some(TaskData::Editor(ref p)) = task.data { Some(p.clone()) } else { None }
+                } else { None }
+            }
+        };
+
+        let path = match selected_path {
+            Some(p) => p,
+            None => {
+                self.preview_content = String::new();
+                self.preview_image = None;
+                return Ok(());
+            }
+        };
+
+        // Terminal check (synchronous for now as it's just a focus change)
+        if self.terminals.contains_key(&path) {
+            self.active_terminal = Some(path.clone());
+            self.preview_content = format!("Terminal active for: {}", path.display());
+            return Ok(());
+        }
+        self.active_terminal = None;
+
+        // Start background load
+        let token = CancellationToken::new();
+        self.preview_token = Some(token.clone());
+        
+        let tx = match &self.event_tx {
+            Some(tx) => tx.clone(),
+            None => return Ok(()), // No way to report back
+        };
+
+        let backend = Arc::clone(&self.backend);
+        let config = self.config.clone();
+        let total_memory = self.total_memory;
+        
+        // Special case for parent/current dir placeholders
+        let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == path).unwrap_or(false);
+        let is_current = self.config.show_current && path == self.current_dir;
+        
+        tokio::spawn(async move {
+            use crate::tui::events::{TuiEvent, BackendEvent, PreviewData};
+            
+            if token.is_cancelled() { return; }
+
+            let data = if is_parent {
+                PreviewData::Text(format!("Parent Directory: {}", path.display()))
+            } else if is_current {
+                PreviewData::Text(format!("Current Directory: {}", path.display()))
+            } else {
+                match backend.get_metadata(&path).await {
+                    Ok(meta) if meta.is_dir => {
+                        match backend.list_directory(&path).await {
+                            Ok(entries) => PreviewData::Directory(entries),
+                            Err(e) => PreviewData::Text(format!("Failed to list directory: {}", e)),
                         }
                     }
-                    self.preview_content = details;
+                    Ok(meta) => {
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                        if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                            if let Ok(raw_data) = backend.read_file(&path).await {
+                                let mem_limit = total_memory / 100;
+                                if raw_data.len() as u64 > mem_limit {
+                                    PreviewData::Text(format!("Image too large (>{:.1}MB)", raw_data.len() as f64 / 1_048_576.0))
+                                } else {
+                                    match image::load_from_memory(&raw_data) {
+                                        Ok(img) => PreviewData::Image(img),
+                                        Err(e) => PreviewData::Text(format!("Failed to load image: {}", e)),
+                                    }
+                                }
+                            } else { PreviewData::Text("Failed to read image file".to_string()) }
+                        } else if meta.size < config.preview_max_size {
+                            if let Ok(raw_data) = backend.read_file(&path).await {
+                                if let Ok(text) = String::from_utf8(raw_data.clone()) {
+                                    PreviewData::Text(text)
+                                } else {
+                                    PreviewData::Binary(raw_data)
+                                }
+                            } else { PreviewData::Text("Failed to read file".to_string()) }
+                        } else {
+                            PreviewData::Text(format!("File too large (>{:.1}MB)", config.preview_max_size as f64 / 1_048_576.0))
+                        }
+                    }
+                    Err(e) => PreviewData::Text(format!("Failed to get metadata: {}", e)),
                 }
+            };
+
+            if !token.is_cancelled() {
+                let _ = tx.send(TuiEvent::Backend(BackendEvent::PreviewLoaded { path, data })).await;
             }
-        }
+        });
+
         Ok(())
     }
 

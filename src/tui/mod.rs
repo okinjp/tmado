@@ -71,9 +71,10 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
         }
     };
 
-    let mut event_handler = EventHandler::new(Duration::from_millis(250));
+    let mut event_handler = EventHandler::new(Duration::from_millis(20));
     let _ = event_handler.watch(&app.current_dir);
     let mut last_watched_dir = app.current_dir.clone();
+    app.event_tx = Some(event_handler.tx.clone());
 
     let mut explorer = ExplorerComponent::new();
     let mut preview = PreviewComponent::new();
@@ -199,6 +200,9 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         }
                         BackendEvent::TaskFinished(msg) => {
                             app.error_message = Some(format!("Task Finished: {}", msg));
+                        }
+                        BackendEvent::PreviewLoaded { path, data } => {
+                            app.apply_preview_data(path, data);
                         }
                     }
                 }

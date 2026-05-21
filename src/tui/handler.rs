@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub struct EventHandler {
     pub rx: mpsc::Receiver<TuiEvent>,
-    _tx: mpsc::Sender<TuiEvent>,
+    pub tx: mpsc::Sender<TuiEvent>,
     _watcher: RecommendedWatcher,
 }
 
@@ -73,7 +73,7 @@ impl EventHandler {
 
         Self {
             rx,
-            _tx: tx,
+            tx,
             _watcher: watcher,
         }
     }
