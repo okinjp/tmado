@@ -112,8 +112,8 @@ impl Component for ActionMenuComponent {
                         app.menu_position = None; 
                         return Ok(Message::Consume); 
                     }
-                    KeyCode::Up | KeyCode::Char('k') => { app.move_selection(-1); return Ok(Message::Consume); }
-                    KeyCode::Down | KeyCode::Char('j') => { app.move_selection(1); return Ok(Message::Consume); }
+                    KeyCode::Up => { app.move_selection(-1); return Ok(Message::Consume); }
+                    KeyCode::Down => { app.move_selection(1); return Ok(Message::Consume); }
                     KeyCode::Enter => {
                         return self.execute_selected(app).await;
                     }

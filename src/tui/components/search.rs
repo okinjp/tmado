@@ -91,14 +91,15 @@ impl Component for SearchComponent {
         match event {
             Event::Key(key) => {
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => { app.move_selection(-1); let _ = app.update_preview().await; return Ok(Message::Consume); }
-                    KeyCode::Down | KeyCode::Char('j') => { app.move_selection(1); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                    KeyCode::Up => { app.move_selection(-1); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                    KeyCode::Down => { app.move_selection(1); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                    KeyCode::Char('h') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
                     KeyCode::Char('x') | KeyCode::Char('c') if app.view_mode == ViewMode::Tasks => {
                         let selected = app.list_state.selected().unwrap_or(0);
                         app.cancel_task_at(selected);
                         return Ok(Message::Consume);
                     }
-                    KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    KeyCode::Enter | KeyCode::Right => {
                         if app.view_mode == ViewMode::Tasks {
                             let selected = app.list_state.selected().unwrap_or(0);
                             let task_info = app.tasks.iter().rev().nth(selected).map(|t| (t.cwd.clone(), t.data.clone()));

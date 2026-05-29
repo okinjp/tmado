@@ -1,16 +1,15 @@
 use ratatui::{
     widgets::{TableState, ListState, Block, Paragraph},
     layout::{Rect},
-    style::{Color, Modifier, Style, Stylize},
+    style::{Color, Style, Stylize},
 };
-use crossterm::event::{self, MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
-use std::{path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}};
+use crossterm::event::{MouseEvent, MouseEventKind, MouseButton};
+use std::{path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}, time::{Instant, Duration}};
 use anyhow::Result;
 use syntect::parsing::SyntaxSet;
 use syntect::highlighting::ThemeSet;
 use ratatui_image::picker::Picker;
 use sysinfo::System;
-use image::GenericImageView;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{
@@ -79,6 +78,9 @@ pub struct App {
     pub menu_position: Option<(u16, u16)>,
     pub event_tx: Option<tokio::sync::mpsc::Sender<crate::tui::events::TuiEvent>>,
     pub preview_token: Option<CancellationToken>,
+    pub slideshow_active: bool,
+    pub slideshow_interval: Duration,
+    pub last_slideshow_tick: Instant,
 }
 
 pub struct TaskRecord {
@@ -237,6 +239,9 @@ impl App {
             menu_position: None,
             event_tx: None,
             preview_token: None,
+            slideshow_active: false,
+            slideshow_interval: Duration::from_secs(3),
+            last_slideshow_tick: Instant::now(),
         };
         app.refresh().await?;
         Ok(app)
@@ -755,8 +760,20 @@ impl App {
 
     pub fn toggle_focus(&mut self) {
         self.focus = match (self.view_mode.clone(), self.focus) {
-            (ViewMode::Explorer, Focus::Explorer) => Focus::Preview,
-            (ViewMode::Explorer, Focus::Preview) => Focus::Explorer,
+            (ViewMode::Explorer, Focus::Explorer) => {
+                let selected = self.table_state.selected().unwrap_or(0);
+                if let Some(entry) = self.entries.get(selected) {
+                    if self.terminals.contains_key(&entry.path) {
+                        self.active_terminal = Some(entry.path.clone());
+                        Focus::Terminal
+                    } else {
+                        Focus::Preview
+                    }
+                } else {
+                    Focus::Preview
+                }
+            }
+            (ViewMode::Explorer, Focus::Preview) | (ViewMode::Explorer, Focus::Terminal) => Focus::Explorer,
             (ViewMode::Duplicates, Focus::DuplicateGroups) => Focus::DuplicatePaths,
             (ViewMode::Duplicates, Focus::DuplicatePaths) => Focus::Preview,
             (ViewMode::Duplicates, Focus::Preview) => Focus::DuplicateGroups,
@@ -766,6 +783,69 @@ impl App {
 
     pub fn toggle_guide_overlay(&mut self) { self.show_guide_overlay = !self.show_guide_overlay; }
     pub fn toggle_help(&mut self) { self.show_help = !self.show_help; }
+
+    pub fn is_image_file(&self, path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
+    }
+
+    pub async fn next_image(&mut self) -> Result<()> {
+        if self.entries.is_empty() { self.slideshow_active = false; return Ok(()); }
+        let current = self.table_state.selected().unwrap_or(0);
+        let len = self.entries.len();
+        
+        for i in 1..len {
+            let idx = (current + i) % len;
+            if let Some(entry) = self.entries.get(idx) {
+                if !entry.is_dir && self.is_image_file(&entry.path) {
+                    self.table_state.select(Some(idx));
+                    self.update_preview().await?;
+                    self.last_slideshow_tick = Instant::now();
+                    return Ok(());
+                }
+            }
+        }
+        // If we're here, no OTHER image was found.
+        // If the current one is an image, just stay and update tick.
+        // Otherwise, stop slideshow.
+        let is_current_image = self.entries.get(current).map(|e| !e.is_dir && self.is_image_file(&e.path)).unwrap_or(false);
+        if is_current_image {
+            self.last_slideshow_tick = Instant::now();
+        } else {
+            self.slideshow_active = false;
+        }
+        Ok(())
+    }
+
+    pub async fn prev_image(&mut self) -> Result<()> {
+        if self.entries.is_empty() { self.slideshow_active = false; return Ok(()); }
+        let current = self.table_state.selected().unwrap_or(0);
+        let len = self.entries.len();
+        
+        for i in 1..len {
+            let idx = (current + len - i) % len;
+            if let Some(entry) = self.entries.get(idx) {
+                if !entry.is_dir && self.is_image_file(&entry.path) {
+                    self.table_state.select(Some(idx));
+                    self.update_preview().await?;
+                    self.last_slideshow_tick = Instant::now();
+                    return Ok(());
+                }
+            }
+        }
+        let is_current_image = self.entries.get(current).map(|e| !e.is_dir && self.is_image_file(&e.path)).unwrap_or(false);
+        if is_current_image {
+            self.last_slideshow_tick = Instant::now();
+        } else {
+            self.slideshow_active = false;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_slideshow(&mut self) {
+        self.slideshow_active = !self.slideshow_active;
+        self.last_slideshow_tick = Instant::now();
+    }
 
     pub async fn go_to_parent(&mut self) -> Result<()> {
         if let Some(parent) = self.current_dir.parent() {
@@ -929,17 +1009,29 @@ impl App {
         Ok(())
     }
 
-    pub fn open_in_editor(&mut self, rows: u16, cols: u16) -> Result<()> {
+    pub fn open_in_editor(&mut self) -> Result<()> {
         let selected = self.table_state.selected().unwrap_or(0);
         if let Some(entry) = self.entries.get(selected) {
             let target_path = entry.path.clone();
-            if self.terminals.contains_key(&target_path) { self.active_terminal = Some(target_path); self.focus = Focus::Terminal; return Ok(()); }
+            
+            // Preview area inner size
+            let rows = self.preview_area.height.saturating_sub(2);
+            let cols = self.preview_area.width.saturating_sub(2);
+
+            if let Some(session) = self.terminals.get_mut(&target_path) {
+                let _ = session.resize(rows, cols);
+                self.active_terminal = Some(target_path);
+                self.focus = Focus::Terminal;
+                return Ok(());
+            }
+
             let is_current = self.config.show_current && target_path == self.current_dir && (selected == 0 || (selected == 1 && self.config.show_dotdot));
             let command = if is_current { std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()) }
                          else if !entry.is_dir { 
                              let editor = self.config.editor_command.clone().or_else(|| std::env::var("EDITOR").ok()).unwrap_or_else(|| "vim".to_string());
                              format!("{} \"{}\"", editor, target_path.to_string_lossy())
                          } else { return Ok(()); };
+            
             self.start_terminal(target_path.clone(), &command, rows, cols)?;
             let task_id = self.tasks.len();
             let token = CancellationToken::new();

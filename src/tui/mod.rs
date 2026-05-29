@@ -207,6 +207,12 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     }
                 }
                 TuiEvent::Tick => {
+                    // Slideshow logic
+                    if app.slideshow_active && app.last_slideshow_tick.elapsed() >= app.slideshow_interval {
+                        let _ = app.next_image().await;
+                        should_redraw = true;
+                    }
+
                     // Redraw if loading (for progress bar) or terminal is active (for blink/output)
                     if app.is_loading || app.active_terminal.is_some() {
                         should_redraw = true;
