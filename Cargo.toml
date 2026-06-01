@@ -30,9 +30,9 @@ ratatui-image = { version = "10.0", default-features = false, features = ["cross
 sysinfo = { version = "0.30" }
 notify = "6.1"
 
-# zip = "1.1"
-# tar = "0.4"
-# flate2 = "1.0"
+zip = "2.2"
+tar = "0.4"
+flate2 = "1.0"
 chrono = "0.4"
 anyhow = "1.0"
 thiserror = "1.0"

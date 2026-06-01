@@ -169,6 +169,20 @@ impl StorageBackend for OneDriveBackend {
         Ok(response.bytes().await?.to_vec())
     }
 
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let token = self.get_valid_token().await?;
+        let url = format!("{}/drive/root:{}:/content", self.base_url, path.to_string_lossy());
+        let range_header = format!("bytes={}-{}", offset, offset + length - 1);
+        let response = self.client
+            .get(url)
+            .header("Range", range_header)
+            .bearer_auth(token)
+            .send()
+            .await?;
+        
+        Ok(response.bytes().await?.to_vec())
+    }
+
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         let token = self.get_valid_token().await?;
         let url = format!("{}/drive/root:{}:/content", self.base_url, path.to_string_lossy());

@@ -7,6 +7,7 @@ pub mod terminal;
 pub mod duplicate;
 pub mod search;
 pub mod action;
+pub mod archive;
 
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ pub trait StorageBackend: Send + Sync {
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String>;
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>>;
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>>;
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()>;
     async fn delete_file(&self, path: &PathBuf) -> Result<()>;
 }

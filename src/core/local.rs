@@ -78,6 +78,16 @@ impl StorageBackend for LocalBackend {
         Ok(fs::read(path).await?)
     }
 
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut file = fs::File::open(path).await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut buffer = vec![0; length as usize];
+        let n = file.read(&mut buffer).await?;
+        buffer.truncate(n);
+        Ok(buffer)
+    }
+
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         fs::write(path, data).await?;
         Ok(())

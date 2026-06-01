@@ -410,6 +410,11 @@ impl App {
 
     pub async fn refresh(&mut self) -> Result<()> {
         log::debug!("Refreshing directory: {:?}", self.current_dir);
+        
+        let selected_path = self.table_state.selected()
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.path.clone());
+
         let mut entries = self.backend.list_directory(&self.current_dir).await?;
         
         let mut extra = Vec::new();
@@ -433,7 +438,13 @@ impl App {
         self.entries = entries;
         self.sort_entries();
         
-        if self.table_state.selected().is_none() || self.view_mode != ViewMode::Explorer {
+        if let Some(path) = selected_path {
+            if let Some(new_idx) = self.entries.iter().position(|e| e.path == path) {
+                self.table_state.select(Some(new_idx));
+            } else {
+                self.table_state.select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
+            }
+        } else if self.table_state.selected().is_none() || self.view_mode != ViewMode::Explorer {
             self.table_state.select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
         }
         
@@ -598,6 +609,11 @@ impl App {
                                     }
                                 }
                             } else { PreviewData::Text("Failed to read image file".to_string()) }
+                        } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
+                            match crate::core::archive::list_archive_contents(backend.as_ref(), &path, meta.size).await {
+                                Ok(content) => PreviewData::Text(content),
+                                Err(e) => PreviewData::Text(format!("Failed to preview archive: {}", e)),
+                            }
                         } else if meta.size < config.preview_max_size {
                             if let Ok(raw_data) = backend.read_file(&path).await {
                                 if let Ok(text) = String::from_utf8(raw_data.clone()) {
@@ -787,6 +803,11 @@ impl App {
     pub fn is_image_file(&self, path: &Path) -> bool {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
+    }
+
+    pub fn is_archive_file(&self, path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        ["zip", "tar", "gz", "tgz"].contains(&ext.as_str())
     }
 
     pub async fn next_image(&mut self) -> Result<()> {
