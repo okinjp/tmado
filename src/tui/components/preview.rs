@@ -99,12 +99,9 @@ impl Component for PreviewComponent {
             f.render_widget(block, area);
             // Priority 3: Text Fallback
             if !app.preview_lines.is_empty() {
-                f.render_widget(
-                    Paragraph::new(app.preview_lines.clone())
-                        .scroll((app.preview_scroll, 0))
-                        .wrap(ratatui::widgets::Wrap { trim: false }),
-                    inner_area,
-                );
+                if let Some(paragraph) = app.preview_paragraph() {
+                    f.render_widget(paragraph, inner_area);
+                }
             } else if app.view_mode == ViewMode::Tasks {
                 f.render_widget(
                     Paragraph::new(app.preview_content.as_str())

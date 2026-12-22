@@ -1,5 +1,5 @@
 use ratatui::{
-    widgets::{Block, Borders, Table, Row, Cell},
+    widgets::{Block, Borders, Table, Row, Cell, TableState},
     layout::{Constraint, Rect},
     style::{Color, Modifier, Style},
     Frame,
@@ -10,11 +10,52 @@ use crate::tui::app::{App, Focus, ViewMode, SortBy, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::utils::format_size;
 
-pub struct ExplorerComponent;
+pub struct ExplorerComponent {
+    cached_rows: Vec<(String, String, String)>,
+    cache_key: Option<(u64, bool, bool)>,
+}
 
 impl ExplorerComponent {
     pub fn new() -> Self {
-        Self
+        Self {
+            cached_rows: Vec::new(),
+            cache_key: None,
+        }
+    }
+
+    fn refresh_rows_cache(&mut self, app: &App) {
+        let key = (
+            app.explorer_revision,
+            app.config.show_dotdot,
+            app.config.show_current,
+        );
+        if self.cache_key == Some(key) {
+            return;
+        }
+        self.cached_rows = app
+            .entries
+            .iter()
+            .map(|e| {
+                let name = if app.config.show_dotdot
+                    && app.current_dir.parent().map(|p| p == e.path).unwrap_or(false)
+                {
+                    "..".to_string()
+                } else if app.config.show_current && e.path == app.current_dir {
+                    ".".to_string()
+                } else {
+                    e.path.file_name().unwrap_or_default().to_string_lossy().to_string()
+                };
+                let icon = if e.is_dir { "📁" } else { "📄" };
+                let mark = if app.selected_paths.contains(&e.path) { "[x] " } else { "" };
+                let size = if e.is_dir { "-".to_string() } else { format_size(e.size) };
+                let date = e
+                    .modified
+                    .map(|m| m.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                (format!("{} {}{}", icon, mark, name), size, date)
+            })
+            .collect();
+        self.cache_key = Some(key);
     }
 }
 
@@ -29,25 +70,31 @@ impl Component for ExplorerComponent {
             _ => Color::Yellow 
         };
 
-        let rows: Vec<Row> = app.entries.iter().map(|e| {
-            let name = if app.config.show_dotdot && app.current_dir.parent().map(|p| p == e.path).unwrap_or(false) { 
-                "..".to_string() 
-            } else if app.config.show_current && e.path == app.current_dir { 
-                ".".to_string() 
-            } else { 
-                e.path.file_name().unwrap_or_default().to_string_lossy().to_string() 
-            };
-            let icon = if e.is_dir { "📁" } else { "📄" };
-            let mark = if app.selected_paths.contains(&e.path) { "[x] " } else { "" };
-            let size = if e.is_dir { "-".to_string() } else { format_size(e.size) };
-            let date = e.modified.map(|m| m.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
-            
-            Row::new(vec![
-                Cell::from(format!("{} {}{}", icon, mark, name)),
-                Cell::from(size),
-                Cell::from(date)
-            ])
-        }).collect();
+        self.refresh_rows_cache(app);
+        let total = self.cached_rows.len();
+        // Borders (2 rows) + table header (1 row).
+        let visible_height = area.height.saturating_sub(3) as usize;
+        let selected = app.table_state.selected().unwrap_or(0);
+        let mut offset = app.table_state.offset().min(total);
+        if visible_height > 0 {
+            if selected < offset {
+                offset = selected;
+            } else if selected >= offset.saturating_add(visible_height) {
+                offset = selected.saturating_add(1).saturating_sub(visible_height);
+            }
+            offset = offset.min(total.saturating_sub(visible_height));
+        }
+        let end = offset.saturating_add(visible_height).min(total);
+        let rows: Vec<Row> = self.cached_rows[offset.min(total)..end]
+            .iter()
+            .map(|(name, size, date)| {
+                Row::new(vec![
+                    Cell::from(name.as_str()),
+                    Cell::from(size.as_str()),
+                    Cell::from(date.as_str()),
+                ])
+            })
+            .collect();
 
         let block = Block::default()
             .title(" Files ")
@@ -68,7 +115,14 @@ impl Component for ExplorerComponent {
         .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::White))
         .block(block);
 
-        f.render_stateful_widget(table, area, &mut app.table_state);
+        *app.table_state.offset_mut() = offset;
+        let mut render_state = TableState::default();
+        render_state.select(if end > offset && selected >= offset {
+            Some(selected.saturating_sub(offset).min(end - offset - 1))
+        } else {
+            None
+        });
+        f.render_stateful_widget(table, area, &mut render_state);
     }
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {

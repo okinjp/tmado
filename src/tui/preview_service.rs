@@ -6,6 +6,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 use ratatui_image::picker::Picker;
+use ratatui_image::protocol::{halfblocks::Halfblocks, Protocol};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,68 @@ pub struct PreviewRenderKey {
     pub pan_x: i32,
     pub pan_y: i32,
     pub scale_mode: u8,
+}
+
+/// Decoded preview image with lazily-created power-of-two downscale levels.
+/// Keeping a small pyramid lets zoom/pan encode from a resolution close to the
+/// display target instead of repeatedly resizing a large base image.
+pub struct PreviewImage {
+    base: Arc<DynamicImage>,
+    levels: Mutex<Vec<(u32, Arc<DynamicImage>)>>,
+}
+
+impl PreviewImage {
+    pub fn new(image: DynamicImage) -> Arc<Self> {
+        Arc::new(Self {
+            base: Arc::new(image),
+            levels: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn base(&self) -> &DynamicImage {
+        self.base.as_ref()
+    }
+
+    fn level(&self, factor: u32) -> Arc<DynamicImage> {
+        if factor <= 1 {
+            return self.base.clone();
+        }
+        if let Some((_, image)) = self
+            .levels
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(cached_factor, _)| *cached_factor == factor)
+        {
+            return image.clone();
+        }
+        let base_w = self.base.width();
+        let base_h = self.base.height();
+        let scale = 1.0 / factor as f64;
+        let target_w = ((base_w as f64 * scale).round().max(1.0)) as u32;
+        let target_h = ((base_h as f64 * scale).round().max(1.0)) as u32;
+        let level = if target_w >= base_w || target_h >= base_h {
+            self.base.clone()
+        } else if target_w.saturating_mul(2) < base_w || target_h.saturating_mul(2) < base_h {
+            // Very large reductions are dominated by per-source-pixel filtering in
+            // debug builds; pre-decimate cheaply, then box-average a small buffer.
+            let pre_w = target_w.saturating_mul(2).min(base_w);
+            let pre_h = target_h.saturating_mul(2).min(base_h);
+            let pre = self.base.resize_exact(pre_w, pre_h, image::imageops::FilterType::Nearest);
+            Arc::new(pre.thumbnail_exact(target_w, target_h))
+        } else {
+            Arc::new(self.base.thumbnail_exact(target_w, target_h))
+        };
+        let mut levels = self.levels.lock().unwrap();
+        if let Some((_, cached)) = levels
+            .iter()
+            .find(|(cached_factor, _)| *cached_factor == factor)
+        {
+            return cached.clone();
+        }
+        levels.push((factor, level.clone()));
+        level
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -91,7 +154,7 @@ pub struct DecodeRequest {
 
 pub struct EncodeRequest {
     pub key: PreviewRenderKey,
-    pub image: Arc<DynamicImage>,
+    pub image: Arc<PreviewImage>,
     pub area: Rect,
     pub scale_mode: ImageScaleMode,
     pub zoom: f32,
@@ -106,7 +169,7 @@ pub struct HighlightRequest {
 
 struct CacheEntry {
     key: ImageCacheKey,
-    image: Arc<DynamicImage>,
+    image: Arc<PreviewImage>,
     bytes: u64,
 }
 
@@ -123,7 +186,7 @@ impl ImageCache {
         }
     }
 
-    fn lookup(&mut self, key: &ImageCacheKey) -> Option<Arc<DynamicImage>> {
+    fn lookup(&mut self, key: &ImageCacheKey) -> Option<Arc<PreviewImage>> {
         let pos = self.entries.iter().position(|e| &e.key == key)?;
         let entry = self.entries.remove(pos)?;
         let image = entry.image.clone();
@@ -131,14 +194,14 @@ impl ImageCache {
         Some(image)
     }
 
-    fn insert(&mut self, key: ImageCacheKey, image: Arc<DynamicImage>, limit: u64) {
+    fn insert(&mut self, key: ImageCacheKey, image: Arc<PreviewImage>, limit: u64) {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             if let Some(old) = self.entries.remove(pos) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
             }
         }
-        let bytes = (image.width() as u64)
-            .saturating_mul(image.height() as u64)
+        let bytes = (image.base().width() as u64)
+            .saturating_mul(image.base().height() as u64)
             .saturating_mul(4);
         if limit == 0 || bytes > limit {
             return;
@@ -267,7 +330,7 @@ impl PreviewService {
         decode.prefetch.clear();
     }
 
-    pub fn cached(&self, key: &ImageCacheKey) -> Option<Arc<DynamicImage>> {
+    pub fn cached(&self, key: &ImageCacheKey) -> Option<Arc<PreviewImage>> {
         let mut cache = self.inner.cache.lock().unwrap();
         let hit = cache.lookup(key);
         if hit.is_some() {
@@ -416,7 +479,7 @@ async fn run_decode_worker(inner: Arc<Inner>) {
 
         match result {
             Ok(image) => {
-                let image = Arc::new(image);
+                let image = PreviewImage::new(image);
                 inner.cache.lock().unwrap().insert(
                     req.cache_key.clone(),
                     image.clone(),
@@ -597,7 +660,7 @@ pub fn encode_image(
     req: EncodeRequest,
     picker: &Picker,
 ) -> Result<ratatui_image::protocol::Protocol, String> {
-    let orig = &req.image;
+    let orig = req.image.base();
     let (iw, ih) = (orig.width() as f32, orig.height() as f32);
     let (fw, fh) = picker.font_size();
     let fw = fw.max(1) as f32;
@@ -655,7 +718,45 @@ pub fn encode_image(
     if crop_w == 0 || crop_h == 0 {
         return Err("Invalid crop region".to_string());
     }
-    let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
+
+    if picker.protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks {
+        let font = picker.font_size();
+        let font = (font.0.max(1), font.1.max(1));
+        let proto_area = protocol_cell_area(crop_w, crop_h, req.area, font);
+        // Keep ~2x supersampling relative to the final halfblock pixel grid.
+        let target_w = (proto_area.width as f32 * 2.0).max(1.0);
+        let target_h = (proto_area.height as f32 * 4.0).max(1.0);
+        let factor = choose_level_factor(crop_w, crop_h, target_w, target_h, req.scale_mode);
+        let level = req.image.level(factor);
+        let cropped = crop_from_level(
+            &level,
+            orig.width(),
+            orig.height(),
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+        );
+        let halfblocks = Halfblocks::new(cropped, proto_area).map_err(|e| e.to_string())?;
+        return Ok(Protocol::Halfblocks(halfblocks));
+    }
+
+    let max_px_w = req.area.width as f32 * fw;
+    let max_px_h = req.area.height as f32 * fh;
+    let ratio = (max_px_w / crop_w as f32).min(max_px_h / crop_h as f32);
+    let target_w = (crop_w as f32 * ratio).ceil().max(1.0);
+    let target_h = (crop_h as f32 * ratio).ceil().max(1.0);
+    let factor = choose_level_factor(crop_w, crop_h, target_w, target_h, req.scale_mode);
+    let level = req.image.level(factor);
+    let cropped = crop_from_level(
+        &level,
+        orig.width(),
+        orig.height(),
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+    );
     let resize = match req.scale_mode {
         // Fit modes must fill the available frame, including tiny images;
         // ActualSize keeps native pixel scale.
@@ -665,6 +766,77 @@ pub fn encode_image(
     picker
         .new_protocol(cropped, req.area, resize)
         .map_err(|e| e.to_string())
+}
+
+fn choose_level_factor(
+    crop_w: u32,
+    crop_h: u32,
+    target_w: f32,
+    target_h: f32,
+    scale_mode: ImageScaleMode,
+) -> u32 {
+    if matches!(scale_mode, ImageScaleMode::ActualSize) {
+        return 1;
+    }
+    let bound = (crop_w as f32 / target_w.max(1.0))
+        .min(crop_h as f32 / target_h.max(1.0))
+        .floor();
+    if bound < 2.0 {
+        return 1;
+    }
+    let mut factor = 1u32;
+    while (factor.saturating_mul(2)) as f32 <= bound {
+        factor *= 2;
+    }
+    factor
+}
+
+fn crop_from_level(
+    level: &DynamicImage,
+    base_w: u32,
+    base_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> DynamicImage {
+    if level.width() == base_w && level.height() == base_h {
+        return level.crop_imm(crop_x, crop_y, crop_w, crop_h);
+    }
+    let sx = level.width() as f64 / base_w as f64;
+    let sy = level.height() as f64 / base_h as f64;
+    let lx = ((crop_x as f64 * sx).round() as u32).min(level.width().saturating_sub(1));
+    let ly = ((crop_y as f64 * sy).round() as u32).min(level.height().saturating_sub(1));
+    let lw = ((crop_w as f64 * sx).round() as u32)
+        .max(1)
+        .min(level.width().saturating_sub(lx));
+    let lh = ((crop_h as f64 * sy).round() as u32)
+        .max(1)
+        .min(level.height().saturating_sub(ly));
+    level.crop_imm(lx, ly, lw, lh)
+}
+
+fn fit_area_proportionally(width: u32, height: u32, nwidth: u32, nheight: u32) -> (u32, u32) {
+    let wratio = nwidth as f64 / width as f64;
+    let hratio = nheight as f64 / height as f64;
+    let ratio = wratio.min(hratio);
+    let nw = ((width as f64 * ratio).round() as u64).max(1);
+    let nh = ((height as f64 * ratio).round() as u64).max(1);
+    (nw as u32, nh as u32)
+}
+
+fn protocol_cell_area(
+    crop_w: u32,
+    crop_h: u32,
+    area: Rect,
+    font: (u16, u16),
+) -> Rect {
+    let max_w = area.width as u32 * font.0 as u32;
+    let max_h = area.height as u32 * font.1 as u32;
+    let (pw, ph) = fit_area_proportionally(crop_w, crop_h, max_w, max_h);
+    let width = (pw as f32 / font.0 as f32).ceil() as u16;
+    let height = (ph as f32 / font.1 as f32).ceil() as u16;
+    Rect::new(0, 0, width.max(1), height.max(1))
 }
 
 pub(crate) fn highlight_content(
@@ -757,7 +929,7 @@ mod tests {
     #[test]
     fn test_image_cache_lru_and_byte_limit() {
         let mut cache = ImageCache::new();
-        let img = Arc::new(DynamicImage::new_rgba8(10, 10)); // 400 bytes
+        let img = PreviewImage::new(DynamicImage::new_rgba8(10, 10)); // 400 bytes
         let key1 = ImageCacheKey::new(PathBuf::from("a.png"), 1, None);
         let key2 = ImageCacheKey::new(PathBuf::from("b.png"), 1, None);
         let key3 = ImageCacheKey::new(PathBuf::from("c.png"), 1, None);
@@ -800,7 +972,7 @@ mod tests {
         let service = PreviewService::new(tx);
         service.set_encode_delay_ms(60);
         let area = Rect::new(0, 0, 20, 10);
-        let image = Arc::new(DynamicImage::new_rgba8(16, 16));
+        let image = PreviewImage::new(DynamicImage::new_rgba8(16, 16));
         let make_key = |generation: u64, zoom: f32| PreviewRenderKey {
             generation,
             width: area.width,

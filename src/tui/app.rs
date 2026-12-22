@@ -23,7 +23,7 @@ use crate::tui::tasks::{
 };
 use crate::tui::preview_service::{
     build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey,
-    PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
+    PreviewImage, PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
 };
 
 pub struct PreviewLoading {
@@ -39,6 +39,7 @@ pub struct App {
     pub current_dir: PathBuf,
     pub start_dir: PathBuf,
     pub entries: Vec<FileMetadata>,
+    pub explorer_revision: u64,
     pub table_state: TableState,
     pub list_state: ListState,
     pub path_list_state: ListState,
@@ -46,6 +47,7 @@ pub struct App {
     pub backend: Arc<dyn StorageBackend>,
     pub preview_content: String,
     pub preview_lines: Vec<ratatui::text::Line<'static>>,
+    pub preview_paragraph_cache: Option<ratatui::widgets::Paragraph<'static>>,
     pub preview_protocol: Option<&'static str>,
     pub preview_scroll: u16,
     pub duplicate_detector: Arc<DuplicateDetector>,
@@ -70,7 +72,7 @@ pub struct App {
     pub action_menu_open: bool,
     pub active_terminal: Option<PathBuf>,
     pub terminals: HashMap<PathBuf, TerminalSession>,
-    pub original_image: Option<Arc<image::DynamicImage>>,
+    pub original_image: Option<Arc<PreviewImage>>,
     pub preview_image: Option<Arc<ratatui_image::protocol::Protocol>>,
     pub preview_render_key: Option<PreviewRenderKey>,
     pub preview_pending_key: Option<PreviewRenderKey>,
@@ -228,6 +230,7 @@ impl App {
             current_dir: start_path.clone(),
             start_dir: start_path,
             entries: Vec::new(),
+            explorer_revision: 0,
             table_state: TableState::default(),
             list_state: ListState::default(),
             path_list_state: ListState::default(),
@@ -235,6 +238,7 @@ impl App {
             backend,
             preview_content: String::new(),
             preview_lines: Vec::new(),
+            preview_paragraph_cache: None,
             preview_protocol,
             preview_scroll: 0,
             duplicate_detector: Arc::new(DuplicateDetector::new(cache)),
@@ -503,7 +507,7 @@ impl App {
         self.preview_render_key = None;
         self.preview_pending_key = None;
         self.original_image = None;
-        self.preview_lines.clear();
+        self.clear_preview_lines();
         // Keep very large text previews responsive.
         if self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
             self.preview_loading = None;
@@ -531,8 +535,31 @@ impl App {
                 path,
                 &self.preview_content,
             );
+            self.preview_paragraph_cache = None;
         }
         self.preview_loading = None;
+    }
+
+    pub fn clear_preview_lines(&mut self) {
+        self.preview_lines.clear();
+        self.preview_paragraph_cache = None;
+    }
+
+    /// Returns a cached Paragraph with the current scroll offset. The cached
+    /// wrapper is moved rather than cloned, so scrolling does not duplicate all
+    /// highlighted lines every frame.
+    pub fn preview_paragraph(&mut self) -> Option<&ratatui::widgets::Paragraph<'static>> {
+        if !self.preview_lines.is_empty() && self.preview_paragraph_cache.is_none() {
+            self.preview_paragraph_cache = Some(
+                ratatui::widgets::Paragraph::new(self.preview_lines.clone())
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+            );
+        }
+        if let Some(paragraph) = self.preview_paragraph_cache.take() {
+            self.preview_paragraph_cache =
+                Some(paragraph.scroll((self.preview_scroll, 0)));
+        }
+        self.preview_paragraph_cache.as_ref()
     }
 
     fn get_hex_dump(&self, data: &[u8]) -> String {
@@ -809,6 +836,7 @@ impl App {
 
         self.entries = entries;
         self.sort_entries();
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
         
         if let Some(path) = selected_path {
             if let Some(new_idx) = self.entries.iter().position(|e| e.path == path) {
@@ -957,7 +985,7 @@ impl App {
         self.preview_image = None;
         self.preview_render_key = None;
         self.preview_pending_key = None;
-        self.preview_lines.clear();
+        self.clear_preview_lines();
         self.preview_scroll = 0;
         match data {
             PreviewData::Text(content) => {
@@ -969,7 +997,7 @@ impl App {
                 self.preview_content = self.get_hex_dump(&data);
             }
             PreviewData::Image(dyn_img) => {
-                self.apply_image(Arc::new(dyn_img), &path, false);
+                self.apply_image(PreviewImage::new(dyn_img), &path, false);
             }
             PreviewData::Directory(entries) => {
                 self.original_image = None;
@@ -991,9 +1019,9 @@ impl App {
         }
     }
 
-    fn apply_image(&mut self, image: Arc<image::DynamicImage>, path: &Path, keep_loading: bool) {
-        let (w, h) = (image.width(), image.height());
-        self.preview_lines.clear();
+    fn apply_image(&mut self, image: Arc<PreviewImage>, path: &Path, keep_loading: bool) {
+        let (w, h) = (image.base().width(), image.base().height());
+        self.clear_preview_lines();
         self.original_image = Some(image);
         self.preview_image = None;
         self.preview_render_key = None;
@@ -1020,7 +1048,7 @@ impl App {
         &mut self,
         request_id: u64,
         path: PathBuf,
-        result: Result<Arc<image::DynamicImage>, String>,
+        result: Result<Arc<PreviewImage>, String>,
     ) -> bool {
         if request_id != self.preview_request_id {
             return false;
@@ -1039,7 +1067,7 @@ impl App {
                 self.preview_render_key = None;
                 self.preview_pending_key = None;
                 self.preview_loading = None;
-                self.preview_lines.clear();
+                self.clear_preview_lines();
                 self.preview_content = error;
                 true
             }
@@ -1095,6 +1123,7 @@ impl App {
             return false;
         }
         self.preview_lines = lines;
+        self.preview_paragraph_cache = None;
         self.preview_scroll = 0;
         if self.preview_loading.as_ref().map(|l| l.path == path).unwrap_or(false) {
             self.preview_loading = None;
@@ -1216,7 +1245,7 @@ impl App {
         self.preview_render_key = None;
         self.preview_pending_key = None;
         self.original_image = None;
-        self.preview_lines.clear();
+        self.clear_preview_lines();
         self.preview_scroll = 0;
         self.preview_loading = None;
 
@@ -1381,7 +1410,9 @@ impl App {
             return;
         }
         if self.focus == Focus::Preview && self.original_image.is_some() {
-            self.preview_pan.1 += delta * 20; 
+            let (_, step_y) = self.preview_pan_step();
+            self.preview_pan.1 += delta * step_y;
+            self.clamp_preview_pan();
             return;
         }
         let (current, max): (usize, usize) = match self.view_mode {
@@ -1419,12 +1450,80 @@ impl App {
 
     pub fn move_preview_horizontal(&mut self, mut delta: i32) {
         if self.config.reverse_scroll { delta = -delta; }
-        if self.focus == Focus::Preview && self.original_image.is_some() { self.preview_pan.0 += delta * 20; }
+        if self.focus == Focus::Preview && self.original_image.is_some() {
+            let (step_x, _) = self.preview_pan_step();
+            self.preview_pan.0 += delta * step_x;
+            self.clamp_preview_pan();
+        }
+    }
+
+    fn preview_inner_size(&self) -> (f32, f32) {
+        let width = self.preview_area.width.saturating_sub(2);
+        let height = self.preview_area.height.saturating_sub(2);
+        if width == 0 || height == 0 {
+            (58.0, 18.0)
+        } else {
+            (width as f32, height as f32)
+        }
+    }
+
+    fn preview_pan_step(&self) -> (i32, i32) {
+        let (inner_w, inner_h) = self.preview_inner_size();
+        let step_x = ((inner_w * 0.1).round() as i32).max(1);
+        let step_y = ((inner_h * 0.1).round() as i32).max(1);
+        (step_x, step_y)
+    }
+
+    pub fn preview_pan_bounds(&self) -> (i32, i32) {
+        let Some(image) = self.original_image.as_ref() else {
+            return (0, 0);
+        };
+        let Some(picker) = self.picker.as_ref() else {
+            return (0, 0);
+        };
+        let (fw, fh) = picker.font_size();
+        let fw = fw.max(1) as f32;
+        let fh = fh.max(1) as f32;
+        let (iw, ih) = (image.base().width() as f32, image.base().height() as f32);
+        let (inner_w, inner_h) = self.preview_inner_size();
+        let native_w = (iw / fw).max(1.0);
+        let native_h = (ih / fh).max(1.0);
+        let (base_w, base_h) = match self.image_scale_mode {
+            ImageScaleMode::FitAll => {
+                let scale = (inner_w / native_w).min(inner_h / native_h);
+                (native_w * scale, native_h * scale)
+            }
+            ImageScaleMode::FitWidth => {
+                let scale = inner_w / native_w;
+                (inner_w, native_h * scale)
+            }
+            ImageScaleMode::FitHeight => {
+                let scale = inner_h / native_h;
+                (native_w * scale, inner_h)
+            }
+            ImageScaleMode::ActualSize => (native_w, native_h),
+        };
+        let zoom = self.preview_zoom.max(1.0);
+        let display_w = (base_w * zoom).max(1.0);
+        let display_h = (base_h * zoom).max(1.0);
+        let free_x = (display_w - inner_w).max(0.0);
+        let free_y = (display_h - inner_h).max(0.0);
+        (
+            (free_x / 2.0).ceil() as i32,
+            (free_y / 2.0).ceil() as i32,
+        )
+    }
+
+    fn clamp_preview_pan(&mut self) {
+        let (max_x, max_y) = self.preview_pan_bounds();
+        self.preview_pan.0 = self.preview_pan.0.clamp(-max_x, max_x);
+        self.preview_pan.1 = self.preview_pan.1.clamp(-max_y, max_y);
     }
 
     pub fn zoom_preview(&mut self, delta: f32) {
         if self.focus == Focus::Preview && self.original_image.is_some() {
             self.preview_zoom = (self.preview_zoom + delta).clamp(1.0, 10.0);
+            self.clamp_preview_pan();
         }
     }
 
@@ -1504,8 +1603,21 @@ impl App {
                     }
                 }
             }
-            MouseEventKind::ScrollUp => { self.move_selection(-3); let _ = self.update_preview().await; }
-            MouseEventKind::ScrollDown => { self.move_selection(3); let _ = self.update_preview().await; }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                let over_preview = self.preview_area.width > 0
+                    && self.preview_area.height > 0
+                    && mouse.column >= self.preview_area.x
+                    && mouse.column < self.preview_area.x + self.preview_area.width
+                    && mouse.row >= self.preview_area.y
+                    && mouse.row < self.preview_area.y + self.preview_area.height;
+                if self.focus == Focus::Preview || (over_preview && self.original_image.is_some()) {
+                    self.move_selection(delta);
+                } else {
+                    self.move_selection(delta);
+                    let _ = self.update_preview().await;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1615,6 +1727,7 @@ impl App {
     }
 
     pub fn toggle_mark(&mut self) {
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates && self.focus == Focus::DuplicatePaths {
             let group_idx = self.list_state.selected().unwrap_or(0);
             let path_idx = self.path_list_state.selected().unwrap_or(0);
@@ -1634,6 +1747,7 @@ impl App {
     }
 
     pub fn mark_all_in_group(&mut self) {
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates {
             let idx = self.list_state.selected().unwrap_or(0);
             if let Some((_, paths)) = self.duplicates.get(idx) {
@@ -1643,6 +1757,7 @@ impl App {
     }
 
     pub fn invert_marks_in_group(&mut self) {
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates {
             let idx = self.list_state.selected().unwrap_or(0);
             if let Some((_, paths)) = self.duplicates.get(idx) {
@@ -1655,6 +1770,7 @@ impl App {
     }
 
     pub async fn mark_smart(&mut self, leave_newest: bool) -> Result<()> {
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates {
             let idx = self.list_state.selected().unwrap_or(0);
             if let Some((_, paths)) = self.duplicates.get(idx) {
@@ -1674,6 +1790,7 @@ impl App {
     }
 
     pub async fn delete_marked(&mut self) -> Result<()> {
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
         let mut paths: HashSet<PathBuf> = self.marked_paths.drain().collect();
         if self.view_mode == ViewMode::Explorer {
             paths.extend(self.selected_paths.drain());

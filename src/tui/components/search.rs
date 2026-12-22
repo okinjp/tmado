@@ -92,13 +92,11 @@ impl Component for SearchComponent {
         if app.view_mode == ViewMode::Search && app.has_image_preview() {
             app.render_image_preview(f, main_chunks[1], pb);
         } else if !app.preview_lines.is_empty() {
-            f.render_widget(
-                Paragraph::new(app.preview_lines.clone())
-                    .block(pb)
-                    .scroll((app.preview_scroll, 0))
-                    .wrap(ratatui::widgets::Wrap { trim: false }),
-                main_chunks[1]
-            );
+            let inner = pb.inner(main_chunks[1]);
+            f.render_widget(pb, main_chunks[1]);
+            if let Some(paragraph) = app.preview_paragraph() {
+                f.render_widget(paragraph, inner);
+            }
         } else {
             f.render_widget(
                 Paragraph::new(app.preview_content.as_str())

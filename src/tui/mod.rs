@@ -609,8 +609,14 @@ mod tests {
         assert_eq!(app.preview_zoom, 10.0);
         app.zoom_preview(-100.0);
         assert_eq!(app.preview_zoom, 1.0);
+        app.preview_zoom = 4.0;
+        app.preview_area = Rect::new(0, 0, 60, 20);
         app.move_preview_horizontal(2);
         assert_ne!(app.preview_pan.0, 0);
+        let (max_x, max_y) = app.preview_pan_bounds();
+        app.preview_pan = (9999, -9999);
+        app.zoom_preview(0.0);
+        assert_eq!(app.preview_pan, (max_x, -max_y));
         let old = app.image_scale_mode;
         app.cycle_image_scale_mode();
         assert_ne!(app.image_scale_mode, old);
@@ -1070,6 +1076,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_explorer_draws_visible_rows_with_offset() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use crate::tui::components::{explorer::ExplorerComponent, Component};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        for i in 0..40 {
+            std::fs::write(dir.path().join(format!("file_{:02}.txt", i)), b"x")?;
+        }
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        let idx = app
+            .entries
+            .iter()
+            .position(|e| e.path.file_name().and_then(|n| n.to_str()) == Some("file_35.txt"))
+            .expect("file entry");
+        app.table_state.select(Some(idx));
+        let mut explorer = ExplorerComponent::new();
+        let area = Rect::new(0, 0, 60, 12);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 12))?;
+        terminal.draw(|f| explorer.draw(f, area, &mut app))?;
+        assert!(app.table_state.offset() > 0);
+        let symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(symbols.contains("file_35.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_wheel_in_preview_pans_without_reloading() -> Result<()> {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind, KeyModifiers};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let image_path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255]))
+            .save(&image_path)?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        app.apply_preview_data(
+            image_path,
+            crate::tui::events::PreviewData::Image(image::open(dir.path().join("photo.png"))?),
+        );
+        app.focus = Focus::Preview;
+        app.preview_area = Rect::new(40, 0, 60, 20);
+        app.preview_zoom = 3.0;
+        let generation = app.preview_generation;
+        let old_pan = app.preview_pan;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        })
+        .await?;
+        assert_ne!(app.preview_pan.1, old_pan.1);
+        assert_eq!(app.preview_zoom, 3.0);
+        assert_eq!(app.preview_generation, generation);
+        assert!(app.original_image.is_some());
+        assert!(app.preview_loading.is_none());
+
+        // Text preview scrolling also must not reload the preview.
+        app.original_image = None;
+        app.preview_content = "line1\nline2\nline3\nline4".to_string();
+        app.preview_lines = vec![ratatui::text::Line::from("line1")];
+        app.preview_paragraph_cache = None;
+        app.preview_scroll = 0;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        })
+        .await?;
+        assert!(app.preview_scroll > 0);
+        assert!(app.preview_content.starts_with("line1"));
+        let _ = MouseButton::Left;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_syntax_highlight_runs_in_worker() -> Result<()> {
         let dir = tempdir()?;
         let db_dir = tempdir()?;
@@ -1099,7 +1192,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "manual performance comparison benchmark"]
     async fn bench_preview_speed_comparison() -> Result<()> {
-        use std::sync::Arc;
         use std::time::Instant;
         use ratatui::backend::TestBackend;
         use ratatui::widgets::{Block, Borders};
@@ -1329,12 +1421,12 @@ mod tests {
             fixture: &std::path::Path,
         ) -> Result<(std::time::Duration, crate::tui::preview_service::PreviewStatsSnapshot)> {
             use crate::core::config::ImageScaleMode;
-            use crate::tui::preview_service::{EncodeRequest, PreviewRenderKey};
+            use crate::tui::preview_service::{EncodeRequest, PreviewImage, PreviewRenderKey};
             let (tx, mut rx) = tokio::sync::mpsc::channel(100);
             let service = PreviewService::new(tx);
             service.set_encode_delay_ms(delay_ms);
             service.set_picker(ratatui_image::picker::Picker::halfblocks());
-            let image = Arc::new(image::open(fixture)?);
+            let image = PreviewImage::new(image::open(fixture)?);
             let area = Rect::new(0, 0, 58, 18);
             let key = |zoom: f32| PreviewRenderKey {
                 generation: 1,
@@ -1392,6 +1484,47 @@ mod tests {
             coalesce_stats.encoded,
             coalesce_stats.encode_superseded
         );
+
+        // Large-image encode with lazy pyramid levels (4096x2730, Halfblocks).
+        {
+            use crate::core::config::ImageScaleMode;
+            use crate::tui::preview_service::{encode_image, EncodeRequest, PreviewImage, PreviewRenderKey};
+            let picker = ratatui_image::picker::Picker::halfblocks();
+            let large_image = PreviewImage::new(image::DynamicImage::new_rgb8(4096, 2730));
+            let area = Rect::new(0, 0, 58, 18);
+            let make_req = |zoom: f32, pan_y: i32| EncodeRequest {
+                key: PreviewRenderKey {
+                    generation: 1,
+                    width: 58,
+                    height: 18,
+                    zoom_bits: zoom.to_bits(),
+                    pan_x: 0,
+                    pan_y,
+                    scale_mode: 0,
+                },
+                image: large_image.clone(),
+                area,
+                scale_mode: ImageScaleMode::FitAll,
+                zoom,
+                pan: (0, pan_y),
+            };
+            let start = Instant::now();
+            let _ = encode_image(make_req(1.0, 0), &picker).expect("encode large image");
+            let large_fit = start.elapsed();
+            let start = Instant::now();
+            let _ = encode_image(make_req(1.0, 0), &picker).expect("encode large image");
+            let large_fit_cached = start.elapsed();
+            let start = Instant::now();
+            let _ = encode_image(make_req(4.0, 20), &picker).expect("encode large image");
+            let large_zoom_pan = start.elapsed();
+            let start = Instant::now();
+            let _ = encode_image(make_req(4.0, 40), &picker).expect("encode large image");
+            let large_pan_cached = start.elapsed();
+            println!("large 4096x2730 fit (first, builds level): {:.1} ms", large_fit.as_secs_f64() * 1000.0);
+            println!("large 4096x2730 fit (cached level)      : {:.1} ms", large_fit_cached.as_secs_f64() * 1000.0);
+            println!("large 4096x2730 zoom4 pan (new level)   : {:.1} ms", large_zoom_pan.as_secs_f64() * 1000.0);
+            println!("large 4096x2730 zoom4 pan (cached)      : {:.1} ms", large_pan_cached.as_secs_f64() * 1000.0);
+        }
         Ok(())
     }
 

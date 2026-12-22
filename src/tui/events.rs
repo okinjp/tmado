@@ -2,7 +2,7 @@ use crossterm::event::Event;
 use std::path::PathBuf;
 use std::sync::Arc;
 use crate::core::FileMetadata;
-use crate::tui::preview_service::PreviewRenderKey;
+use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
 
 pub enum TuiEvent {
     Input(Event),
@@ -18,7 +18,7 @@ pub enum BackendEvent {
     PreviewDecoded {
         request_id: u64,
         path: PathBuf,
-        result: Result<Arc<image::DynamicImage>, String>,
+        result: Result<Arc<PreviewImage>, String>,
     },
     /// Encoded image protocol generated in the encode worker.
     PreviewEncoded {
