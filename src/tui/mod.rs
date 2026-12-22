@@ -168,12 +168,25 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         }
                     }
 
-                    // Priority 5: Focused Component
-                    let msg = match app.focus {
-                        Focus::Explorer => explorer.handle_event(&event, &mut app).await?,
-                        Focus::Preview => preview.handle_event(&event, &mut app).await?,
-                        Focus::Terminal => handle_terminal_event(&mut app, &event).await?,
-                        Focus::DuplicateGroups | Focus::DuplicatePaths => duplicate.handle_event(&event, &mut app).await?,
+                    // Priority 5: Focused Component (view mode takes precedence over
+                    // Focus::Explorer for Search/Tasks and Duplicates).
+                    let msg = match (app.view_mode, app.focus) {
+                        (ViewMode::Search | ViewMode::Tasks, Focus::Preview) => {
+                            preview.handle_event(&event, &mut app).await?
+                        }
+                        (ViewMode::Search | ViewMode::Tasks, _) => {
+                            search.handle_event(&event, &mut app).await?
+                        }
+                        (ViewMode::Duplicates, Focus::Preview) => {
+                            preview.handle_event(&event, &mut app).await?
+                        }
+                        (ViewMode::Duplicates, _) => {
+                            duplicate.handle_event(&event, &mut app).await?
+                        }
+                        (_, Focus::Terminal) => handle_terminal_event(&mut app, &event).await?,
+                        (_, Focus::Preview) => preview.handle_event(&event, &mut app).await?,
+                        (_, Focus::Explorer) => explorer.handle_event(&event, &mut app).await?,
+                        (_, _) => Message::None,
                     };
 
                     match msg {
@@ -616,6 +629,32 @@ mod tests {
             image_count += 1;
         }
         assert!(image_count >= 9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_open_task_at_restores_terminal_focus() -> Result<()> {
+        use crate::tui::tasks::TaskKind;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("a.txt"), "data")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app.open_in_editor()?;
+        let task_id = app.task_manager.tasks()[0].id;
+        let path = match &app.task_manager.tasks()[0].kind {
+            TaskKind::Terminal { path, .. } => path.clone(),
+            other => panic!("unexpected kind: {:?}", other),
+        };
+        app.view_mode = ViewMode::Tasks;
+        app.list_state.select(Some(0));
+        app.open_task_at(0).await;
+        assert_eq!(app.view_mode, ViewMode::Explorer);
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.active_terminal, Some(path));
+        app.cancel_task_by_id(task_id);
         Ok(())
     }
 
