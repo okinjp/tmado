@@ -140,6 +140,14 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             match tui_event {
                 TuiEvent::Input(event) => {
                     should_redraw = true;
+                    // Priority 0: Global recovery key (Ctrl+]) works in every
+                    // state, including terminal/editor focus and modal overlays.
+                    if let Event::Key(key) = &event {
+                        if is_global_escape(key) {
+                            handle_global_escape(&mut app);
+                            continue;
+                        }
+                    }
                     // Priority 1: Waiting to quit
                     if app.waiting_to_quit {
                         if let Event::Key(key) = &event {
@@ -281,27 +289,105 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
 }
 
 
-async fn handle_terminal_event(app: &mut App, event: &Event) -> Result<Message> {
-    if let Event::Key(key) = event {
-        if let Some(path) = app.active_terminal.clone() {
-            if let Some(session) = app.terminals.get_mut(&path) {
-                match key.code {
-                    KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => { app.ctrl_a_active = true; }
-                    KeyCode::Char('d') if app.ctrl_a_active => { app.ctrl_a_active = false; app.focus = Focus::Explorer; }
-                    KeyCode::Esc => {
-                        if let Some(last) = app.esc_timer {
-                            if last.elapsed() < std::time::Duration::from_millis(300) { app.focus = Focus::Explorer; }
-                            else { app.esc_timer = Some(std::time::Instant::now()); }
-                        } else { app.esc_timer = Some(std::time::Instant::now()); }
-                    }
-                    _ => {
-                        app.ctrl_a_active = false;
-                        if let Some(input) = key_to_bytes(*key) { let _ = session.send_input(&input); }
-                    }
-                }
-                return Ok(Message::Consume);
+const DOUBLE_ESC_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalKeyAction {
+    Forward,
+    Detach,
+}
+
+fn is_global_escape(key: &event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char(']'))
+}
+
+fn terminal_key_action(
+    key: &event::KeyEvent,
+    last_esc: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> TerminalKeyAction {
+    if key.code == KeyCode::Esc {
+        if let Some(last) = *last_esc {
+            if now.duration_since(last) <= DOUBLE_ESC_WINDOW {
+                *last_esc = None;
+                return TerminalKeyAction::Detach;
             }
         }
+        *last_esc = Some(now);
+        TerminalKeyAction::Forward
+    } else {
+        // Any other key cancels the double-Esc sequence.
+        *last_esc = None;
+        TerminalKeyAction::Forward
+    }
+}
+
+fn detach_terminal(app: &mut App) {
+    app.focus = Focus::Explorer;
+    app.active_terminal = None;
+    app.esc_timer = None;
+}
+
+fn handle_global_escape(app: &mut App) {
+    app.waiting_to_quit = false;
+    let had_modal = app.show_guide_overlay
+        || app.action_menu_open
+        || app.input_mode != InputMode::Normal;
+    app.show_guide_overlay = false;
+    app.action_menu_open = false;
+    app.input_mode = InputMode::Normal;
+    app.pending_action = None;
+    app.action_inputs.clear();
+    app.completions.clear();
+    app.completion_index = None;
+
+    if app.focus == Focus::Terminal {
+        detach_terminal(app);
+        return;
+    }
+    if had_modal {
+        app.focus = Focus::Explorer;
+        return;
+    }
+    if app.focus == Focus::Preview {
+        app.focus = Focus::Explorer;
+        return;
+    }
+    if app.view_mode != ViewMode::Explorer {
+        app.view_mode = ViewMode::Explorer;
+        app.focus = Focus::Explorer;
+        return;
+    }
+    if matches!(app.focus, Focus::DuplicateGroups | Focus::DuplicatePaths) {
+        app.focus = Focus::Explorer;
+    }
+}
+
+async fn handle_terminal_event(app: &mut App, event: &Event) -> Result<Message> {
+    if let Event::Key(key) = event {
+        if app.active_terminal.is_none() {
+            return Ok(Message::None);
+        }
+        if is_global_escape(key) {
+            detach_terminal(app);
+            return Ok(Message::Consume);
+        }
+        match terminal_key_action(key, &mut app.esc_timer, std::time::Instant::now()) {
+            TerminalKeyAction::Detach => {
+                detach_terminal(app);
+            }
+            TerminalKeyAction::Forward => {
+                if let Some(input) = key_to_bytes(*key) {
+                    if let Some(path) = app.active_terminal.as_ref() {
+                        if let Some(session) = app.terminals.get_mut(path) {
+                            let _ = session.send_input(&input);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(Message::Consume);
     }
     Ok(Message::None)
 }
@@ -335,6 +421,127 @@ mod tests {
     use ratatui::layout::Rect;
     use crossterm::event::{MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
     use crate::tui::tasks::TaskStatus;
+
+    #[test]
+    fn test_terminal_esc_forward_and_double_esc_detach_logic() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let ctrl_bracket = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL);
+        let t0 = std::time::Instant::now();
+        let mut last = None;
+
+        // First Esc is forwarded immediately.
+        assert_eq!(
+            terminal_key_action(&esc, &mut last, t0),
+            TerminalKeyAction::Forward
+        );
+        assert_eq!(last, Some(t0));
+        assert_eq!(key_to_bytes(esc), Some(vec![27]));
+
+        // Second Esc outside the 500ms window is another normal Esc.
+        let t_late = t0 + Duration::from_millis(600);
+        assert_eq!(
+            terminal_key_action(&esc, &mut last, t_late),
+            TerminalKeyAction::Forward
+        );
+        assert_eq!(last, Some(t_late));
+
+        // Any other key cancels the pending Esc sequence and is forwarded.
+        let t_other = t_late + Duration::from_millis(50);
+        assert_eq!(
+            terminal_key_action(&ctrl_a, &mut last, t_other),
+            TerminalKeyAction::Forward
+        );
+        assert_eq!(last, None);
+        assert_eq!(key_to_bytes(ctrl_a), Some(vec![1]));
+
+        // Esc followed quickly by Esc detaches; the second Esc is not forwarded.
+        assert_eq!(
+            terminal_key_action(&esc, &mut last, t0),
+            TerminalKeyAction::Forward
+        );
+        assert_eq!(
+            terminal_key_action(&esc, &mut last, t0 + Duration::from_millis(100)),
+            TerminalKeyAction::Detach
+        );
+        assert_eq!(last, None);
+
+        assert!(is_global_escape(&ctrl_bracket));
+        assert!(!is_global_escape(&esc));
+    }
+
+    #[tokio::test]
+    async fn test_esc_is_forwarded_to_terminal_child() -> Result<()> {
+        use crate::core::terminal::TerminalSession;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let output = dir.path().join("esc.bin");
+        let cmd = format!(
+            "stty raw -echo; dd bs=1 count=1 of='{}' 2>/dev/null",
+            output.display()
+        );
+        let session = TerminalSession::new(&cmd, dir.path(), 5, 20)?;
+        let target = dir.path().join("target.txt");
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.terminals.insert(target.clone(), session);
+        app.active_terminal = Some(target.clone());
+        app.focus = Focus::Terminal;
+
+        // Let the child shell put the PTY into raw mode before sending input.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        handle_terminal_event(&mut app, &esc).await?;
+
+        for _ in 0..200 {
+            if std::fs::metadata(&output).map(|m| m.len() >= 1).unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read(&output)?, vec![27]);
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.active_terminal, Some(target));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_double_esc_and_ctrl_bracket_detach_without_killing_child() -> Result<()> {
+        use crate::core::terminal::TerminalSession;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let target = dir.path().join("sleep_target.txt");
+        let session = TerminalSession::new("exec sleep 5", dir.path(), 5, 20)?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.terminals.insert(target.clone(), session);
+        app.active_terminal = Some(target.clone());
+        app.focus = Focus::Terminal;
+
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        handle_terminal_event(&mut app, &esc).await?;
+        assert_eq!(app.focus, Focus::Terminal);
+        handle_terminal_event(&mut app, &esc).await?;
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.active_terminal, None);
+        assert!(app.terminals.contains_key(&target));
+
+        // Reattach and verify the global Ctrl+] recovery key also detaches.
+        app.active_terminal = Some(target.clone());
+        app.focus = Focus::Terminal;
+        let ctrl_bracket = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL);
+        assert!(is_global_escape(&ctrl_bracket));
+        handle_global_escape(&mut app);
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.active_terminal, None);
+        assert!(app.terminals.contains_key(&target));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_app_init() -> Result<()> {

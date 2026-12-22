@@ -67,7 +67,7 @@ impl Component for StatusBarComponent {
             Focus::Explorer if app.view_mode == ViewMode::Search => "[Arrows] Nav [Right] Jump [h] Guide ".to_string(),
             Focus::Explorer if app.view_mode == ViewMode::Tasks => "[Arrows] Nav [x/c] Cancel [Enter] Open ".to_string(),
             Focus::DuplicateGroups | Focus::DuplicatePaths => "[Arrows] Nav [Space] Mark [h] Guide ".to_string(),
-            Focus::Terminal => "[Ctrl+a, d] Detach [Esc,Esc] Exit [h] Guide ".to_string(),
+            Focus::Terminal => "[Ctrl+]] Detach [Esc,Esc] Detach [h] Guide ".to_string(),
             _ => "[h] Guide ".to_string(),
         };
 

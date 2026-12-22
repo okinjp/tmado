@@ -170,3 +170,13 @@ legacy_ctrl_a_detach = false
   - `TaskKind` に外部セッション名を保持し、再接続は `screen -r` / `tmux attach` として Tasks 画面から行う。
   - この場合も dd4x 側のデタッチは `Ctrl+]` で行い、`screen` のデタッチは `Ctrl+A d` として子プロセスへ転送する。
   - dd4x 終了後も外部セッションを維持できる利点があるが、二重の端末ネスト・セッション管理・セキュリティ考慮が必要なため別機能とする。
+
+
+## 実装メモ（fix/terminal-esc-forwarding）
+
+- Terminalフォーカス時の `Esc` は1回目を即座に子プロセスへ転送する。
+- 500ms以内の2回目の `Esc` で子プロセスを残したままデタッチ（2回目は転送しない）。
+- 他のキー入力でEsc連打タイマーをリセットする。
+- `Ctrl+]` をグローバル復旧キーとして優先処理し、Terminal/Preview/モーダル/各ビューからExplorerへ戻れるようにした。
+- `Ctrl+A` は子プロセスへ転送する（旧 `Ctrl+A d` デタッチは廃止）。
+- デタッチ時は `active_terminal` をクリアし、タスク/セッションは維持してTasks画面から再接続可能。
