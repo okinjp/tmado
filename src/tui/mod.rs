@@ -18,6 +18,7 @@ mod utils;
 mod events;
 mod handler;
 mod tasks;
+mod preview_service;
 
 pub use app::{App, Focus, ViewMode, InputMode};
 use components::{Component, Message};
@@ -71,10 +72,10 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
         }
     };
 
-    let mut event_handler = EventHandler::new(Duration::from_millis(20));
+    let mut event_handler = EventHandler::new(Duration::from_millis(500));
     let _ = event_handler.watch(&app.current_dir);
     let mut last_watched_dir = app.current_dir.clone();
-    app.event_tx = Some(event_handler.tx.clone());
+    app.attach_preview_service(event_handler.tx.clone());
     app.update_preview().await?;
 
     let mut explorer = ExplorerComponent::new();
@@ -127,7 +128,15 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             should_redraw = false;
         }
 
-        if let Some(tui_event) = event_handler.next().await {
+        let next_event = if let Some(delay) = app.next_tick_delay() {
+            tokio::select! {
+                event = event_handler.next() => event,
+                _ = tokio::time::sleep(delay) => Some(TuiEvent::Tick),
+            }
+        } else {
+            event_handler.next().await
+        };
+        if let Some(tui_event) = next_event {
             match tui_event {
                 TuiEvent::Input(event) => {
                     should_redraw = true;
@@ -212,14 +221,24 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     should_redraw = true;
                     match backend_event {
                         BackendEvent::FileChanged(path) => {
+                            app.invalidate_preview_cache_for(&path);
                             if let Some(parent) = path.parent() {
                                 if parent == app.current_dir {
                                     let _ = app.refresh().await;
                                 }
                             }
                         }
-                        BackendEvent::PreviewLoaded { path, data } => {
-                            app.apply_preview_data(path, data);
+                        BackendEvent::PreviewLoaded { request_id, path, data } => {
+                            app.apply_preview_event(request_id, path, data);
+                        }
+                        BackendEvent::PreviewDecoded { request_id, path, result } => {
+                            app.apply_decoded_image(request_id, path, result);
+                        }
+                        BackendEvent::PreviewEncoded { key, result } => {
+                            app.apply_encoded_preview(key, result);
+                        }
+                        BackendEvent::PreviewHighlighted { request_id, path, lines } => {
+                            app.apply_highlighted(request_id, path, lines);
                         }
                     }
                 }
@@ -230,24 +249,30 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         should_redraw = true;
                     }
 
-                    // Redraw if tasks are active (for progress bar) or a terminal is active
+                    // Redraw if tasks are active (for progress bar) or a terminal produced output
                     if app.task_manager.running_count() > 0
                         || app.task_manager.queued_count() > 0
-                        || app.active_terminal.is_some()
                     {
                         should_redraw = true;
                     }
-                    // Refresh watcher if dir changed
-                    if app.current_dir != last_watched_dir {
-                        let _ = event_handler.unwatch(&last_watched_dir);
-                        let _ = event_handler.watch(&app.current_dir);
-                        last_watched_dir = app.current_dir.clone();
+                    if app.active_terminal.is_some() && app.active_terminal_changed() {
+                        should_redraw = true;
+                    }
+                    if app.loading_animation_active() {
                         should_redraw = true;
                     }
                 }
             }
         }
-        
+
+        // Refresh watcher if dir changed
+        if app.current_dir != last_watched_dir {
+            let _ = event_handler.unwatch(&last_watched_dir);
+            let _ = event_handler.watch(&app.current_dir);
+            last_watched_dir = app.current_dir.clone();
+            should_redraw = true;
+        }
+
         if app.tick_tasks().await {
             should_redraw = true;
         }
@@ -734,6 +759,523 @@ mod tests {
         assert!(app.entries.iter().any(|e| e.path.file_name().and_then(|n| n.to_str()) == Some(".hidden")));
         Ok(())
     }
+
+    async fn dispatch_preview_event(app: &mut App, event: BackendEvent) {
+        match event {
+            BackendEvent::PreviewLoaded { request_id, path, data } => {
+                app.apply_preview_event(request_id, path, data);
+            }
+            BackendEvent::PreviewDecoded { request_id, path, result } => {
+                app.apply_decoded_image(request_id, path, result);
+            }
+            BackendEvent::PreviewEncoded { key, result } => {
+                app.apply_encoded_preview(key, result);
+            }
+            BackendEvent::PreviewHighlighted { request_id, path, lines } => {
+                app.apply_highlighted(request_id, path, lines);
+            }
+            BackendEvent::FileChanged(_) => {}
+        }
+    }
+
+    async fn wait_for_preview(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::Receiver<TuiEvent>,
+        mut predicate: impl FnMut(&App) -> bool,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if predicate(app) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("timed out waiting for preview event");
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(TuiEvent::Backend(event))) => dispatch_preview_event(app, event).await,
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => anyhow::bail!("preview event channel closed"),
+            }
+        }
+    }
+
+    fn select_path(app: &mut App, path: &std::path::Path) {
+        if let Some(idx) = app.entries.iter().position(|e| e.path == path) {
+            app.table_state.select(Some(idx));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_async_preview_worker_and_nonblocking_zoom() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/visual/photo_mona_lisa.jpg");
+        let image_path = dir.path().join("photo.jpg");
+        std::fs::copy(&fixture, &image_path)?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_protocol = Some("Halfblocks");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        app.attach_preview_service(tx);
+        select_path(&mut app, &image_path);
+        app.update_preview().await?;
+        assert!(app.preview_loading.is_some());
+
+        wait_for_preview(&mut app, &mut rx, |app| app.original_image.is_some()).await?;
+        assert!(app.has_image_preview());
+        assert!(app.preview_loading.is_some(), "placeholder should remain until encode completes");
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        let started = std::time::Instant::now();
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        assert!(app.preview_pending_key.is_some());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "rendering must not block on image encoding: {:?}",
+            started.elapsed()
+        );
+
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_image.is_some() && app.preview_pending_key.is_none()
+        })
+        .await?;
+        assert!(app.preview_loading.is_none());
+        let first_key = app.preview_render_key.unwrap();
+
+        app.focus = Focus::Preview;
+        app.zoom_preview(0.1);
+        let started = std::time::Instant::now();
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        assert!(app.preview_pending_key.is_some());
+        assert_ne!(app.preview_render_key, Some(app.preview_pending_key.unwrap()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "zoom render must not block on encoding: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(app.preview_render_key, Some(first_key));
+
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_pending_key.is_none() && app.preview_render_key != Some(first_key)
+        })
+        .await?;
+        assert!(app.preview_image.is_some());
+        let encoded_before = app.service_stats_for_test().encoded;
+        assert!(encoded_before >= 2);
+
+        // Returning to a previously encoded state hits the encoded-protocol LRU.
+        app.preview_zoom = 1.0;
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        assert_eq!(app.preview_render_key, Some(first_key));
+        assert!(app.preview_pending_key.is_none());
+        assert_eq!(app.service_stats_for_test().encoded, encoded_before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_delay_skips_intermediate_images_and_prefetches_neighbors() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let make_png = |name: &str, color: [u8; 4]| -> Result<PathBuf> {
+            let path = dir.path().join(name);
+            image::RgbaImage::from_pixel(32, 24, image::Rgba(color)).save(&path)?;
+            Ok(path)
+        };
+        let img1 = make_png("01.png", [255, 0, 0, 255])?;
+        let img2 = make_png("02.png", [0, 255, 0, 255])?;
+        let img3 = make_png("03.png", [0, 0, 255, 255])?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.preview.delay_ms = 80;
+        app.config.preview.loading_animation = false;
+        app.config.preview.prefetch_neighbors = 2;
+        app.config.preview.prefetch_idle_delay_ms = 10;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        app.attach_preview_service(tx);
+
+        // Move away before the delay expires: the first image must never decode.
+        select_path(&mut app, &img1);
+        app.update_preview().await?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        select_path(&mut app, &img3);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut rx, |app| app.original_image.is_some()).await?;
+        assert_eq!(app.service_stats_for_test().decoded, 1);
+        assert_eq!(app.current_preview_path().as_deref(), Some(img3.as_path()));
+
+        // Prefetch neighbors after the encode completes.
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20))?;
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL),
+            );
+        })?;
+        wait_for_preview(&mut app, &mut rx, |app| app.preview_image.is_some()).await?;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if app.service_stats_for_test().prefetched >= 2
+                && app.preview_service.as_ref().map(|s| s.cache_entries()).unwrap_or(0) >= 3
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("prefetch did not complete");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let decoded_before = app.service_stats_for_test().decoded;
+
+        // img1 was prefetched: selecting it should hit the cache without decoding.
+        select_path(&mut app, &img1);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.original_image.is_some()
+                && app
+                    .current_preview_path()
+                    .map(|p| p == img1)
+                    .unwrap_or(false)
+        })
+        .await?;
+        let stats = app.service_stats_for_test();
+        assert_eq!(stats.decoded, decoded_before);
+        assert!(stats.cache_hits >= 1);
+        let _ = img2;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_loading_placeholder_and_animation_setting() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let image_path = dir.path().join("loading_me.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])).save(&image_path)?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.preview.loading_animation = false;
+        app.preview_loading = Some(crate::tui::app::PreviewLoading {
+            path: image_path.clone(),
+            started_at: std::time::Instant::now(),
+        });
+        let expected = format!("Loading {}", image_path.display());
+        assert_eq!(app.loading_text().as_deref(), Some(expected.as_str()));
+        assert!(app.next_tick_delay().is_none());
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 12))?;
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 12),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        let symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(symbols.contains("Loading"));
+        assert!(symbols.contains("loading_me.png"));
+
+        app.config.preview.loading_animation = true;
+        assert!(app.next_tick_delay().is_some());
+        let text = app.loading_text().unwrap();
+        assert!(text.ends_with(&format!("Loading {}", image_path.display())));
+        assert!(["| Loading", "/ Loading", "- Loading", "\\ Loading"].iter().any(|p| text.starts_with(p)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_syntax_highlight_runs_in_worker() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let file_path = dir.path().join("main.rs");
+        std::fs::write(&file_path, "fn main() { println!(\"hi\"); }\n")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        app.attach_preview_service(tx);
+        select_path(&mut app, &file_path);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut rx, |app| {
+            !app.preview_lines.is_empty() && app.preview_loading.is_none()
+        })
+        .await?;
+        assert!(app
+            .preview_lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .any(|s| s.style.fg.is_some()));
+        assert_eq!(app.service_stats_for_test().highlighted, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "manual performance comparison benchmark"]
+    async fn bench_preview_speed_comparison() -> Result<()> {
+        use std::time::Instant;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+        use crate::tui::events::{BackendEvent, PreviewData, TuiEvent};
+        use crate::core::config::PreviewSettings;
+        use crate::tui::preview_service::{
+            build_decode_request, DecodeKind, HighlightRequest, ImageCacheKey, PreviewService,
+        };
+
+        async fn recv_backend_event(
+            rx: &mut tokio::sync::mpsc::Receiver<TuiEvent>,
+        ) -> Option<BackendEvent> {
+            loop {
+                match rx.recv().await {
+                    Some(TuiEvent::Backend(event)) => return Some(event),
+                    Some(_) => continue,
+                    None => return None,
+                }
+            }
+        }
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/visual/photo_mona_lisa.jpg");
+        let bytes = std::fs::read(&fixture)?;
+
+        // Baseline: old decode paths.
+        let start = Instant::now();
+        let old_file_image = image::open(&fixture)?;
+        let old_file_decode = start.elapsed();
+        drop(old_file_image);
+        let start = Instant::now();
+        let old_mem_image = image::load_from_memory(&bytes)?;
+        let old_mem_decode = start.elapsed();
+        drop(old_mem_image);
+
+        // New worker decode + cache hit (round-trip including event delivery).
+        let settings = PreviewSettings {
+            delay_ms: 0,
+            prefetch_neighbors: 0,
+            prefetch_idle_delay_ms: 0,
+            max_pixels: 33_554_432,
+            max_dimension: 4096,
+            cache_bytes: 64 * 1024 * 1024,
+            encode_cache_entries: 4,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        let cache_key = ImageCacheKey::new(PathBuf::from("bench.jpg"), bytes.len() as u64, None);
+        service.begin_selection(1);
+        let start = Instant::now();
+        service
+            .request_decode(build_decode_request(
+                1,
+                DecodeKind::Active,
+                PathBuf::from("bench.jpg"),
+                cache_key.clone(),
+                bytes.clone(),
+                &settings,
+            ))
+            .await;
+        let worker_decode_event = recv_backend_event(&mut rx).await;
+        let worker_decode = start.elapsed();
+        assert!(matches!(worker_decode_event, Some(BackendEvent::PreviewDecoded { result: Ok(_), .. })));
+
+        service.begin_selection(2);
+        let start = Instant::now();
+        service
+            .request_decode(build_decode_request(
+                2,
+                DecodeKind::Active,
+                PathBuf::from("bench.jpg"),
+                cache_key.clone(),
+                bytes.clone(),
+                &settings,
+            ))
+            .await;
+        let cache_hit_event = recv_backend_event(&mut rx).await;
+        let cache_hit = start.elapsed();
+        assert!(matches!(cache_hit_event, Some(BackendEvent::PreviewDecoded { result: Ok(_), .. })));
+        let service_stats = service.stats();
+
+        // Baseline: synchronous encode during render (old behavior).
+        let work_dir = tempdir()?;
+        let image_path = work_dir.path().join("photo.jpg");
+        std::fs::copy(&fixture, &image_path)?;
+        let db_dir = tempdir()?;
+        let mut sync_app = App::new(
+            work_dir.path().to_path_buf(),
+            db_dir.path().join("sync.db"),
+            None,
+            false,
+        )
+        .await?;
+        sync_app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        sync_app.apply_preview_data(image_path.clone(), PreviewData::Image(image::open(&fixture)?));
+        let mut sync_terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        let start = Instant::now();
+        sync_terminal.draw(|f| {
+            sync_app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        let sync_render_block = start.elapsed();
+        sync_app.focus = Focus::Preview;
+        let start = Instant::now();
+        for _ in 0..10 {
+            sync_app.zoom_preview(0.1);
+            sync_terminal.draw(|f| {
+                sync_app.render_image_preview(
+                    f,
+                    Rect::new(0, 0, 60, 20),
+                    Block::default().borders(Borders::ALL),
+                );
+            })?;
+        }
+        let sync_ten_zoom_ui = start.elapsed();
+
+        // New: async render request, then 10 rapid zoom updates.
+        let mut app = App::new(
+            work_dir.path().to_path_buf(),
+            db_dir.path().join("async.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        let (app_tx, mut app_rx) = tokio::sync::mpsc::channel(100);
+        app.attach_preview_service(app_tx);
+        select_path(&mut app, &image_path);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut app_rx, |app| app.original_image.is_some()).await?;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        let start = Instant::now();
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        let async_render_request = start.elapsed();
+        wait_for_preview(&mut app, &mut app_rx, |app| {
+            app.preview_image.is_some() && app.preview_pending_key.is_none()
+        })
+        .await?;
+
+        app.focus = Focus::Preview;
+        let start = Instant::now();
+        for _ in 0..10 {
+            app.zoom_preview(0.1);
+            terminal.draw(|f| {
+                app.render_image_preview(
+                    f,
+                    Rect::new(0, 0, 60, 20),
+                    Block::default().borders(Borders::ALL),
+                );
+            })?;
+        }
+        let ten_zoom_ui = start.elapsed();
+        let expected_key = app.preview_pending_key.expect("zoom should request encode");
+        let start_wait = Instant::now();
+        wait_for_preview(&mut app, &mut app_rx, |app| {
+            app.preview_pending_key.is_none() && app.preview_render_key == Some(expected_key)
+        })
+        .await?;
+        let ten_zoom_total = ten_zoom_ui + start_wait.elapsed();
+        let app_stats = app.service_stats_for_test();
+
+        // Syntax highlighting: synchronous UI work vs worker request/roundtrip.
+        let mut content = String::new();
+        for i in 0..2500 {
+            content.push_str(&format!("fn f{}() {{ let x = {}; }}\n", i, i));
+        }
+        let _ = crate::tui::preview_service::highlight_with_default_sets(
+            std::path::Path::new("big.rs"),
+            "fn warm() {}\n",
+        );
+        let content_kb = content.len() / 1024;
+        let start = Instant::now();
+        let sync_lines = crate::tui::preview_service::highlight_with_default_sets(
+            std::path::Path::new("big.rs"),
+            &content,
+        );
+        let sync_highlight = start.elapsed();
+        assert!(!sync_lines.is_empty());
+
+        let (hl_tx, mut hl_rx) = tokio::sync::mpsc::channel(100);
+        let hl_service = PreviewService::new(hl_tx);
+        hl_service.begin_selection(10);
+        let start = Instant::now();
+        hl_service.request_highlight(HighlightRequest {
+            request_id: 10,
+            path: PathBuf::from("big.rs"),
+            content,
+        });
+        let async_highlight_request = start.elapsed();
+        let start_wait = Instant::now();
+        match recv_backend_event(&mut hl_rx).await {
+            Some(BackendEvent::PreviewHighlighted { lines, .. }) => assert!(!lines.is_empty()),
+            _ => anyhow::bail!("missing highlight event"),
+        }
+        let async_highlight_total = async_highlight_request + start_wait.elapsed();
+
+        println!("=== preview performance benchmark (debug build) ===");
+        println!("old decode from file        : {:.2} ms", old_file_decode.as_secs_f64() * 1000.0);
+        println!("old decode from memory      : {:.2} ms", old_mem_decode.as_secs_f64() * 1000.0);
+        println!("new worker decode roundtrip : {:.2} ms", worker_decode.as_secs_f64() * 1000.0);
+        println!("new cache hit decode        : {:.3} ms", cache_hit.as_secs_f64() * 1000.0);
+        println!("  decoded={} cache_hits={}", service_stats.decoded, service_stats.cache_hits);
+        println!("old sync render (encode)    : {:.2} ms", sync_render_block.as_secs_f64() * 1000.0);
+        println!("old 10x zoom UI (blocking)  : {:.2} ms", sync_ten_zoom_ui.as_secs_f64() * 1000.0);
+        println!("new async render request    : {:.3} ms", async_render_request.as_secs_f64() * 1000.0);
+        println!("new 10x zoom UI request     : {:.3} ms", ten_zoom_ui.as_secs_f64() * 1000.0);
+        println!("new 10x zoom until latest   : {:.2} ms", ten_zoom_total.as_secs_f64() * 1000.0);
+        println!("  encoded={} superseded={} cache_bytes={}", app_stats.encoded, app_stats.encode_superseded, app.preview_service.as_ref().map(|s| s.cache_bytes()).unwrap_or(0));
+        println!("old sync highlight ({}KB)    : {:.2} ms", content_kb, sync_highlight.as_secs_f64() * 1000.0);
+        println!("new highlight request       : {:.3} ms", async_highlight_request.as_secs_f64() * 1000.0);
+        println!("new highlight roundtrip     : {:.2} ms", async_highlight_total.as_secs_f64() * 1000.0);
+        Ok(())
+    }
+
 
     #[test]
     fn test_protocol_parsing_and_terminal_version() {

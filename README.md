@@ -109,7 +109,6 @@ DD4Xは以下の優先順位で設定ファイルを参照します。
 theme_color = "Yellow"
 confirm_quit = true
 reverse_scroll = false
-preview_debounce_ms = 50
 show_hidden = false
 show_dotdot = true
 show_current = true
@@ -128,6 +127,23 @@ redirect_uri = "http://localhost:8080"
 [preview]
 max_size = 1048576
 protocol = "auto"
+delay_ms = 100
+loading_animation = true
+loading_animation_ms = 120
+prefetch_neighbors = 1
+prefetch_idle_delay_ms = 100
+max_pixels = 33554432
+max_dimension = 4096
+cache_bytes = 67108864
+encode_cache_entries = 4
+
+[preview.remote]
+delay_ms = 350
+prefetch_neighbors = 0
+max_pixels = 16777216
+max_dimension = 2560
+cache_bytes = 33554432
+encode_cache_entries = 2
 
 [tasks]
 max_concurrent = 2
@@ -142,9 +158,21 @@ deduplicate = true
 |---|---:|---|
 | `preview.max_size` | `1048576` | テキストプレビュー対象の最大ファイルサイズ（バイト） |
 | `preview.protocol` | `"auto"` | 画像プロトコル。`auto` / `halfblocks` / `sixel` / `kitty` / `iterm2` |
-| `preview_debounce_ms` | `50` | 連続選択時のプレビュー読み込み遅延（ミリ秒） |
+| `preview.delay_ms` | Local `100` / Remote `350` | 選択確定からプレビュー読み込みを開始するまでの遅延（ミリ秒） |
+| `preview.loading_animation` | `true` | 読み込み中のパス表示にスピナーアニメーションを付けるか |
+| `preview.loading_animation_ms` | `120` | スピナーの更新間隔（ミリ秒） |
+| `preview.prefetch_neighbors` | Local `1` / Remote `0` | 同一ディレクトリで前後に先読みする画像枚数 |
+| `preview.prefetch_idle_delay_ms` | `100` | アイドル後に先読みを開始するまでの待機（ミリ秒） |
+| `preview.max_pixels` | Local `33554432` / Remote `16777216` | デコード許容画素数。超過時はエラー表示 |
+| `preview.max_dimension` | Local `4096` / Remote `2560` | デコード後の最大辺（`0` で無効） |
+| `preview.cache_bytes` | Local `67108864` / Remote `33554432` | デコード画像キャッシュの上限バイト数 |
+| `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
+| `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone）用の上書き |
+| `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
 | `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード |
 | `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
+
+画像読み込み中はプレビュー領域をブランクにし、対象パスとスピナーを表示します。デコード・エンコード・構文ハイライトはバックグラウンドworkerで行い、UIスレッドをブロックしません。同一ディレクトリの前後画像はローカル時のみメモリへ先読みされ、リモートバックエンドでは既定で無効です。
 
 ### タスク設定
 
@@ -166,7 +194,7 @@ cargo test
 ### アーキテクチャ
 
 - `src/core`: ストレージトレイト、Local / OneDrive / rclone バックエンド、重複検出、検索、アクション、アーカイブ、キャッシュ、設定、ターミナル。
-- `src/tui`: TUI状態 (`app.rs`)、コンポーネント (`components/`)、イベント/ホットリロード (`events.rs`, `handler.rs`)、並列タスク (`tasks.rs`)。
+- `src/tui`: TUI状態 (`app.rs`)、コンポーネント (`components/`)、イベント/ホットリロード (`events.rs`, `handler.rs`)、並列タスク (`tasks.rs`)、プレビューworker (`preview_service.rs`)。
 - `src/rpc`: JSON-RPC インターフェース（`ping`, `get_version`, `list_directory`, `get_metadata`, `read_file`）。
 - `GEMINI.md`: 開発者向けの設計・実装メモ。
 - `tests/fixtures/visual/`: 画像プレビュー検証用フィクスチャ（出典・ライセンスは同ディレクトリの README を参照）。

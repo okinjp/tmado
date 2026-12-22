@@ -6,8 +6,8 @@ theme_color = "Yellow"
 confirm_quit = true
 # Reverse mouse wheel scroll direction
 reverse_scroll = false
-# Debounce delay before loading previews (milliseconds)
-preview_debounce_ms = 50
+# Legacy alias for [preview] delay_ms (milliseconds). Prefer [preview].delay_ms.
+# preview_debounce_ms = 50
 # Show hidden files / ".." / "." entries in the file list
 show_hidden = false
 show_dotdot = true
@@ -36,6 +36,29 @@ redirect_uri = "http://localhost:8080"
 max_size = 1048576
 # Image protocol: "auto", "halfblocks", "sixel", "kitty", "iterm2"
 protocol = "auto"
+# Delay before loading a selected preview (milliseconds)
+delay_ms = 100
+# Loading placeholder animation (path is always shown while loading)
+loading_animation = true
+loading_animation_ms = 120
+# Prefetch neighboring images in the same directory (Local backend)
+prefetch_neighbors = 1
+prefetch_idle_delay_ms = 100
+# Image decode limits and memory/encode caches (Local backend)
+max_pixels = 33554432      # 32MP
+max_dimension = 4096       # 0 disables downscaling
+cache_bytes = 67108864     # 64MiB decoded-image cache
+encode_cache_entries = 4
+
+# Remote backend defaults (OneDrive / rclone). Uncomment to override.
+[preview.remote]
+delay_ms = 350
+prefetch_neighbors = 0
+prefetch_idle_delay_ms = 100
+max_pixels = 16777216      # 16MP
+max_dimension = 2560
+cache_bytes = 33554432     # 32MiB
+encode_cache_entries = 2
 
 [tasks]
 # Maximum number of concurrent background scan/search/bulk-action tasks

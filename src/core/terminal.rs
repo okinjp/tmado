@@ -2,6 +2,7 @@ use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use vt100::Parser;
 
@@ -11,6 +12,7 @@ pub struct TerminalSession {
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
     exited: bool,
+    output_version: Arc<AtomicU64>,
 }
 
 impl TerminalSession {
@@ -33,6 +35,8 @@ impl TerminalSession {
         let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 1000)));
         let parser_clone = Arc::clone(&parser);
         let mut reader = pty_pair.master.try_clone_reader()?;
+        let output_version = Arc::new(AtomicU64::new(0));
+        let version_clone = Arc::clone(&output_version);
 
         thread::spawn(move || {
             let mut buffer = [0u8; 8192];
@@ -40,6 +44,7 @@ impl TerminalSession {
                 if n == 0 { break; }
                 let mut parser = parser_clone.lock().unwrap();
                 parser.process(&buffer[..n]);
+                version_clone.fetch_add(1, Ordering::Release);
             }
         });
 
@@ -49,6 +54,7 @@ impl TerminalSession {
             writer,
             child,
             exited: false,
+            output_version,
         })
     }
 
@@ -62,6 +68,10 @@ impl TerminalSession {
         let mut parser = self.parser.lock().unwrap();
         parser.set_size(rows, cols);
         Ok(())
+    }
+
+    pub fn version(&self) -> u64 {
+        self.output_version.load(Ordering::Acquire)
     }
 
     pub fn send_input(&mut self, input: &[u8]) -> Result<()> {

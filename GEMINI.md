@@ -67,9 +67,28 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 [preview]
 max_size = 1048576   # テキストプレビュー対象の最大サイズ（バイト）
 protocol = "auto"    # "auto", "halfblocks", "sixel", "kitty", "iterm2"
+delay_ms = 100       # 選択確定から読み込み開始までの遅延（Remote 既定 350）
+loading_animation = true
+loading_animation_ms = 120
+prefetch_neighbors = 1       # Remote 既定 0
+prefetch_idle_delay_ms = 100
+max_pixels = 33554432        # Remote 既定 16777216
+max_dimension = 4096         # Remote 既定 2560
+cache_bytes = 67108864       # Remote 既定 33554432
+encode_cache_entries = 4     # Remote 既定 2
+
+[preview.remote]             # OneDrive / rclone 用の上書き
+delay_ms = 350
+prefetch_neighbors = 0
+max_pixels = 16777216
+max_dimension = 2560
+cache_bytes = 33554432
+encode_cache_entries = 2
 ```
 
-その他の関連設定: `preview_debounce_ms`（既定 50）、`image_scale_mode`（既定 `FitAll`）、`image_background`（既定 `Checkerboard`）、`duplicate_preview`（既定 true）。
+旧トップレベル `preview_debounce_ms` は `preview.delay_ms` の互換エイリアスとして受け付ける（指定時は Local の遅延として優先）。
+その他の関連設定: `image_scale_mode`（既定 `FitAll`）、`image_background`（既定 `Checkerboard`）、`duplicate_preview`（既定 true）。
+プレビューは遅延後にバックグラウンドworkerでデコード/エンコード/構文ハイライトし、読み込み中はブランク領域に対象パスと任意のスピナーを表示する。
 
 ### タスク設定（既定値）
 

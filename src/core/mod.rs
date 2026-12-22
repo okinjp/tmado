@@ -18,6 +18,13 @@ pub use duplicate::DuplicateDetector;
 pub use search::SearchEngine;
 pub use action::ActionRunner;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewPolicy {
+    #[default]
+    Local,
+    Remote,
+}
+
 #[derive(Debug, Clone)]
 pub enum TaskData {
     Duplicates(Vec<(String, Vec<PathBuf>)>),
@@ -52,6 +59,9 @@ pub fn expand_path(path: &std::path::Path) -> PathBuf {
 
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
+    fn preview_policy(&self) -> PreviewPolicy {
+        PreviewPolicy::Local
+    }
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>>;
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String>;
@@ -89,5 +99,12 @@ mod tests {
         copy_between_backends(&backend, &source, &backend, &dest).await?;
         assert_eq!(fs::read(&dest).await?, b"copy data");
         Ok(())
+    }
+
+    #[test]
+    fn test_backend_preview_policy() {
+        use crate::core::rclone::RcloneBackend;
+        assert_eq!(LocalBackend.preview_policy(), PreviewPolicy::Local);
+        assert_eq!(RcloneBackend::new("remote".to_string()).preview_policy(), PreviewPolicy::Remote);
     }
 }

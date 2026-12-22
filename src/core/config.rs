@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use super::PreviewPolicy;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 pub enum ImageScaleMode {
@@ -29,8 +30,9 @@ pub struct Config {
     pub preview_max_size: Option<u64>,
     #[serde(default)]
     pub preview: PreviewConfig,
-    #[serde(default = "default_preview_debounce_ms")]
-    pub preview_debounce_ms: u64,
+    /// Legacy alias for `[preview] delay_ms`.
+    #[serde(default)]
+    pub preview_debounce_ms: Option<u64>,
     #[serde(default = "default_theme_color")]
     pub theme_color: String,
     #[serde(default = "default_show_hidden")]
@@ -61,6 +63,26 @@ pub struct PreviewConfig {
     pub max_size: u64,
     #[serde(default = "default_preview_protocol")]
     pub protocol: String,
+    #[serde(default = "default_preview_delay_ms")]
+    pub delay_ms: u64,
+    #[serde(default = "default_loading_animation")]
+    pub loading_animation: bool,
+    #[serde(default = "default_loading_animation_ms")]
+    pub loading_animation_ms: u64,
+    #[serde(default = "default_prefetch_neighbors")]
+    pub prefetch_neighbors: usize,
+    #[serde(default = "default_prefetch_idle_delay_ms")]
+    pub prefetch_idle_delay_ms: u64,
+    #[serde(default = "default_max_pixels")]
+    pub max_pixels: u64,
+    #[serde(default = "default_max_dimension")]
+    pub max_dimension: u32,
+    #[serde(default = "default_cache_bytes")]
+    pub cache_bytes: u64,
+    #[serde(default = "default_encode_cache_entries")]
+    pub encode_cache_entries: usize,
+    #[serde(default)]
+    pub remote: RemotePreviewConfig,
 }
 
 impl Default for PreviewConfig {
@@ -68,8 +90,61 @@ impl Default for PreviewConfig {
         Self {
             max_size: default_preview_max_size(),
             protocol: default_preview_protocol(),
+            delay_ms: default_preview_delay_ms(),
+            loading_animation: default_loading_animation(),
+            loading_animation_ms: default_loading_animation_ms(),
+            prefetch_neighbors: default_prefetch_neighbors(),
+            prefetch_idle_delay_ms: default_prefetch_idle_delay_ms(),
+            max_pixels: default_max_pixels(),
+            max_dimension: default_max_dimension(),
+            cache_bytes: default_cache_bytes(),
+            encode_cache_entries: default_encode_cache_entries(),
+            remote: RemotePreviewConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RemotePreviewConfig {
+    #[serde(default = "default_remote_delay_ms")]
+    pub delay_ms: u64,
+    #[serde(default = "default_remote_prefetch_neighbors")]
+    pub prefetch_neighbors: usize,
+    #[serde(default = "default_prefetch_idle_delay_ms")]
+    pub prefetch_idle_delay_ms: u64,
+    #[serde(default = "default_remote_max_pixels")]
+    pub max_pixels: u64,
+    #[serde(default = "default_remote_max_dimension")]
+    pub max_dimension: u32,
+    #[serde(default = "default_remote_cache_bytes")]
+    pub cache_bytes: u64,
+    #[serde(default = "default_remote_encode_cache_entries")]
+    pub encode_cache_entries: usize,
+}
+
+impl Default for RemotePreviewConfig {
+    fn default() -> Self {
+        Self {
+            delay_ms: default_remote_delay_ms(),
+            prefetch_neighbors: default_remote_prefetch_neighbors(),
+            prefetch_idle_delay_ms: default_prefetch_idle_delay_ms(),
+            max_pixels: default_remote_max_pixels(),
+            max_dimension: default_remote_max_dimension(),
+            cache_bytes: default_remote_cache_bytes(),
+            encode_cache_entries: default_remote_encode_cache_entries(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSettings {
+    pub delay_ms: u64,
+    pub prefetch_neighbors: usize,
+    pub prefetch_idle_delay_ms: u64,
+    pub max_pixels: u64,
+    pub max_dimension: u32,
+    pub cache_bytes: u64,
+    pub encode_cache_entries: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -162,7 +237,21 @@ fn default_confirm_quit() -> bool { true }
 fn default_reverse_scroll() -> bool { false }
 fn default_preview_max_size() -> u64 { 1_048_576 } // 1MB
 fn default_preview_protocol() -> String { "auto".to_string() }
-fn default_preview_debounce_ms() -> u64 { 50 }
+fn default_preview_delay_ms() -> u64 { 100 }
+fn default_loading_animation() -> bool { true }
+fn default_loading_animation_ms() -> u64 { 120 }
+fn default_prefetch_neighbors() -> usize { 1 }
+fn default_prefetch_idle_delay_ms() -> u64 { 100 }
+fn default_max_pixels() -> u64 { 33_554_432 } // 32MP
+fn default_max_dimension() -> u32 { 4096 }
+fn default_cache_bytes() -> u64 { 64 * 1024 * 1024 }
+fn default_encode_cache_entries() -> usize { 4 }
+fn default_remote_delay_ms() -> u64 { 350 }
+fn default_remote_prefetch_neighbors() -> usize { 0 }
+fn default_remote_max_pixels() -> u64 { 16_777_216 } // 16MP
+fn default_remote_max_dimension() -> u32 { 2560 }
+fn default_remote_cache_bytes() -> u64 { 32 * 1024 * 1024 }
+fn default_remote_encode_cache_entries() -> usize { 2 }
 fn default_theme_color() -> String { "Yellow".to_string() }
 fn default_show_hidden() -> bool { false }
 fn default_show_dotdot() -> bool { true }
@@ -190,7 +279,7 @@ impl Default for Config {
             reverse_scroll: false,
             preview_max_size: None,
             preview: PreviewConfig::default(),
-            preview_debounce_ms: 50,
+            preview_debounce_ms: None,
             theme_color: "Yellow".to_string(),
             show_hidden: false,
             show_dotdot: true,
@@ -275,6 +364,33 @@ impl Config {
 
     pub fn effective_preview_max_size(&self) -> u64 {
         self.preview_max_size.unwrap_or(self.preview.max_size)
+    }
+
+    pub fn preview_settings(&self, policy: PreviewPolicy) -> PreviewSettings {
+        let delay_ms = self.preview_debounce_ms.unwrap_or(self.preview.delay_ms);
+        match policy {
+            PreviewPolicy::Local => PreviewSettings {
+                delay_ms,
+                prefetch_neighbors: self.preview.prefetch_neighbors,
+                prefetch_idle_delay_ms: self.preview.prefetch_idle_delay_ms,
+                max_pixels: self.preview.max_pixels,
+                max_dimension: self.preview.max_dimension,
+                cache_bytes: self.preview.cache_bytes,
+                encode_cache_entries: self.preview.encode_cache_entries,
+            },
+            PreviewPolicy::Remote => {
+                let r = &self.preview.remote;
+                PreviewSettings {
+                    delay_ms: r.delay_ms,
+                    prefetch_neighbors: r.prefetch_neighbors,
+                    prefetch_idle_delay_ms: r.prefetch_idle_delay_ms,
+                    max_pixels: r.max_pixels,
+                    max_dimension: r.max_dimension,
+                    cache_bytes: r.cache_bytes,
+                    encode_cache_entries: r.encode_cache_entries,
+                }
+            }
+        }
     }
 }
 
@@ -362,5 +478,59 @@ mod tests {
         assert_eq!(config.tasks.max_concurrent, 5);
         assert_eq!(config.tasks.max_terminals, 4);
         assert!(Config::read_config_file(&dir.path().join("missing.toml")).is_none());
+    }
+
+    #[test]
+    fn test_preview_performance_defaults_and_remote_policy() {
+        let config = Config::default();
+        let local = config.preview_settings(PreviewPolicy::Local);
+        assert_eq!(local.delay_ms, 100);
+        assert_eq!(local.prefetch_neighbors, 1);
+        assert_eq!(local.max_pixels, 33_554_432);
+        assert_eq!(local.max_dimension, 4096);
+        assert_eq!(local.cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(local.encode_cache_entries, 4);
+        let remote = config.preview_settings(PreviewPolicy::Remote);
+        assert_eq!(remote.delay_ms, 350);
+        assert_eq!(remote.prefetch_neighbors, 0);
+        assert_eq!(remote.max_pixels, 16_777_216);
+        assert_eq!(remote.max_dimension, 2560);
+        assert_eq!(remote.cache_bytes, 32 * 1024 * 1024);
+        assert_eq!(remote.encode_cache_entries, 2);
+        assert!(config.preview.loading_animation);
+        assert_eq!(config.preview.loading_animation_ms, 120);
+    }
+
+    #[test]
+    fn test_preview_performance_override_and_legacy_alias() {
+        let config: Config = toml::from_str(
+            r#"
+            preview_debounce_ms = 42
+            [preview]
+            delay_ms = 150
+            loading_animation = false
+            prefetch_neighbors = 2
+            max_pixels = 1000
+            max_dimension = 512
+            cache_bytes = 2048
+            encode_cache_entries = 6
+            [preview.remote]
+            delay_ms = 500
+            prefetch_neighbors = 1
+            "#,
+        )
+        .unwrap();
+        let local = config.preview_settings(PreviewPolicy::Local);
+        assert_eq!(local.delay_ms, 42); // legacy alias wins when supplied
+        assert!(!config.preview.loading_animation);
+        assert_eq!(local.prefetch_neighbors, 2);
+        assert_eq!(local.max_pixels, 1000);
+        assert_eq!(local.max_dimension, 512);
+        assert_eq!(local.cache_bytes, 2048);
+        assert_eq!(local.encode_cache_entries, 6);
+        let remote = config.preview_settings(PreviewPolicy::Remote);
+        assert_eq!(remote.delay_ms, 500);
+        assert_eq!(remote.prefetch_neighbors, 1);
+        assert_eq!(remote.max_pixels, 16_777_216);
     }
 }

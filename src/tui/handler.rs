@@ -17,6 +17,8 @@ impl EventHandler {
         let (tx, rx) = mpsc::channel(100);
 
         // Input handler on a dedicated blocking thread (keeps tokio workers free).
+        // No periodic ticks are emitted here; the main loop only requests ticks
+        // while something actually needs animating or polling.
         let input_tx = tx.clone();
         std::thread::spawn(move || {
             loop {
@@ -26,9 +28,6 @@ impl EventHandler {
                             break;
                         }
                     }
-                }
-                if input_tx.blocking_send(TuiEvent::Tick).is_err() {
-                    break;
                 }
             }
         });
@@ -53,13 +52,27 @@ impl EventHandler {
             let debounce_period = Duration::from_millis(300);
 
             loop {
-                tokio::select! {
-                    Some(path) = raw_rx.recv() => {
-                        pending_paths.insert(path);
-                        last_event = std::time::Instant::now();
+                if pending_paths.is_empty() {
+                    match raw_rx.recv().await {
+                        Some(path) => {
+                            pending_paths.insert(path);
+                            last_event = std::time::Instant::now();
+                        }
+                        None => break,
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        if !pending_paths.is_empty() && last_event.elapsed() >= debounce_period {
+                } else {
+                    let deadline = tokio::time::Instant::from_std(last_event + debounce_period);
+                    tokio::select! {
+                        maybe_path = raw_rx.recv() => {
+                            match maybe_path {
+                                Some(path) => {
+                                    pending_paths.insert(path);
+                                    last_event = std::time::Instant::now();
+                                }
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
                             for path in pending_paths.drain() {
                                 let _ = debounced_tx.send(TuiEvent::Backend(BackendEvent::FileChanged(path))).await;
                             }

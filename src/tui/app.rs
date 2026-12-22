@@ -4,36 +4,31 @@ use ratatui::{
     style::{Color, Style, Stylize},
 };
 use crossterm::event::{MouseEvent, MouseEventKind, MouseButton};
-use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}, time::{Instant, Duration}};
+use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap, VecDeque}, time::{Instant, Duration}};
 use anyhow::Result;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Theme, ThemeSet};
+use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
-use syntect::util::LinesWithEndings;
 use ratatui_image::picker::{Picker, ProtocolType};
-use sysinfo::System;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{
     StorageBackend, local::LocalBackend, FileMetadata,
     DuplicateDetector, SearchEngine, TaskData, ActionRunner, 
-    config::{Config, ActionConfig, ImageScaleMode, ImageBackground}, 
+    config::{Config, ActionConfig, ImageScaleMode, ImageBackground, PreviewSettings}, 
     terminal::TerminalSession
 };
 use crate::tui::tasks::{
     spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskId, TaskKind,
     TaskManager, TaskProgress, TaskStatus, TaskUpdate
 };
+use crate::tui::preview_service::{
+    build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey,
+    PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreviewRenderKey {
-    generation: u64,
-    width: u16,
-    height: u16,
-    zoom_bits: u32,
-    pan_x: i32,
-    pan_y: i32,
-    scale_mode: u8,
+pub struct PreviewLoading {
+    pub path: PathBuf,
+    pub started_at: Instant,
 }
 
 pub struct App {
@@ -71,17 +66,20 @@ pub struct App {
     pub action_menu_open: bool,
     pub active_terminal: Option<PathBuf>,
     pub terminals: HashMap<PathBuf, TerminalSession>,
-    pub original_image: Option<image::DynamicImage>,
-    pub preview_image: Option<ratatui_image::protocol::Protocol>,
+    pub original_image: Option<Arc<image::DynamicImage>>,
+    pub preview_image: Option<Arc<ratatui_image::protocol::Protocol>>,
     pub preview_render_key: Option<PreviewRenderKey>,
+    pub preview_pending_key: Option<PreviewRenderKey>,
+    pub preview_encoded_cache: VecDeque<(PreviewRenderKey, Arc<ratatui_image::protocol::Protocol>)>,
     pub preview_generation: u64,
+    pub preview_request_id: u64,
+    pub preview_loading: Option<PreviewLoading>,
     pub preview_image_dims: (u32, u32),
     pub preview_zoom: f32,
     pub preview_pan: (i32, i32),
     pub image_scale_mode: ImageScaleMode,
     pub image_background: ImageBackground,
     pub show_guide_overlay: bool,
-    pub total_memory: u64,
     pub esc_timer: Option<std::time::Instant>,
     pub ctrl_a_active: bool,
     pub pending_action: Option<ActionConfig>,
@@ -93,7 +91,10 @@ pub struct App {
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     pub menu_position: Option<(u16, u16)>,
     pub event_tx: Option<tokio::sync::mpsc::Sender<crate::tui::events::TuiEvent>>,
+    pub preview_service: Option<PreviewService>,
     pub preview_token: Option<CancellationToken>,
+    pub preview_prefetch_token: Option<CancellationToken>,
+    pub last_terminal_version: Option<(PathBuf, u64)>,
     pub slideshow_active: bool,
     pub slideshow_interval: Duration,
     pub last_slideshow_tick: Instant,
@@ -170,10 +171,6 @@ impl App {
         let mut final_config = config;
         if skip_confirm { final_config.confirm_quit = false; }
         
-        let mut sys = System::new_all();
-        sys.refresh_memory();
-        let total_memory = sys.total_memory();
-
         let forced_protocol = Self::parse_preview_protocol(&final_config.preview.protocol);
         let in_multiplexer = std::env::var("TMUX").is_ok()
             || std::env::var("TERM")
@@ -260,14 +257,17 @@ impl App {
             original_image: None,
             preview_image: None,
             preview_render_key: None,
+            preview_pending_key: None,
+            preview_encoded_cache: VecDeque::new(),
             preview_generation: 0,
+            preview_request_id: 0,
+            preview_loading: None,
             preview_image_dims: (0, 0),
             preview_zoom: 1.0,
             preview_pan: (0, 0),
             image_scale_mode: final_config.image_scale_mode,
             image_background: final_config.image_background,
             show_guide_overlay: false,
-            total_memory,
             esc_timer: None,
             ctrl_a_active: false,
             pending_action: None,
@@ -279,13 +279,24 @@ impl App {
             last_click: None,
             menu_position: None,
             event_tx: None,
+            preview_service: None,
             preview_token: None,
+            preview_prefetch_token: None,
+            last_terminal_version: None,
             slideshow_active: false,
             slideshow_interval: Duration::from_secs(3),
             last_slideshow_tick: Instant::now(),
         };
         app.refresh().await?;
         Ok(app)
+    }
+
+    pub fn attach_preview_service(
+        &mut self,
+        tx: tokio::sync::mpsc::Sender<crate::tui::events::TuiEvent>,
+    ) {
+        self.event_tx = Some(tx.clone());
+        self.preview_service = Some(PreviewService::new(tx));
     }
 
     pub fn request_quit(&mut self) -> bool {
@@ -342,6 +353,9 @@ impl App {
 
         if let Some(backend) = new_backend {
             self.backend = backend;
+            if let Some(service) = &self.preview_service {
+                service.clear_cache();
+            }
         }
         self.current_dir = new_dir;
         self.refresh().await?;
@@ -470,55 +484,33 @@ impl App {
         path: &Path,
         content: &str,
     ) -> Vec<ratatui::text::Line<'static>> {
-        let syntax = syntax_set
-            .find_syntax_for_file(path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
-        let theme: &Theme = theme_set
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| theme_set.themes.values().next())
-            .expect("syntect default theme set is not empty");
-        let mut highlighter = HighlightLines::new(syntax, theme);
-        let mut lines = Vec::new();
-        for line in LinesWithEndings::from(content) {
-            let ranges = highlighter.highlight_line(line, syntax_set).unwrap_or_default();
-            let mut spans = Vec::new();
-            for (style, text) in ranges {
-                let text = text.trim_end_matches(['\r', '\n']);
-                if text.is_empty() {
-                    continue;
-                }
-                let mut ratatui_style = Style::default().fg(Color::Rgb(
-                    style.foreground.r,
-                    style.foreground.g,
-                    style.foreground.b,
-                ));
-                if style.font_style.contains(FontStyle::BOLD) {
-                    ratatui_style = ratatui_style.add_modifier(ratatui::style::Modifier::BOLD);
-                }
-                if style.font_style.contains(FontStyle::ITALIC) {
-                    ratatui_style = ratatui_style.add_modifier(ratatui::style::Modifier::ITALIC);
-                }
-                if style.font_style.contains(FontStyle::UNDERLINE) {
-                    ratatui_style = ratatui_style.add_modifier(ratatui::style::Modifier::UNDERLINED);
-                }
-                spans.push(ratatui::text::Span::styled(text.to_string(), ratatui_style));
-            }
-            lines.push(ratatui::text::Line::from(spans));
-        }
-        lines
+        crate::tui::preview_service::highlight_content(syntax_set, theme_set, path, content)
     }
 
     pub fn set_text_preview(&mut self, path: &Path, content: String) {
         self.preview_content = content;
         self.preview_image = None;
         self.preview_render_key = None;
+        self.preview_pending_key = None;
         self.original_image = None;
         self.preview_lines.clear();
         // Keep very large text previews responsive.
-        if self.preview_content.len() > 262_144 {
+        if self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+            self.preview_loading = None;
+            return;
+        }
+        if let Some(service) = self.preview_service.clone() {
+            if self.preview_loading.is_none() {
+                self.preview_loading = Some(PreviewLoading {
+                    path: path.to_path_buf(),
+                    started_at: Instant::now(),
+                });
+            }
+            service.request_highlight(HighlightRequest {
+                request_id: self.preview_request_id,
+                path: path.to_path_buf(),
+                content: self.preview_content.clone(),
+            });
             return;
         }
         self.ensure_syntax_highlighter();
@@ -530,6 +522,7 @@ impl App {
                 &self.preview_content,
             );
         }
+        self.preview_loading = None;
     }
 
     fn get_hex_dump(&self, data: &[u8]) -> String {
@@ -554,29 +547,100 @@ impl App {
         out
     }
 
+    #[cfg(test)]
+    pub fn service_stats_for_test(&self) -> crate::tui::preview_service::PreviewStatsSnapshot {
+        self.preview_service
+            .as_ref()
+            .map(|s| s.stats())
+            .unwrap_or_default()
+    }
+
+    pub fn effective_preview_settings(&self) -> PreviewSettings {
+        self.config.preview_settings(self.backend.preview_policy())
+    }
+
+    pub fn loading_animation_active(&self) -> bool {
+        self.preview_loading.is_some()
+            && self.config.preview.loading_animation
+            && self.config.preview.loading_animation_ms > 0
+    }
+
+    pub fn loading_text(&self) -> Option<String> {
+        let loading = self.preview_loading.as_ref()?;
+        let path = loading.path.display();
+        if self.loading_animation_active() {
+            let interval = self.config.preview.loading_animation_ms.max(1);
+            let frame_idx = (loading.started_at.elapsed().as_millis() as u64 / interval) as usize;
+            const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+            Some(format!("{} Loading {}", FRAMES[frame_idx % FRAMES.len()], path))
+        } else {
+            Some(format!("Loading {}", path))
+        }
+    }
+
+    fn render_loading_placeholder(&self, f: &mut ratatui::Frame, inner: Rect) {
+        if let Some(text) = self.loading_text() {
+            let y = inner.y + inner.height / 2;
+            let rect = Rect::new(inner.x, y.min(inner.bottom().saturating_sub(1)), inner.width, 1);
+            f.render_widget(
+                Paragraph::new(text)
+                    .alignment(ratatui::layout::Alignment::Center)
+                    .style(Style::default().fg(Color::Gray)),
+                rect,
+            );
+        }
+    }
+
+    pub fn next_tick_delay(&self) -> Option<Duration> {
+        let loading_delay = if self.loading_animation_active() {
+            self.preview_loading.as_ref().map(|loading| {
+                let interval = self.config.preview.loading_animation_ms.max(1);
+                let elapsed = loading.started_at.elapsed().as_millis() as u64;
+                Duration::from_millis((interval - (elapsed % interval)).max(1))
+            })
+        } else {
+            None
+        };
+
+        if self.task_manager.running_count() > 0
+            || self.task_manager.queued_count() > 0
+            || self.active_terminal.is_some()
+        {
+            let busy = Duration::from_millis(20);
+            return Some(loading_delay.map(|d| d.min(busy)).unwrap_or(busy));
+        }
+        if self.slideshow_active {
+            let remaining = self
+                .slideshow_interval
+                .saturating_sub(self.last_slideshow_tick.elapsed())
+                .max(Duration::from_millis(1));
+            return Some(loading_delay.map(|d| d.min(remaining)).unwrap_or(remaining));
+        }
+        loading_delay
+    }
+
+    pub fn active_terminal_changed(&self) -> bool {
+        if let Some(path) = &self.active_terminal {
+            if let Some(session) = self.terminals.get(path) {
+                return self.last_terminal_version.as_ref()
+                    != Some(&(path.clone(), session.version()));
+            }
+        }
+        false
+    }
+
     pub fn render_image_preview(&mut self, f: &mut ratatui::Frame, area: Rect, block: Block) {
         let inner = block.inner(area);
         f.render_widget(block, area);
 
-        if self.original_image.is_none() || inner.width == 0 || inner.height == 0 {
+        if inner.width == 0 || inner.height == 0 {
             return;
         }
-
-        match self.image_background {
-            ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
-            ImageBackground::Checkerboard => {
-                let mut checkerboard = Vec::new();
-                for y in 0..inner.height {
-                    let mut line = Vec::new();
-                    for x in 0..inner.width {
-                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 { Color::Rgb(100, 100, 100) } else { Color::Rgb(60, 60, 60) };
-                        line.push(ratatui::text::Span::styled(" ", Style::default().bg(color)));
-                    }
-                    checkerboard.push(ratatui::text::Line::from(line));
-                }
-                f.render_widget(Paragraph::new(checkerboard), inner);
+        if self.original_image.is_none() {
+            if self.preview_loading.is_some() {
+                self.render_loading_placeholder(f, inner);
             }
-            ImageBackground::None => {}
+            return;
         }
 
         let scale_mode = match self.image_scale_mode {
@@ -596,80 +660,75 @@ impl App {
         };
 
         if self.preview_render_key != Some(key) || self.preview_image.is_none() {
-            let result = if let (Some(orig), Some(picker)) =
-                (self.original_image.as_ref(), self.picker.as_mut())
-            {
-                let (iw, ih) = (orig.width() as f32, orig.height() as f32);
-                let (fw, fh) = picker.font_size();
-                let fw = fw.max(1) as f32;
-                let fh = fh.max(1) as f32;
-                let cell_aspect = fw / fh;
-                let inner_w = inner.width as f32;
-                let inner_h = inner.height as f32;
-
-                // Native image size expressed in terminal cells.
-                let native_w = (iw / fw).max(1.0);
-                let native_h = (ih / fh).max(1.0);
-
-                let (base_w, base_h) = match self.image_scale_mode {
-                    ImageScaleMode::FitAll => {
-                        let scale = (inner_w / native_w).min(inner_h / native_h);
-                        (native_w * scale, native_h * scale)
+            if let Some(cached) = self.preview_cache_get(&key) {
+                self.preview_image = Some(cached);
+                self.preview_render_key = Some(key);
+                self.preview_pending_key = None;
+                self.preview_loading = None;
+                self.schedule_prefetch();
+            } else if let Some(service) = self.preview_service.clone() {
+                if self.preview_pending_key != Some(key) {
+                    if let (Some(orig), Some(picker)) =
+                        (self.original_image.as_ref(), self.picker.as_ref())
+                    {
+                        service.request_encode(EncodeRequest {
+                            key,
+                            image: orig.clone(),
+                            area: inner,
+                            picker: picker.clone(),
+                            scale_mode: self.image_scale_mode,
+                            zoom: self.preview_zoom,
+                            pan: self.preview_pan,
+                        });
+                        self.preview_pending_key = Some(key);
                     }
-                    ImageScaleMode::FitWidth => {
-                        let scale = inner_w / native_w;
-                        (inner_w, native_h * scale)
-                    }
-                    ImageScaleMode::FitHeight => {
-                        let scale = inner_h / native_h;
-                        (native_w * scale, inner_h)
-                    }
-                    ImageScaleMode::ActualSize => (native_w, native_h),
-                };
-
-                let zoom = self.preview_zoom.max(1.0);
-                let display_w = (base_w * zoom).max(1.0);
-                let display_h = (base_h * zoom).max(1.0);
-                let visible_w = inner_w.min(display_w);
-                let visible_h = inner_h.min(display_h);
-
-                let free_x = (display_w - inner_w).max(0.0);
-                let free_y = (display_h - inner_h).max(0.0);
-                let left = (free_x / 2.0 + self.preview_pan.0 as f32).clamp(0.0, free_x);
-                let top = (free_y / 2.0 + self.preview_pan.1 as f32).clamp(0.0, free_y);
-
-                let source_per_cell_x = iw / display_w;
-                let source_per_cell_y = ih / display_h;
-                let max_x = orig.width().saturating_sub(1);
-                let max_y = orig.height().saturating_sub(1);
-                let crop_x = (left * source_per_cell_x).round().clamp(0.0, max_x as f32) as u32;
-                let crop_y = (top * source_per_cell_y).round().clamp(0.0, max_y as f32) as u32;
-                let crop_w = ((visible_w * source_per_cell_x).round() as u32)
-                    .max(1)
-                    .min(orig.width().saturating_sub(crop_x))
-                    .min(iw as u32);
-                let crop_h = ((visible_h * source_per_cell_y).round() as u32)
-                    .max(1)
-                    .min(orig.height().saturating_sub(crop_y))
-                    .min(ih as u32);
-
-                if crop_w > 0 && crop_h > 0 {
-                    let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
-                    let resize = match self.image_scale_mode {
-                        // Fit modes must fill the available frame, including tiny images;
-                        // ActualSize keeps native pixel scale.
-                        ImageScaleMode::ActualSize => ratatui_image::Resize::Fit(None),
-                        _ => ratatui_image::Resize::Scale(None),
-                    };
-                    picker.new_protocol(cropped, inner, resize).ok()
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
-            self.preview_image = result;
-            self.preview_render_key = Some(key);
+            } else if let (Some(orig), Some(picker)) =
+                (self.original_image.as_ref(), self.picker.as_ref())
+            {
+                let result = crate::tui::preview_service::encode_image(EncodeRequest {
+                    key,
+                    image: orig.clone(),
+                    area: inner,
+                    picker: picker.clone(),
+                    scale_mode: self.image_scale_mode,
+                    zoom: self.preview_zoom,
+                    pan: self.preview_pan,
+                })
+                .ok()
+                .map(Arc::new);
+                self.preview_image = result;
+                self.preview_render_key = Some(key);
+            }
+        }
+
+        if self.preview_loading.is_some() && self.preview_image.is_none() {
+            self.render_loading_placeholder(f, inner);
+            return;
+        }
+
+        match self.image_background {
+            ImageBackground::Gray => {
+                f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner);
+            }
+            ImageBackground::Checkerboard => {
+                // Paint cells directly instead of allocating a Vec<Line> every frame.
+                let buffer = f.buffer_mut();
+                for y in inner.top()..inner.bottom() {
+                    for x in inner.left()..inner.right() {
+                        let color = if ((inner.x + x) / 2 + (inner.y + y)) % 2 == 0 {
+                            Color::Rgb(100, 100, 100)
+                        } else {
+                            Color::Rgb(60, 60, 60)
+                        };
+                        if let Some(cell) = buffer.cell_mut((x, y)) {
+                            cell.set_symbol(" ");
+                            cell.set_style(Style::default().bg(color));
+                        }
+                    }
+                }
+            }
+            ImageBackground::None => {}
         }
 
         if let Some(protocol) = &self.preview_image {
@@ -678,7 +737,29 @@ impl App {
             let h = pa.height.min(inner.height);
             let x = inner.x + inner.width.saturating_sub(w) / 2;
             let y = inner.y + inner.height.saturating_sub(h) / 2;
-            f.render_widget(ratatui_image::Image::new(protocol), Rect::new(x, y, w, h));
+            f.render_widget(
+                ratatui_image::Image::new(protocol.as_ref()),
+                Rect::new(x, y, w, h),
+            );
+        }
+    }
+
+    fn preview_cache_get(&mut self, key: &PreviewRenderKey) -> Option<Arc<ratatui_image::protocol::Protocol>> {
+        let pos = self.preview_encoded_cache.iter().position(|(k, _)| k == key)?;
+        let entry = self.preview_encoded_cache.remove(pos)?;
+        let protocol = entry.1.clone();
+        self.preview_encoded_cache.push_back(entry);
+        Some(protocol)
+    }
+
+    fn preview_cache_insert(&mut self, key: PreviewRenderKey, protocol: Arc<ratatui_image::protocol::Protocol>) {
+        if let Some(pos) = self.preview_encoded_cache.iter().position(|(k, _)| *k == key) {
+            self.preview_encoded_cache.remove(pos);
+        }
+        self.preview_encoded_cache.push_back((key, protocol));
+        let max_entries = self.effective_preview_settings().encode_cache_entries.max(1);
+        while self.preview_encoded_cache.len() > max_entries {
+            self.preview_encoded_cache.pop_front();
         }
     }
 
@@ -829,7 +910,30 @@ impl App {
         details
     }
 
+    #[cfg(test)]
     pub fn apply_preview_data(&mut self, path: PathBuf, data: crate::tui::events::PreviewData) {
+        let request_id = self.preview_request_id;
+        self.apply_preview_data_inner(request_id, path, data);
+    }
+
+    pub fn apply_preview_event(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        data: crate::tui::events::PreviewData,
+    ) {
+        if request_id != self.preview_request_id {
+            return;
+        }
+        self.apply_preview_data_inner(request_id, path, data);
+    }
+
+    fn apply_preview_data_inner(
+        &mut self,
+        _request_id: u64,
+        path: PathBuf,
+        data: crate::tui::events::PreviewData,
+    ) {
         use crate::tui::events::PreviewData;
 
         if self.current_preview_path().as_ref() != Some(&path) {
@@ -838,6 +942,7 @@ impl App {
 
         self.preview_image = None;
         self.preview_render_key = None;
+        self.preview_pending_key = None;
         self.preview_lines.clear();
         self.preview_scroll = 0;
         match data {
@@ -846,44 +951,254 @@ impl App {
             }
             PreviewData::Binary(data) => {
                 self.original_image = None;
+                self.preview_loading = None;
                 self.preview_content = self.get_hex_dump(&data);
             }
             PreviewData::Image(dyn_img) => {
-                let (w, h) = (dyn_img.width(), dyn_img.height());
-                self.preview_lines.clear();
-                self.original_image = Some(dyn_img);
-                self.preview_image = None;
-                self.preview_render_key = None;
-                self.preview_generation = self.preview_generation.wrapping_add(1);
-                self.preview_image_dims = (w, h);
-                self.preview_zoom = 1.0;
-                self.preview_pan = (0, 0);
-                self.image_scale_mode = self.config.image_scale_mode;
-                self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
+                self.apply_image(Arc::new(dyn_img), &path, false);
             }
             PreviewData::Directory(entries) => {
                 self.original_image = None;
+                self.preview_loading = None;
                 let mut content = format!("Directory: {}\n\n", path.display());
                 for sub in entries.iter().take(20) {
                     let icon = if sub.is_dir { "📁" } else { "📄" };
-                    content.push_str(&format!("{} {}\n", icon, sub.path.file_name().unwrap_or_default().to_string_lossy()));
+                    content.push_str(&format!(
+                        "{} {}\n",
+                        icon,
+                        sub.path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
                 }
-                if entries.len() > 20 { content.push_str("..."); }
+                if entries.len() > 20 {
+                    content.push_str("...");
+                }
                 self.preview_content = content;
             }
         }
     }
 
+    fn apply_image(&mut self, image: Arc<image::DynamicImage>, path: &Path, keep_loading: bool) {
+        let (w, h) = (image.width(), image.height());
+        self.preview_lines.clear();
+        self.original_image = Some(image);
+        self.preview_image = None;
+        self.preview_render_key = None;
+        self.preview_pending_key = None;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.preview_image_dims = (w, h);
+        self.preview_zoom = 1.0;
+        self.preview_pan = (0, 0);
+        self.image_scale_mode = self.config.image_scale_mode;
+        self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
+        if keep_loading {
+            if self.preview_loading.is_none() {
+                self.preview_loading = Some(PreviewLoading {
+                    path: path.to_path_buf(),
+                    started_at: Instant::now(),
+                });
+            }
+        } else {
+            self.preview_loading = None;
+        }
+    }
+
+    pub fn apply_decoded_image(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        result: Result<Arc<image::DynamicImage>, String>,
+    ) -> bool {
+        if request_id != self.preview_request_id {
+            return false;
+        }
+        if self.current_preview_path().as_ref() != Some(&path) {
+            return false;
+        }
+        match result {
+            Ok(image) => {
+                self.apply_image(image, &path, true);
+                true
+            }
+            Err(error) => {
+                self.original_image = None;
+                self.preview_image = None;
+                self.preview_render_key = None;
+                self.preview_pending_key = None;
+                self.preview_loading = None;
+                self.preview_lines.clear();
+                self.preview_content = error;
+                true
+            }
+        }
+    }
+
+    pub fn apply_encoded_preview(
+        &mut self,
+        key: PreviewRenderKey,
+        result: Result<Arc<ratatui_image::protocol::Protocol>, String>,
+    ) -> bool {
+        if key.generation != self.preview_generation {
+            return false;
+        }
+        match result {
+            Ok(protocol) => {
+                self.preview_cache_insert(key, protocol.clone());
+                if self.preview_pending_key == Some(key) {
+                    self.preview_pending_key = None;
+                    self.preview_image = Some(protocol);
+                    self.preview_render_key = Some(key);
+                    self.preview_loading = None;
+                    self.schedule_prefetch();
+                    return true;
+                }
+                false
+            }
+            Err(error) => {
+                if self.preview_pending_key == Some(key) {
+                    self.preview_pending_key = None;
+                    self.preview_loading = None;
+                    self.original_image = None;
+                    self.preview_image = None;
+                    self.preview_render_key = None;
+                    self.preview_content = format!("Failed to encode image: {}", error);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    pub fn apply_highlighted(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        lines: Vec<ratatui::text::Line<'static>>,
+    ) -> bool {
+        if request_id != self.preview_request_id {
+            return false;
+        }
+        if self.current_preview_path().as_ref() != Some(&path) {
+            return false;
+        }
+        self.preview_lines = lines;
+        self.preview_scroll = 0;
+        if self.preview_loading.as_ref().map(|l| l.path == path).unwrap_or(false) {
+            self.preview_loading = None;
+        }
+        true
+    }
+
+    pub fn invalidate_preview_cache_for(&mut self, path: &Path) {
+        if let Some(service) = &self.preview_service {
+            service.invalidate_path(path);
+        }
+        self.preview_encoded_cache.clear();
+    }
+
+    fn schedule_prefetch(&mut self) {
+        if let Some(token) = self.preview_prefetch_token.take() {
+            token.cancel();
+        }
+        let settings = self.effective_preview_settings();
+        if settings.prefetch_neighbors == 0 || self.original_image.is_none() {
+            return;
+        }
+        let Some(service) = self.preview_service.clone() else { return; };
+        if self.view_mode != ViewMode::Explorer {
+            return;
+        }
+        let selected = self.table_state.selected().unwrap_or(0);
+        let len = self.entries.len();
+        let n = settings.prefetch_neighbors;
+        let mut neighbors: Vec<(PathBuf, u64, Option<chrono::DateTime<chrono::Utc>>)> = Vec::new();
+        let mut left_count = 0;
+        for offset in 1..len {
+            if selected < offset {
+                break;
+            }
+            if let Some(entry) = self.entries.get(selected - offset) {
+                if !entry.is_dir && self.is_image_file(&entry.path) {
+                    neighbors.push((entry.path.clone(), entry.size, entry.modified));
+                    left_count += 1;
+                    if left_count >= n {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut right_count = 0;
+        for offset in 1..len {
+            let Some(idx) = selected.checked_add(offset) else { break; };
+            let Some(entry) = self.entries.get(idx) else { break; };
+            if !entry.is_dir && self.is_image_file(&entry.path) {
+                neighbors.push((entry.path.clone(), entry.size, entry.modified));
+                right_count += 1;
+                if right_count >= n {
+                    break;
+                }
+            }
+        }
+        if neighbors.is_empty() {
+            return;
+        }
+
+        let token = CancellationToken::new();
+        self.preview_prefetch_token = Some(token.clone());
+        let request_id = self.preview_request_id;
+        let backend = Arc::clone(&self.backend);
+        let delay = settings.prefetch_idle_delay_ms;
+        tokio::spawn(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if token.is_cancelled() {
+                return;
+            }
+            for (path, size, modified) in neighbors {
+                if token.is_cancelled() {
+                    return;
+                }
+                let cache_key = ImageCacheKey::new(path.clone(), size, modified);
+                if service.cached(&cache_key).is_some() {
+                    continue;
+                }
+                if let Ok(bytes) = backend.read_file(&path).await {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    service.request_prefetch(build_decode_request(
+                        request_id,
+                        DecodeKind::Prefetch,
+                        path,
+                        cache_key,
+                        bytes,
+                        &settings,
+                    ));
+                }
+            }
+        });
+    }
+
     pub async fn update_preview(&mut self) -> Result<()> {
-        // Cancel existing preview task.
+        // Cancel existing preview and prefetch work.
         if let Some(token) = self.preview_token.take() {
             token.cancel();
         }
+        if let Some(token) = self.preview_prefetch_token.take() {
+            token.cancel();
+        }
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
+        let request_id = self.preview_request_id;
+        if let Some(service) = &self.preview_service {
+            service.begin_selection(request_id);
+        }
         self.preview_image = None;
         self.preview_render_key = None;
+        self.preview_pending_key = None;
         self.original_image = None;
         self.preview_lines.clear();
         self.preview_scroll = 0;
+        self.preview_loading = None;
 
         if self.view_mode == ViewMode::Tasks {
             self.active_terminal = None;
@@ -907,18 +1222,27 @@ impl App {
         }
         self.active_terminal = None;
 
+        self.preview_loading = Some(PreviewLoading {
+            path: path.clone(),
+            started_at: Instant::now(),
+        });
+
         let token = CancellationToken::new();
         self.preview_token = Some(token.clone());
-        let debounce_ms = self.config.preview_debounce_ms;
+        let settings = self.effective_preview_settings();
+        let delay_ms = settings.delay_ms;
 
         let tx = match &self.event_tx {
             Some(tx) => tx.clone(),
-            None => return Ok(()),
+            None => {
+                self.preview_loading = None;
+                return Ok(());
+            }
         };
 
         let backend = Arc::clone(&self.backend);
         let config = self.config.clone();
-        let total_memory = self.total_memory;
+        let service = self.preview_service.clone();
 
         let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == path).unwrap_or(false);
         let is_current = self.config.show_current && path == self.current_dir;
@@ -926,8 +1250,8 @@ impl App {
         tokio::spawn(async move {
             use crate::tui::events::{TuiEvent, BackendEvent, PreviewData};
 
-            if debounce_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             if token.is_cancelled() { return; }
 
@@ -946,19 +1270,39 @@ impl App {
                     Ok(meta) => {
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                         if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                            if let Ok(raw_data) = backend.read_file(&path).await {
-                                // Decoding large images can be expensive; keep the
-                                // memory budget bounded for UI responsiveness.
-                                let mem_limit = (total_memory / 100).clamp(1_048_576, 64 * 1024 * 1024);
-                                if raw_data.len() as u64 > mem_limit {
-                                    PreviewData::Text(format!("Image too large (>{:.1}MB)", raw_data.len() as f64 / 1_048_576.0))
-                                } else {
-                                    match image::load_from_memory(&raw_data) {
+                            match backend.read_file(&path).await {
+                                Ok(raw_data) => {
+                                    if token.is_cancelled() {
+                                        return;
+                                    }
+                                    if let Some(service) = service {
+                                        let cache_key = ImageCacheKey::new(
+                                            path.clone(),
+                                            meta.size,
+                                            meta.modified,
+                                        );
+                                        let req = build_decode_request(
+                                            request_id,
+                                            DecodeKind::Active,
+                                            path,
+                                            cache_key,
+                                            raw_data,
+                                            &settings,
+                                        );
+                                        service.request_decode(req).await;
+                                        return;
+                                    }
+                                    match crate::tui::preview_service::decode_image_bytes(
+                                        &raw_data,
+                                        settings.max_pixels,
+                                        settings.max_dimension,
+                                    ) {
                                         Ok(img) => PreviewData::Image(img),
-                                        Err(e) => PreviewData::Text(format!("Failed to load image: {}", e)),
+                                        Err(e) => PreviewData::Text(e),
                                     }
                                 }
-                            } else { PreviewData::Text("Failed to read image file".to_string()) }
+                                Err(_) => PreviewData::Text("Failed to read image file".to_string()),
+                            }
                         } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
                             match crate::core::archive::list_archive_contents(backend.as_ref(), &path, meta.size).await {
                                 Ok(content) => PreviewData::Text(content),
@@ -981,7 +1325,13 @@ impl App {
             };
 
             if !token.is_cancelled() {
-                let _ = tx.send(TuiEvent::Backend(BackendEvent::PreviewLoaded { path, data })).await;
+                let _ = tx
+                    .send(TuiEvent::Backend(BackendEvent::PreviewLoaded {
+                        request_id,
+                        path,
+                        data,
+                    }))
+                    .await;
             }
         });
 

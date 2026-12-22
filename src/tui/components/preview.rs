@@ -32,6 +32,9 @@ impl Component for PreviewComponent {
         
         // Priority 1: Active Terminal (for editing/shell)
         if let Some(path) = app.active_terminal.clone() {
+            if let Some(version) = app.terminals.get(&path).map(|s| s.version()) {
+                app.last_terminal_version = Some((path.clone(), version));
+            }
             if let Some(session) = app.terminals.get_mut(&path) {
                 f.render_widget(block, area);
                 let rows = inner_area.height.max(1);
@@ -89,8 +92,8 @@ impl Component for PreviewComponent {
             }
         }
 
-        // Priority 2: Image Preview
-        if app.has_image_preview() {
+        // Priority 2: Image Preview / loading placeholder
+        if app.has_image_preview() || app.preview_loading.is_some() {
             app.render_image_preview(f, area, block);
         } else {
             f.render_widget(block, area);

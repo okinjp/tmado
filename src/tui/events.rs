@@ -1,18 +1,36 @@
 use crossterm::event::Event;
 use std::path::PathBuf;
+use std::sync::Arc;
 use crate::core::FileMetadata;
+use crate::tui::preview_service::PreviewRenderKey;
 
-#[derive(Debug)]
 pub enum TuiEvent {
     Input(Event),
     Backend(BackendEvent),
     Tick,
 }
 
-#[derive(Debug)]
 pub enum BackendEvent {
     FileChanged(PathBuf),
-    PreviewLoaded { path: PathBuf, data: PreviewData },
+    /// Non-image preview result (text, binary, directory, archive, error text).
+    PreviewLoaded { request_id: u64, path: PathBuf, data: PreviewData },
+    /// Image decoded (or failed to decode) in the preview decode worker.
+    PreviewDecoded {
+        request_id: u64,
+        path: PathBuf,
+        result: Result<Arc<image::DynamicImage>, String>,
+    },
+    /// Encoded image protocol generated in the encode worker.
+    PreviewEncoded {
+        key: PreviewRenderKey,
+        result: Result<Arc<ratatui_image::protocol::Protocol>, String>,
+    },
+    /// Syntax-highlighted lines generated in the text worker.
+    PreviewHighlighted {
+        request_id: u64,
+        path: PathBuf,
+        lines: Vec<ratatui::text::Line<'static>>,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -56,6 +56,10 @@ impl RcloneBackend {
 
 #[async_trait]
 impl StorageBackend for RcloneBackend {
+    fn preview_policy(&self) -> super::PreviewPolicy {
+        super::PreviewPolicy::Remote
+    }
+
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
         let full_path = self.full_path(path);
         let output = self.run_rclone(&["lsjson", "--hash", &full_path]).await?;

@@ -147,6 +147,10 @@ impl OneDriveBackend {
 
 #[async_trait]
 impl StorageBackend for OneDriveBackend {
+    fn preview_policy(&self) -> super::PreviewPolicy {
+        super::PreviewPolicy::Remote
+    }
+
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
         let token = self.get_valid_token().await?;
         let normalized = Self::normalize_remote_path(path);

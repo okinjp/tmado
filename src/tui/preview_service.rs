@@ -1,0 +1,767 @@
+use crate::core::config::{ImageScaleMode, PreviewSettings};
+use crate::tui::events::{BackendEvent, TuiEvent};
+use image::DynamicImage;
+use ratatui::{
+    layout::Rect,
+    style::{Color, Modifier, Style},
+};
+use ratatui_image::picker::Picker;
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{FontStyle, Theme, ThemeSet};
+use syntect::parsing::SyntaxSet;
+use syntect::util::LinesWithEndings;
+use tokio::sync::{mpsc, Notify};
+
+/// Identifies one encoded preview result. Includes every input that changes the
+/// encoded protocol output, so a matching key can be reused from cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PreviewRenderKey {
+    pub generation: u64,
+    pub width: u16,
+    pub height: u16,
+    pub zoom_bits: u32,
+    pub pan_x: i32,
+    pub pan_y: i32,
+    pub scale_mode: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImageCacheKey {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified_ns: i64,
+}
+
+impl ImageCacheKey {
+    pub fn new(path: PathBuf, size: u64, modified: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+        let modified_ns = modified
+            .and_then(|m| m.timestamp_nanos_opt())
+            .unwrap_or_else(|| {
+                modified
+                    .map(|m| m.timestamp_millis().saturating_mul(1_000_000))
+                    .unwrap_or(0)
+            });
+        Self { path, size, modified_ns }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PreviewStats {
+    pub decoded: AtomicU64,
+    pub prefetched: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub encoded: AtomicU64,
+    pub encode_superseded: AtomicU64,
+    pub highlighted: AtomicU64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PreviewStatsSnapshot {
+    pub decoded: u64,
+    pub prefetched: u64,
+    pub cache_hits: u64,
+    pub encoded: u64,
+    pub encode_superseded: u64,
+    pub highlighted: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeKind {
+    Active,
+    Prefetch,
+}
+
+pub struct DecodeRequest {
+    pub request_id: u64,
+    pub kind: DecodeKind,
+    pub path: PathBuf,
+    pub cache_key: ImageCacheKey,
+    pub bytes: Vec<u8>,
+    pub max_pixels: u64,
+    pub max_dimension: u32,
+    pub cache_bytes: u64,
+}
+
+pub struct EncodeRequest {
+    pub key: PreviewRenderKey,
+    pub image: Arc<DynamicImage>,
+    pub area: Rect,
+    pub picker: Picker,
+    pub scale_mode: ImageScaleMode,
+    pub zoom: f32,
+    pub pan: (i32, i32),
+}
+
+pub struct HighlightRequest {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub content: String,
+}
+
+struct CacheEntry {
+    key: ImageCacheKey,
+    image: Arc<DynamicImage>,
+    bytes: u64,
+}
+
+struct ImageCache {
+    entries: VecDeque<CacheEntry>,
+    total_bytes: u64,
+}
+
+impl ImageCache {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn lookup(&mut self, key: &ImageCacheKey) -> Option<Arc<DynamicImage>> {
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let entry = self.entries.remove(pos)?;
+        let image = entry.image.clone();
+        self.entries.push_back(entry);
+        Some(image)
+    }
+
+    fn insert(&mut self, key: ImageCacheKey, image: Arc<DynamicImage>, limit: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            if let Some(old) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        let bytes = (image.width() as u64)
+            .saturating_mul(image.height() as u64)
+            .saturating_mul(4);
+        if limit == 0 || bytes > limit {
+            return;
+        }
+        while self.total_bytes.saturating_add(bytes) > limit {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(CacheEntry {
+            key,
+            image,
+            bytes,
+        });
+    }
+
+    fn invalidate_path(&mut self, path: &Path) {
+        self.entries.retain(|e| e.key.path != path);
+        self.total_bytes = self.entries.iter().map(|e| e.bytes).sum();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+struct DecodeState {
+    active: Option<DecodeRequest>,
+    prefetch: VecDeque<DecodeRequest>,
+}
+
+struct EncodeState {
+    pending: Option<EncodeRequest>,
+}
+
+struct HighlightState {
+    pending: Option<HighlightRequest>,
+}
+
+struct Inner {
+    tx: mpsc::Sender<TuiEvent>,
+    decode_state: Mutex<DecodeState>,
+    decode_notify: Notify,
+    encode_state: Mutex<EncodeState>,
+    encode_notify: Notify,
+    highlight_state: Mutex<HighlightState>,
+    highlight_notify: Notify,
+    cache: Mutex<ImageCache>,
+    latest_active_id: AtomicU64,
+    stats: PreviewStats,
+}
+
+#[derive(Clone)]
+pub struct PreviewService {
+    inner: Arc<Inner>,
+}
+
+impl PreviewService {
+    pub fn new(tx: mpsc::Sender<TuiEvent>) -> Self {
+        let inner = Arc::new(Inner {
+            tx,
+            decode_state: Mutex::new(DecodeState {
+                active: None,
+                prefetch: VecDeque::new(),
+            }),
+            decode_notify: Notify::new(),
+            encode_state: Mutex::new(EncodeState { pending: None }),
+            encode_notify: Notify::new(),
+            highlight_state: Mutex::new(HighlightState { pending: None }),
+            highlight_notify: Notify::new(),
+            cache: Mutex::new(ImageCache::new()),
+            latest_active_id: AtomicU64::new(0),
+            stats: PreviewStats::default(),
+        });
+        let service = Self { inner };
+        tokio::spawn(run_decode_worker(service.inner.clone()));
+        tokio::spawn(run_encode_worker(service.inner.clone()));
+        tokio::spawn(run_highlight_worker(service.inner.clone()));
+        service
+    }
+
+    #[cfg(test)]
+    pub fn stats(&self) -> PreviewStatsSnapshot {
+        let s = &self.inner.stats;
+        PreviewStatsSnapshot {
+            decoded: s.decoded.load(Ordering::Relaxed),
+            prefetched: s.prefetched.load(Ordering::Relaxed),
+            cache_hits: s.cache_hits.load(Ordering::Relaxed),
+            encoded: s.encoded.load(Ordering::Relaxed),
+            encode_superseded: s.encode_superseded.load(Ordering::Relaxed),
+            highlighted: s.highlighted.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Start a new selection: stale active/prefetch work is dropped and later
+    /// results from older request ids are discarded.
+    pub fn begin_selection(&self, request_id: u64) {
+        self.inner.latest_active_id.store(request_id, Ordering::SeqCst);
+        let mut decode = self.inner.decode_state.lock().unwrap();
+        decode.active = None;
+        decode.prefetch.clear();
+    }
+
+    pub fn cached(&self, key: &ImageCacheKey) -> Option<Arc<DynamicImage>> {
+        let mut cache = self.inner.cache.lock().unwrap();
+        let hit = cache.lookup(key);
+        if hit.is_some() {
+            self.inner.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    pub fn invalidate_path(&self, path: &Path) {
+        self.inner.cache.lock().unwrap().invalidate_path(path);
+    }
+
+    pub fn clear_cache(&self) {
+        let mut cache = self.inner.cache.lock().unwrap();
+        cache.entries.clear();
+        cache.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub fn cache_entries(&self) -> usize {
+        self.inner.cache.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub fn cache_bytes(&self) -> u64 {
+        self.inner.cache.lock().unwrap().total_bytes()
+    }
+
+    pub async fn request_decode(&self, req: DecodeRequest) {
+        let active_id = self.inner.latest_active_id.load(Ordering::SeqCst);
+        if req.request_id < active_id {
+            return;
+        }
+        if let Some(image) = self.cached(&req.cache_key) {
+            if req.kind == DecodeKind::Active {
+                let _ = self
+                    .inner
+                    .tx
+                    .send(TuiEvent::Backend(BackendEvent::PreviewDecoded {
+                        request_id: req.request_id,
+                        path: req.path.clone(),
+                        result: Ok(image),
+                    }))
+                    .await;
+            }
+            return;
+        }
+
+        match req.kind {
+            DecodeKind::Active => {
+                self.inner
+                    .latest_active_id
+                    .fetch_max(req.request_id, Ordering::SeqCst);
+                let mut state = self.inner.decode_state.lock().unwrap();
+                state.active = Some(req);
+                drop(state);
+                self.inner.decode_notify.notify_one();
+            }
+            DecodeKind::Prefetch => self.request_prefetch(req),
+        }
+    }
+
+    pub fn request_prefetch(&self, req: DecodeRequest) {
+        if req.kind != DecodeKind::Prefetch {
+            return;
+        }
+        let active_id = self.inner.latest_active_id.load(Ordering::SeqCst);
+        if req.request_id != active_id {
+            return;
+        }
+        let mut state = self.inner.decode_state.lock().unwrap();
+        if state.prefetch.len() >= 8 {
+            return;
+        }
+        state.prefetch.push_back(req);
+        drop(state);
+        self.inner.decode_notify.notify_one();
+    }
+
+    pub fn request_encode(&self, req: EncodeRequest) {
+        let mut state = self.inner.encode_state.lock().unwrap();
+        if state.pending.as_ref().map(|p| p.key) == Some(req.key) {
+            return;
+        }
+        state.pending = Some(req);
+        drop(state);
+        self.inner.encode_notify.notify_one();
+    }
+
+    pub fn request_highlight(&self, req: HighlightRequest) {
+        if req.content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+            return;
+        }
+        let mut state = self.inner.highlight_state.lock().unwrap();
+        if state
+            .pending
+            .as_ref()
+            .map(|p| p.request_id == req.request_id && p.path == req.path)
+            == Some(true)
+        {
+            return;
+        }
+        state.pending = Some(req);
+        drop(state);
+        self.inner.highlight_notify.notify_one();
+    }
+}
+
+pub const MAX_SYNTAX_HIGHLIGHT_BYTES: usize = 262_144;
+
+async fn run_decode_worker(inner: Arc<Inner>) {
+    loop {
+        let req = loop {
+            let notified = inner.decode_notify.notified();
+            let next = {
+                let mut state = inner.decode_state.lock().unwrap();
+                state
+                    .active
+                    .take()
+                    .or_else(|| state.prefetch.pop_front())
+            };
+            if let Some(req) = next {
+                break req;
+            }
+            notified.await;
+        };
+
+        let request_id = req.request_id;
+        let kind = req.kind;
+        let max_pixels = req.max_pixels;
+        let max_dimension = req.max_dimension;
+        let bytes = req.bytes;
+        let result = match tokio::task::spawn_blocking(move || {
+            decode_image_bytes(&bytes, max_pixels, max_dimension)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(format!("Decode worker failed: {}", error)),
+        };
+
+        let current = inner.latest_active_id.load(Ordering::SeqCst) == request_id;
+        if !current {
+            continue;
+        }
+
+        match result {
+            Ok(image) => {
+                let image = Arc::new(image);
+                inner.cache.lock().unwrap().insert(
+                    req.cache_key.clone(),
+                    image.clone(),
+                    req.cache_bytes,
+                );
+                match kind {
+                    DecodeKind::Active => {
+                        inner.stats.decoded.fetch_add(1, Ordering::Relaxed);
+                        let _ = inner
+                            .tx
+                            .send(TuiEvent::Backend(BackendEvent::PreviewDecoded {
+                                request_id,
+                                path: req.path,
+                                result: Ok(image),
+                            }))
+                            .await;
+                    }
+                    DecodeKind::Prefetch => {
+                        inner.stats.prefetched.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Err(error) => {
+                if kind == DecodeKind::Active {
+                    let _ = inner
+                        .tx
+                        .send(TuiEvent::Backend(BackendEvent::PreviewDecoded {
+                            request_id,
+                            path: req.path,
+                            result: Err(error),
+                        }))
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+async fn run_encode_worker(inner: Arc<Inner>) {
+    loop {
+        let req = loop {
+            let notified = inner.encode_notify.notified();
+            let next = inner.encode_state.lock().unwrap().pending.take();
+            if let Some(req) = next {
+                break req;
+            }
+            notified.await;
+        };
+        let key = req.key;
+        let result = match tokio::task::spawn_blocking(move || encode_image(req)).await {
+            Ok(result) => result,
+            Err(error) => Err(format!("Encode worker failed: {}", error)),
+        };
+        let superseded = {
+            let state = inner.encode_state.lock().unwrap();
+            state
+                .pending
+                .as_ref()
+                .map(|pending| pending.key != key)
+                .unwrap_or(false)
+        };
+        if superseded {
+            inner
+                .stats
+                .encode_superseded
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        inner.stats.encoded.fetch_add(1, Ordering::Relaxed);
+        let result = result.map(Arc::new);
+        let _ = inner
+            .tx
+            .send(TuiEvent::Backend(BackendEvent::PreviewEncoded { key, result }))
+            .await;
+    }
+}
+
+async fn run_highlight_worker(inner: Arc<Inner>) {
+    loop {
+        let req = loop {
+            let notified = inner.highlight_notify.notified();
+            let next = inner.highlight_state.lock().unwrap().pending.take();
+            if let Some(req) = next {
+                break req;
+            }
+            notified.await;
+        };
+        let request_id = req.request_id;
+        let path = req.path;
+        let content = req.content;
+        let path_for_worker = path.clone();
+        let lines = match tokio::task::spawn_blocking(move || {
+            highlight_with_default_sets(&path_for_worker, &content)
+        })
+        .await
+        {
+            Ok(lines) => lines,
+            Err(_) => Vec::new(),
+        };
+        let superseded = inner
+            .highlight_state
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .map(|p| p.request_id != request_id)
+            .unwrap_or(false);
+        if superseded {
+            continue;
+        }
+        inner.stats.highlighted.fetch_add(1, Ordering::Relaxed);
+        let _ = inner
+            .tx
+            .send(TuiEvent::Backend(BackendEvent::PreviewHighlighted {
+                request_id,
+                path,
+                lines,
+            }))
+            .await;
+    }
+}
+
+pub fn decode_image_bytes(
+    bytes: &[u8],
+    max_pixels: u64,
+    max_dimension: u32,
+) -> Result<DynamicImage, String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to load image: {}", e))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("Failed to load image: {}", e))?;
+    let pixels = width as u64 * height as u64;
+    if max_pixels > 0 && pixels > max_pixels {
+        return Err(format!(
+            "Image too large ({}x{} = {:.1}MP > {:.1}MP)",
+            width,
+            height,
+            pixels as f64 / 1_048_576.0,
+            max_pixels as f64 / 1_048_576.0
+        ));
+    }
+    let mut image = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to load image: {}", e))?
+        .decode()
+        .map_err(|e| format!("Failed to load image: {}", e))?;
+    if max_dimension > 0 && (image.width() > max_dimension || image.height() > max_dimension) {
+        image = image.resize(
+            max_dimension,
+            max_dimension,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    Ok(image)
+}
+
+pub fn encode_image(req: EncodeRequest) -> Result<ratatui_image::protocol::Protocol, String> {
+    let orig = &req.image;
+    let (iw, ih) = (orig.width() as f32, orig.height() as f32);
+    let (fw, fh) = req.picker.font_size();
+    let fw = fw.max(1) as f32;
+    let fh = fh.max(1) as f32;
+    let inner_w = req.area.width as f32;
+    let inner_h = req.area.height as f32;
+    if inner_w <= 0.0 || inner_h <= 0.0 {
+        return Err("Empty preview area".to_string());
+    }
+
+    let native_w = (iw / fw).max(1.0);
+    let native_h = (ih / fh).max(1.0);
+    let (base_w, base_h) = match req.scale_mode {
+        ImageScaleMode::FitAll => {
+            let scale = (inner_w / native_w).min(inner_h / native_h);
+            (native_w * scale, native_h * scale)
+        }
+        ImageScaleMode::FitWidth => {
+            let scale = inner_w / native_w;
+            (inner_w, native_h * scale)
+        }
+        ImageScaleMode::FitHeight => {
+            let scale = inner_h / native_h;
+            (native_w * scale, inner_h)
+        }
+        ImageScaleMode::ActualSize => (native_w, native_h),
+    };
+
+    let zoom = req.zoom.max(1.0);
+    let display_w = (base_w * zoom).max(1.0);
+    let display_h = (base_h * zoom).max(1.0);
+    let visible_w = inner_w.min(display_w);
+    let visible_h = inner_h.min(display_h);
+
+    let free_x = (display_w - inner_w).max(0.0);
+    let free_y = (display_h - inner_h).max(0.0);
+    let left = (free_x / 2.0 + req.pan.0 as f32).clamp(0.0, free_x);
+    let top = (free_y / 2.0 + req.pan.1 as f32).clamp(0.0, free_y);
+
+    let source_per_cell_x = iw / display_w;
+    let source_per_cell_y = ih / display_h;
+    let max_x = orig.width().saturating_sub(1);
+    let max_y = orig.height().saturating_sub(1);
+    let crop_x = (left * source_per_cell_x).round().clamp(0.0, max_x as f32) as u32;
+    let crop_y = (top * source_per_cell_y).round().clamp(0.0, max_y as f32) as u32;
+    let crop_w = ((visible_w * source_per_cell_x).round() as u32)
+        .max(1)
+        .min(orig.width().saturating_sub(crop_x))
+        .min(iw as u32);
+    let crop_h = ((visible_h * source_per_cell_y).round() as u32)
+        .max(1)
+        .min(orig.height().saturating_sub(crop_y))
+        .min(ih as u32);
+
+    if crop_w == 0 || crop_h == 0 {
+        return Err("Invalid crop region".to_string());
+    }
+    let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
+    let resize = match req.scale_mode {
+        // Fit modes must fill the available frame, including tiny images;
+        // ActualSize keeps native pixel scale.
+        ImageScaleMode::ActualSize => ratatui_image::Resize::Fit(None),
+        _ => ratatui_image::Resize::Scale(None),
+    };
+    req.picker
+        .new_protocol(cropped, req.area, resize)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn highlight_content(
+    syntax_set: &SyntaxSet,
+    theme_set: &ThemeSet,
+    path: &Path,
+    content: &str,
+) -> Vec<ratatui::text::Line<'static>> {
+    let syntax = syntax_set
+        .find_syntax_for_file(path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
+    let theme: &Theme = theme_set
+        .themes
+        .get("base16-ocean.dark")
+        .or_else(|| theme_set.themes.values().next())
+        .expect("syntect default theme set is not empty");
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut lines = Vec::new();
+    for line in LinesWithEndings::from(content) {
+        let ranges = highlighter.highlight_line(line, syntax_set).unwrap_or_default();
+        let mut spans = Vec::new();
+        for (style, text) in ranges {
+            let text = text.trim_end_matches(['\r', '\n']);
+            if text.is_empty() {
+                continue;
+            }
+            let mut ratatui_style = Style::default().fg(Color::Rgb(
+                style.foreground.r,
+                style.foreground.g,
+                style.foreground.b,
+            ));
+            if style.font_style.contains(FontStyle::BOLD) {
+                ratatui_style = ratatui_style.add_modifier(Modifier::BOLD);
+            }
+            if style.font_style.contains(FontStyle::ITALIC) {
+                ratatui_style = ratatui_style.add_modifier(Modifier::ITALIC);
+            }
+            if style.font_style.contains(FontStyle::UNDERLINE) {
+                ratatui_style = ratatui_style.add_modifier(Modifier::UNDERLINED);
+            }
+            spans.push(ratatui::text::Span::styled(text.to_string(), ratatui_style));
+        }
+        lines.push(ratatui::text::Line::from(spans));
+    }
+    lines
+}
+
+fn default_syntax_sets() -> &'static (SyntaxSet, ThemeSet) {
+    static SETS: OnceLock<(SyntaxSet, ThemeSet)> = OnceLock::new();
+    SETS.get_or_init(|| {
+        (
+            SyntaxSet::load_defaults_newlines(),
+            ThemeSet::load_defaults(),
+        )
+    })
+}
+
+pub fn highlight_with_default_sets(path: &Path, content: &str) -> Vec<ratatui::text::Line<'static>> {
+    let (syntax_set, theme_set) = default_syntax_sets();
+    highlight_content(syntax_set, theme_set, path, content)
+}
+
+/// Convenience helper to build a decode request with the effective settings.
+pub fn build_decode_request(
+    request_id: u64,
+    kind: DecodeKind,
+    path: PathBuf,
+    cache_key: ImageCacheKey,
+    bytes: Vec<u8>,
+    settings: &PreviewSettings,
+) -> DecodeRequest {
+    DecodeRequest {
+        request_id,
+        kind,
+        path,
+        cache_key,
+        bytes,
+        max_pixels: settings.max_pixels,
+        max_dimension: settings.max_dimension,
+        cache_bytes: settings.cache_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_image_cache_lru_and_byte_limit() {
+        let mut cache = ImageCache::new();
+        let img = Arc::new(DynamicImage::new_rgba8(10, 10)); // 400 bytes
+        let key1 = ImageCacheKey::new(PathBuf::from("a.png"), 1, None);
+        let key2 = ImageCacheKey::new(PathBuf::from("b.png"), 1, None);
+        let key3 = ImageCacheKey::new(PathBuf::from("c.png"), 1, None);
+        cache.insert(key1.clone(), img.clone(), 1000);
+        cache.insert(key2.clone(), img.clone(), 1000);
+        assert!(cache.lookup(&key1).is_some());
+        cache.insert(key3.clone(), img.clone(), 1000);
+        // key2 is least recently used and evicted; total limit is 1000 bytes.
+        assert!(cache.lookup(&key2).is_none());
+        assert!(cache.lookup(&key1).is_some());
+        assert!(cache.lookup(&key3).is_some());
+        assert!(cache.total_bytes() <= 1000);
+        cache.invalidate_path(Path::new("a.png"));
+        assert!(cache.lookup(&key1).is_none());
+        cache.insert(key1.clone(), img.clone(), 100);
+        assert!(cache.lookup(&key1).is_none());
+    }
+
+    #[test]
+    fn test_decode_rejects_pixel_limit_and_downscales_dimension() {
+        let mut png = image::RgbaImage::new(64, 48);
+        for (x, y, pixel) in png.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x * 4) as u8, (y * 5) as u8, 120, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(png)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_image_bytes(&bytes, 100, 0).is_err());
+        let img = decode_image_bytes(&bytes, 100_000, 32).unwrap();
+        assert_eq!(img.width(), 32);
+        assert_eq!(img.height(), 24);
+    }
+
+    #[test]
+    fn test_highlight_worker_function_styles_rust() {
+        let lines = highlight_with_default_sets(Path::new("main.rs"), "fn main() {}\n");
+        assert!(!lines.is_empty());
+        assert!(lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .any(|s| s.style.fg.is_some()));
+    }
+}
