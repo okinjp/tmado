@@ -6,6 +6,8 @@ DD4X is a modular file manager built in Rust.
 ### Core Components
 - **StorageBackend Trait**: Abstract interface for all storage types (Local, OneDrive).
 - **Metadata Cache**: SQLite-based cache for fast duplicate detection.
+- **Task Manager**: Task-ID based parallel task orchestration with per-task progress,
+  cancellation, concurrency limits, queues, and history retention (`src/tui/tasks.rs`).
 - **TUI**: Ratatui-based terminal interface with mouse support.
 - **RPC Layer (Planned)**: JSON-RPC interface for GUI extensions (currently a placeholder).
 

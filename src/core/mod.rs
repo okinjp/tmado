@@ -24,8 +24,6 @@ pub enum TaskData {
 pub enum ProgressUpdate {
     Started(String),
     Running { current: u64, total: u64, message: String },
-    Finished(String, Option<TaskData>),
-    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -82,14 +80,14 @@ impl DuplicateDetector {
         &self,
         backend: &dyn StorageBackend,
         root: &PathBuf,
-        progress_tx: Option<mpsc::Sender<ProgressUpdate>>,
+        progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
     ) -> Result<HashMap<String, Vec<PathBuf>>> {
         let mut size_map: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         let mut duplicates: HashMap<String, Vec<PathBuf>> = HashMap::new();
 
         if let Some(ref tx) = progress_tx {
-            let _ = tx.send(ProgressUpdate::Started("Scanning files...".to_string())).await;
+            let _ = tx.send(ProgressUpdate::Started("Scanning files...".to_string()));
         }
 
         let mut stack = vec![root.clone()];
@@ -113,7 +111,7 @@ impl DuplicateDetector {
                                 current: file_count,
                                 total: 0,
                                 message: format!("Found {} files", file_count),
-                            }).await;
+                            });
                         }
                     }
                 }
@@ -132,7 +130,7 @@ impl DuplicateDetector {
                     current: processed,
                     total: total_potential,
                     message: format!("Hashing files (Group {}/{})", processed, total_potential),
-                }).await;
+                });
             }
 
             for path in paths {
@@ -150,15 +148,6 @@ impl DuplicateDetector {
         }
 
         duplicates.retain(|_, p| p.len() > 1);
-        let res_vec: Vec<(String, Vec<PathBuf>)> = duplicates.clone().into_iter().collect();
-
-        if let Some(ref tx) = progress_tx {
-            let _ = tx.send(ProgressUpdate::Finished(
-                format!("Found {} duplicate groups", duplicates.len()),
-                Some(TaskData::Duplicates(res_vec))
-            )).await;
-        }
-
         Ok(duplicates)
     }
 }
@@ -170,14 +159,16 @@ impl SearchEngine {
         backend: &dyn StorageBackend,
         root: &PathBuf,
         query: &str,
-        progress_tx: mpsc::Sender<ProgressUpdate>,
+        progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
     ) -> Result<Vec<PathBuf>> {
         let mut results = Vec::new();
         let mut stack = vec![root.clone()];
         let mut scanned = 0;
 
-        let _ = progress_tx.send(ProgressUpdate::Started(format!("Searching for '{}'...", query))).await;
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(ProgressUpdate::Started(format!("Searching for '{}'...", query)));
+        }
 
         while let Some(current_path) = stack.pop() {
             if cancel_token.is_cancelled() { return Ok(Vec::new()); }
@@ -190,11 +181,13 @@ impl SearchEngine {
                 } else {
                     scanned += 1;
                     if scanned % 20 == 0 {
-                        let _ = progress_tx.send(ProgressUpdate::Running {
-                            current: scanned,
-                            total: 0,
-                            message: format!("Searching... ({} files scanned)", scanned),
-                        }).await;
+                        if let Some(ref tx) = progress_tx {
+                            let _ = tx.send(ProgressUpdate::Running {
+                                current: scanned,
+                                total: 0,
+                                message: format!("Searching... ({} files scanned)", scanned),
+                            });
+                        }
                     }
 
                     if let Ok(content) = backend.read_file(&entry.path).await {
@@ -208,10 +201,6 @@ impl SearchEngine {
             }
         }
 
-        let _ = progress_tx.send(ProgressUpdate::Finished(
-            format!("Found {} matches", results.len()),
-            Some(TaskData::Search(results.clone()))
-        )).await;
         Ok(results)
     }
 }
@@ -329,12 +318,12 @@ mod tests {
         fs::write(sub.join("b.txt"), b"other").await?;
         std::os::unix::fs::symlink(dir.path(), sub.join("loop"))?;
 
-        let (tx, _rx) = mpsc::channel(10);
+        let (tx, _rx) = mpsc::unbounded_channel();
         let results = SearchEngine::search(
             &backend,
             &dir.path().to_path_buf(),
             "needle",
-            tx,
+            Some(tx),
             CancellationToken::new(),
         )
         .await?;

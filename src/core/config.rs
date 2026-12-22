@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
@@ -21,6 +21,31 @@ pub struct Config {
     pub storage: StorageConfig,
     #[serde(default = "default_actions")]
     pub actions: Vec<ActionConfig>,
+    #[serde(default)]
+    pub tasks: TaskConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TaskConfig {
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    #[serde(default = "default_max_terminals")]
+    pub max_terminals: usize,
+    #[serde(default = "default_history_limit")]
+    pub history_limit: usize,
+    #[serde(default = "default_deduplicate")]
+    pub deduplicate: bool,
+}
+
+impl Default for TaskConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: default_max_concurrent(),
+            max_terminals: default_max_terminals(),
+            history_limit: default_history_limit(),
+            deduplicate: default_deduplicate(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -86,6 +111,10 @@ fn default_theme_color() -> String { "Yellow".to_string() }
 fn default_show_dotdot() -> bool { true }
 fn default_show_current() -> bool { true }
 fn default_duplicate_preview() -> bool { true }
+fn default_max_concurrent() -> usize { 2 }
+fn default_max_terminals() -> usize { 4 }
+fn default_history_limit() -> usize { 100 }
+fn default_deduplicate() -> bool { true }
 
 fn default_actions() -> Vec<ActionConfig> {
     vec![
@@ -109,27 +138,139 @@ impl Default for Config {
             editor_command: None,
             storage: StorageConfig::default(),
             actions: default_actions(),
+            tasks: TaskConfig::default(),
         }
     }
 }
 
 impl Config {
     pub fn load(path: Option<PathBuf>) -> Self {
+        Self::load_with_user_path(path, Self::user_config_path())
+    }
+
+    fn load_with_user_path(path: Option<PathBuf>, user_path: Option<PathBuf>) -> Self {
         if let Some(config_path) = path {
-            if let Ok(content) = std::fs::read_to_string(config_path) {
-                if let Ok(config) = toml::from_str(&content) {
-                    return config;
-                }
-            }
-        }
-        
-        let local_path = PathBuf::from("dd4x.toml");
-        if let Ok(content) = std::fs::read_to_string(local_path) {
-            if let Ok(config) = toml::from_str(&content) {
+            if let Some(config) = Self::read_config_file(&config_path) {
                 return config;
             }
         }
-        
+
+        // Project-local configuration overrides the user-wide configuration.
+        let candidates = [
+            Some(PathBuf::from("dd4x.toml")),
+            user_path,
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if candidate.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(config) = Self::read_config_file(&candidate) {
+                return config;
+            }
+        }
+
         Self::default()
+    }
+
+    fn read_config_file(path: &Path) -> Option<Self> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(_) => return None,
+        };
+        match toml::from_str(&content) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::warn!("Failed to parse config {:?}: {}", path, error);
+                None
+            }
+        }
+    }
+
+    /// Returns the user-wide config path:
+    /// `$XDG_CONFIG_HOME/dd4x/config.toml`, or `~/.config/dd4x/config.toml`.
+    pub fn user_config_path() -> Option<PathBuf> {
+        Self::user_config_path_from(
+            std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        )
+    }
+
+    fn user_config_path_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+        if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(xdg).join("dd4x").join("config.toml"));
+        }
+        if let Some(home) = home.filter(|s| !s.is_empty()) {
+            return Some(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("dd4x")
+                    .join("config.toml"),
+            );
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_task_config_defaults() {
+        let config = Config::default();
+        assert_eq!(config.tasks.max_concurrent, 2);
+        assert_eq!(config.tasks.max_terminals, 4);
+        assert_eq!(config.tasks.history_limit, 100);
+        assert!(config.tasks.deduplicate);
+    }
+
+    #[test]
+    fn test_task_config_parse_override() {
+        let config: Config = toml::from_str(
+            r#"
+            [tasks]
+            max_concurrent = 3
+            max_terminals = 6
+            history_limit = 20
+            deduplicate = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.tasks.max_concurrent, 3);
+        assert_eq!(config.tasks.max_terminals, 6);
+        assert_eq!(config.tasks.history_limit, 20);
+        assert!(!config.tasks.deduplicate);
+    }
+
+    #[test]
+    fn test_user_config_path_prefers_xdg() {
+        let path = Config::user_config_path_from(Some("/tmp/xdg"), Some("/home/user"));
+        assert_eq!(path, Some(PathBuf::from("/tmp/xdg/dd4x/config.toml")));
+        let path = Config::user_config_path_from(None, Some("/home/user"));
+        assert_eq!(path, Some(PathBuf::from("/home/user/.config/dd4x/config.toml")));
+        assert_eq!(Config::user_config_path_from(Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn test_load_user_config_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir_all(xdg.join("dd4x")).unwrap();
+        let user_config = xdg.join("dd4x").join("config.toml");
+        std::fs::write(&user_config, "[tasks]\nmax_terminals = 7\n").unwrap();
+        let config = Config::load_with_user_path(None, Some(user_config));
+        assert_eq!(config.tasks.max_terminals, 7);
+        assert_eq!(config.tasks.max_concurrent, 2);
+    }
+
+    #[test]
+    fn test_read_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[tasks]\nmax_concurrent = 5\n").unwrap();
+        let config = Config::read_config_file(&path).unwrap();
+        assert_eq!(config.tasks.max_concurrent, 5);
+        assert_eq!(config.tasks.max_terminals, 4);
+        assert!(Config::read_config_file(&dir.path().join("missing.toml")).is_none());
     }
 }

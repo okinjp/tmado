@@ -21,3 +21,13 @@ scopes = ["Files.Read", "Files.ReadWrite", "User.Read"]
 [preview]
 # Maximum file size (in bytes) to attempt text preview
 max_size = 1048576 # 1MB
+
+[tasks]
+# Maximum number of concurrent background scan/search tasks
+max_concurrent = 2
+# Maximum number of concurrent terminal/editor/action tasks
+max_terminals = 4
+# Number of finished tasks kept in the task history
+history_limit = 100
+# Prevent starting the same duplicate/search scan while it is already active
+deduplicate = true

@@ -61,7 +61,13 @@ cargo run
 
 ## 設定
 
-DD4Xは `~/.config/dd4x/config.toml` (またはローカルの `dd4x.toml`) を参照します。
+DD4Xは以下の優先順位で設定ファイルを参照します。
+
+1. `--config` で指定したファイル
+2. カレントディレクトリの `dd4x.toml`
+3. ユーザーワイド設定: `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）
+
+ユーザーワイド設定は、共通のテーマやタスク並列度などを複数プロジェクトで共有するために利用できます。
 
 ### 設定例 (`dd4x.toml`)
 
@@ -75,7 +81,22 @@ tenant_id = "common"
 
 [cache]
 path = "~/.cache/dd4x/metadata.db"
+
+[tasks]
+max_concurrent = 2
+max_terminals = 4
+history_limit = 100
+deduplicate = true
 ```
+
+### タスク設定
+
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `tasks.max_concurrent` | `2` | 重複検索・キーワード検索の同時実行数上限 |
+| `tasks.max_terminals` | `4` | ターミナル/エディタ/アクションの同時実行数上限 |
+| `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
+| `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
 
 ## 開発
 
