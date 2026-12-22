@@ -600,43 +600,68 @@ impl App {
                 (self.original_image.as_ref(), self.picker.as_mut())
             {
                 let (iw, ih) = (orig.width() as f32, orig.height() as f32);
-                let fs = picker.font_size();
-                let cell_aspect = if fs.0 > 0 && fs.1 > 0 { fs.0 as f32 / fs.1 as f32 } else { 0.5 };
-                let aspect = iw / ih;
+                let (fw, fh) = picker.font_size();
+                let fw = fw.max(1) as f32;
+                let fh = fh.max(1) as f32;
+                let cell_aspect = fw / fh;
+                let inner_w = inner.width as f32;
+                let inner_h = inner.height as f32;
 
-                let (tw, th) = match self.image_scale_mode {
+                // Native image size expressed in terminal cells.
+                let native_w = (iw / fw).max(1.0);
+                let native_h = (ih / fh).max(1.0);
+
+                let (base_w, base_h) = match self.image_scale_mode {
                     ImageScaleMode::FitAll => {
-                        let v_aspect = (inner.width as f32) / (inner.height as f32 / cell_aspect);
-                        if aspect > v_aspect {
-                            (inner.width as f32, inner.width as f32 / aspect * cell_aspect)
-                        } else {
-                            (inner.height as f32 / cell_aspect * aspect, inner.height as f32)
-                        }
+                        let scale = (inner_w / native_w).min(inner_h / native_h);
+                        (native_w * scale, native_h * scale)
                     }
-                    ImageScaleMode::FitWidth => (inner.width as f32, inner.width as f32 / aspect * cell_aspect),
-                    ImageScaleMode::FitHeight => (inner.height as f32 / cell_aspect * aspect, inner.height as f32),
-                    ImageScaleMode::ActualSize => (iw * cell_aspect, ih),
+                    ImageScaleMode::FitWidth => {
+                        let scale = inner_w / native_w;
+                        (inner_w, native_h * scale)
+                    }
+                    ImageScaleMode::FitHeight => {
+                        let scale = inner_h / native_h;
+                        (native_w * scale, inner_h)
+                    }
+                    ImageScaleMode::ActualSize => (native_w, native_h),
                 };
 
-                let zoom = self.preview_zoom;
-                let final_tw = tw * zoom;
-                let final_th = th * zoom;
-                let (px, py) = self.preview_pan;
-                let vx = if final_tw <= inner.width as f32 { (final_tw - inner.width as f32) / 2.0 } else { -px as f32 };
-                let vy = if final_th <= inner.height as f32 { (final_th - inner.height as f32) / 2.0 } else { -py as f32 };
-                let rw = iw / final_tw;
-                let rh = ih / final_th;
+                let zoom = self.preview_zoom.max(1.0);
+                let display_w = (base_w * zoom).max(1.0);
+                let display_h = (base_h * zoom).max(1.0);
+                let visible_w = inner_w.min(display_w);
+                let visible_h = inner_h.min(display_h);
 
-                let crop_x = (vx * rw).max(0.0) as u32;
-                let crop_y = (vy * rh).max(0.0) as u32;
-                let crop_w = (inner.width as f32 * rw).min(iw - crop_x as f32) as u32;
-                let crop_h = (inner.height as f32 * rh).min(ih - crop_y as f32) as u32;
+                let free_x = (display_w - inner_w).max(0.0);
+                let free_y = (display_h - inner_h).max(0.0);
+                let left = (free_x / 2.0 + self.preview_pan.0 as f32).clamp(0.0, free_x);
+                let top = (free_y / 2.0 + self.preview_pan.1 as f32).clamp(0.0, free_y);
+
+                let source_per_cell_x = iw / display_w;
+                let source_per_cell_y = ih / display_h;
+                let max_x = orig.width().saturating_sub(1);
+                let max_y = orig.height().saturating_sub(1);
+                let crop_x = (left * source_per_cell_x).round().clamp(0.0, max_x as f32) as u32;
+                let crop_y = (top * source_per_cell_y).round().clamp(0.0, max_y as f32) as u32;
+                let crop_w = ((visible_w * source_per_cell_x).round() as u32)
+                    .max(1)
+                    .min(orig.width().saturating_sub(crop_x))
+                    .min(iw as u32);
+                let crop_h = ((visible_h * source_per_cell_y).round() as u32)
+                    .max(1)
+                    .min(orig.height().saturating_sub(crop_y))
+                    .min(ih as u32);
 
                 if crop_w > 0 && crop_h > 0 {
                     let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
-                    picker
-                        .new_protocol(cropped, inner, ratatui_image::Resize::Fit(None))
-                        .ok()
+                    let resize = match self.image_scale_mode {
+                        // Fit modes must fill the available frame, including tiny images;
+                        // ActualSize keeps native pixel scale.
+                        ImageScaleMode::ActualSize => ratatui_image::Resize::Fit(None),
+                        _ => ratatui_image::Resize::Scale(None),
+                    };
+                    picker.new_protocol(cropped, inner, resize).ok()
                 } else {
                     None
                 }
@@ -648,7 +673,12 @@ impl App {
         }
 
         if let Some(protocol) = &self.preview_image {
-            f.render_widget(ratatui_image::Image::new(protocol), inner);
+            let pa = protocol.area();
+            let w = pa.width.min(inner.width);
+            let h = pa.height.min(inner.height);
+            let x = inner.x + inner.width.saturating_sub(w) / 2;
+            let y = inner.y + inner.height.saturating_sub(h) / 2;
+            f.render_widget(ratatui_image::Image::new(protocol), Rect::new(x, y, w, h));
         }
     }
 
@@ -1008,7 +1038,9 @@ impl App {
     }
 
     pub fn zoom_preview(&mut self, delta: f32) {
-        if self.focus == Focus::Preview && self.original_image.is_some() { self.preview_zoom = (self.preview_zoom + delta).clamp(0.1, 10.0); }
+        if self.focus == Focus::Preview && self.original_image.is_some() {
+            self.preview_zoom = (self.preview_zoom + delta).clamp(1.0, 10.0);
+        }
     }
 
     pub fn cycle_image_scale_mode(&mut self) {

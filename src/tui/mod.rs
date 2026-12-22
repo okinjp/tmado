@@ -583,7 +583,7 @@ mod tests {
         app.zoom_preview(100.0);
         assert_eq!(app.preview_zoom, 10.0);
         app.zoom_preview(-100.0);
-        assert_eq!(app.preview_zoom, 0.1);
+        assert_eq!(app.preview_zoom, 1.0);
         app.move_preview_horizontal(2);
         assert_ne!(app.preview_pan.0, 0);
         let old = app.image_scale_mode;
@@ -629,6 +629,66 @@ mod tests {
             image_count += 1;
         }
         assert!(image_count >= 9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_image_preview_fills_frame_and_zooms() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let image_path = dir.path().join("a.png");
+        // Small 64x48 image that must be scaled up to fill the preview frame.
+        let mut png = image::RgbaImage::new(64, 48);
+        for (x, y, pixel) in png.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x * 4) as u8, (y * 5) as u8, 120, 255]);
+        }
+        png.save(&image_path)?;
+        let dyn_img = image::open(&image_path)?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        app.apply_preview_data(image_path, PreviewData::Image(dyn_img));
+
+        let inner = Rect::new(0, 0, 58, 18);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        let mut render = |app: &mut App| -> Result<Rect> {
+            terminal.draw(|f| {
+                app.render_image_preview(f, Rect::new(0, 0, 60, 20), Block::default().borders(Borders::ALL));
+            })?;
+            app.preview_image
+                .as_ref()
+                .map(|p| p.area())
+                .ok_or_else(|| anyhow::anyhow!("no protocol rendered"))
+        };
+
+        let fitted = render(&mut app)?;
+        // Aspect-fit image must fill at least one dimension of the preview frame.
+        assert!(
+            fitted.width >= inner.width - 1 || fitted.height >= inner.height - 1,
+            "image was not scaled to fill preview: {:?}",
+            fitted
+        );
+
+        app.focus = Focus::Preview;
+        app.zoom_preview(0.5);
+        let zoomed = render(&mut app)?;
+        assert!(
+            zoomed.width >= fitted.width && zoomed.height >= fitted.height,
+            "zoom did not enlarge image: fitted={:?}, zoomed={:?}",
+            fitted,
+            zoomed
+        );
+        assert!(
+            zoomed.width >= inner.width - 1 && zoomed.height >= inner.height - 1,
+            "zoomed image should fill the frame: {:?}",
+            zoomed
+        );
         Ok(())
     }
 
