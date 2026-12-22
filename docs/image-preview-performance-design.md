@@ -6,220 +6,296 @@
 
 - `App::update_preview`（`src/tui/app.rs`）が選択変更ごとに tokio タスクを spawn し、
   メタデータ取得・ファイル読み込み・`image::load_from_memory` を実行
-- `App::render_image_preview`（`src/tui/app.rs`）が **描画スレッド上で同期的に**
+- `App::render_image_preview` が **描画スレッド上で同期的に**
   クロップ（`crop_imm`）とプロトコルエンコード（`Picker::new_protocol`）を実行
 - `PreviewRenderKey` で同一状態の再エンコードはキャッシュしている
 
 という構成になっている。次の問題がある。
 
 1. **デコードの多重実行・キャンセル不能**
-   - 選択を素早く動かすと、キャンセル済みトークンでも進行中のデコード処理は止まらず、
+   - 選択を素早く動かしても、キャンセル済みトークンで進行中のデコードは止まらず、
      複数の画像デコードが並行して CPU・メモリを消費する。
-   - `image::load_from_memory` は CPU バウンド処理だが、tokio タスク上で直接実行している。
 2. **エンコードが UI スレッドをブロック**
-   - ズーム・パン・スケールモード変更・端末リサイズごとに `render_image_preview` が
-     `crop_imm` + プロトコルエンコードを同期実行する。
-   - キーリピートでズーム/パンすると入力処理と描画が詰まり、操作が重く感じられる。
-   - 特に iTerm2（PNG 再圧縮 + base64）、Sixel、Kitty はエンコードコストが高い。
-3. **大きな画像のメモリ・CPU 上限が不十分**
-   - 制限は圧縮ファイルサイズのみで、デコード後のピクセル数上限がない。
-   - 高解像度画像は `DynamicImage` 全体を保持し、クロップのたびにコピーが発生する。
+   - ズーム・パン・スケールモード変更・端末リサイズごとに同期エンコードが走る。
+   - キーリピート操作で入力・描画が詰まり、操作が重く感じられる。
+3. **大きな画像の範囲制限が不十分**
+   - 圧縮ファイルサイズ上限はあるが、デコード後の画素上限がない。
 4. **ローディング中の見た目**
-   - `update_preview` 開始時に `original_image` / `preview_image` をクリアするため、
-     読み込み中にプレビューが空白になる。
-   - デコード完了まで前の画像を維持する/ローディング表示を出す方が体感は軽い。
-5. **待機時・端末表示時のループコスト**
-   - `EventHandler` は 20ms ごとに `Tick` を送信し、メインループは毎回
-     `tick_tasks` / `poll_terminal_tasks` を実行する。
-   - 端末フォーカス中は内容が変わっていなくても 20ms ごとに再描画される。
-   - `System::new_all()` を起動時に呼んでおり、初期化コストがやや重い。
-6. **画像以外の同期処理**
-   - テキストのシンタックスハイライトは UI スレッドで実行（256KB 上限で緩和済み）。
-   - 背景チェッカーボードを毎フレーム `Vec<Line>` として生成している。
+   - 読み込み開始時にプレビューが空白になる。画像パスやローディング状態の表示がない。
+5. **待機時のループコスト**
+   - 固定 20ms `Tick` と端末表示の毎 Tick 再描画。
+   - `notify` のデバウンス待機や `sysinfo::System::new_all()` の起動コスト。
+6. **テキストハイライトが UI スレッド実行**
+   - `set_text_preview` が UI イベント処理中にシンタックスハイライトする。
 
 ## 目標
 
-- 画像の選択・ズーム・パン操作で **UI スレッドをブロックしない**。
-- 同時実行するデコード/エンコードを制限し、**常に最新リクエストのみを優先**する。
-- 大きな画像でもメモリ・CPU 使用量に上限を設ける。
-- ローディング中も前の画像を維持し、操作の連続性を保つ。
-- 待機時・端末表示時の不要な wakeup / 再描画を削減する。
-- 既存の画像フィット・ズーム・パン・プロトコル対応を壊さない。
+- 選択・ズーム・パン操作で UI スレッドをブロックしない。
+- デコード/エンコードは同時実行数を制限し、**最新リクエストのみを優先**する。
+- 短時間の移動では不要な画像をデコード・表示しないよう遅延を設ける。
+- ローディング中は画像領域をブランクにし、パスと任意のアニメーションを表示する。
+- 同一ディレクトリの隣接画像をメモリキャッシュへ先読みし、戻り操作を軽くする。
+- ローカル/リモートバックエンドで遅延・先読み・サイズ制限を切り替える。
+- 構文ハイライトもバックグラウンドワーカーへ移す。
+- アイドル時の wakeup/再描画/起動コストを削減する。
+- 既存のフィット・ズーム・パン・全プロトコル表示を維持する。
 
-## 設計方針
+## 1. プレビュー状態遷移と表示遅延
 
-### 1. PreviewService への分離
-
-画像プレビュー処理を `PreviewService`（新規 `src/tui/preview_service.rs` 等）に集約し、
-UI から直接重い処理を呼ばない。
-
+### 状態
 ```rust
-pub struct PreviewRequest {
-    pub generation: u64,
-    pub path: PathBuf,
-    pub request_kind: PreviewRequestKind,
-}
-
-pub enum PreviewRequestKind {
-    Decode { max_pixels: u64, max_dimension: u32 },
-    Encode {
-        key: PreviewRenderKey,
-        source: Arc<DynamicImage>,
-    },
-}
-
-pub enum PreviewServiceEvent {
-    Decoded {
-        generation: u64,
-        path: PathBuf,
-        result: Result<Arc<DynamicImage>, String>,
-    },
-    Encoded {
-        key: PreviewRenderKey,
-        result: Result<Arc<Protocol>, String>,
-    },
+enum PreviewState {
+    Idle,
+    Pending { path: PathBuf, generation: u64, started_at: Instant },
+    LoadingImage { path: PathBuf, generation: u64, started_at: Instant },
+    Image { path: PathBuf, generation: u64 },
+    Text { path: PathBuf, text: TextPreview },
+    Directory { path: PathBuf, entries: Vec<FileMetadata> },
+    Error { path: PathBuf, message: String },
 }
 ```
 
-- **デコードワーカー**: ブロッキング専用スレッド（または `spawn_blocking`）1本。
-  - 入力は latest-wins のスロット（`Mutex<Option<...>>` + `Condvar` 等）または
-    容量1のチャネルで、新しいリクエストが来たら古い未処理リクエストを置き換える。
-  - 処理開始前・結果送信前に generation と現在の選択パスを確認し、古い結果は破棄。
-  - デコード中の新リクエストは「最新1件」として上書き保持し、多重デコードを防ぐ。
-- **エンコードワーカー**: 1本（または最大1並列）。
-  - UI の `render_image_preview` は同期的にエンコードせず、
-    「要求キーを登録するだけ」で即座に描画を返す。
-  - 最新の `PreviewRenderKey` のみを処理し、ズーム/パンの連続操作では
-    中間状態を間引いて最新状態だけエンコードする。
-  - 結果は `TuiEvent::Backend(BackendEvent::ImageProtocolReady { key, protocol })` で
-    UI に通知し、現在のキーと一致する場合のみ採用する。
-- `Protocol` は複数箇所から参照できるよう `Arc<Protocol>` で保持する。
+### 遅延（不要なプレビューを避ける）
+- 選択変更時、即座に旧リクエストをキャンセルし、`Pending` へ遷移。
+- `preview_delay_ms`（既定 100ms、ローカル）経過後に初めてデコード/ハイライトを開始する。
+- 遅延中に別項目が選択されたら、その項目の遅延タイマーへ置き換える。
+  - デコード・ファイル読み込みは一切開始されない。
+- 遅延中も画面には `Pending` のプレースホルダ（下記）を表示する。
 
-### 2. デコード処理の改善
+### ローディング表示（ブランク + パス + 任意アニメーション）
+- 画像領域は背景のみのブランクにし、中央または左上に
+  `Loading: <image path>`（相対表示可能）を表示する。
+- `loading_animation = true`（既定 true）の場合、スピナー（例: `| / - \` または点滅する `...`）を
+  `loading_animation_ms`（既定 120ms）間隔で更新する。
+- `loading_animation = false` の場合は静止したパス表示のみ。定期再描画も行わない。
+- アニメーションのタイマーは **Loading 状態の間だけ有効**にし、画像適用・キャンセル時に停止する。
+- 読み込み完了時に画像へ切り替える。読み込みに失敗した場合はパスとエラーメッセージを表示する。
+- 前の画像は Loading 中に残留させず、ブランク + パス表示へ切り替える（現状の空白挙動を維持しつつ情報を追加）。
 
-- `image::ImageReader` でヘッダから画像サイズを先に取得し、
-  **画素上限**（例: デフォルト 32MP、最大 64MP）を超える画像はエラー表示または縮小デコードを試みる。
-- デコード後、必要なら最大辺（例: 4096px）に縮小したものを `Arc<DynamicImage>` として保持。
-  - 高倍率ズーム時も元データが必要な場合は、ピクセル上限の範囲で保持する。
-- ファイル読み込み（async I/O）とデコード（blocking）を分離し、tokio worker を塞がない。
-- 既存の `preview_debounce_ms` は維持し、デバウンス後の最新選択のみワーカーへ送る。
-- ローディング中は `original_image` / `preview_image` を即座に消さず、
-  前の画像と「Loading...」表示を維持する。新しい画像が適用された時点で切り替える。
+## 2. スレッドモデルの比較材料
 
-### 3. エンコード・描画の最適化
+比較対象:
 
-- `render_image_preview` は以下だけを行う:
-  1. 現在の `PreviewRenderKey` を計算
-  2. キャッシュ一致ならキャッシュを描画
-  3. 不一致ならエンコードワーカーへ要求を投げ、利用可能なら最後のプロトコルを描画
-     （初回は背景/プレースホルダ）
-- キャッシュに小さな LRU（例: 4〜8 エントリ）を追加し、ズームを戻した場合や
-  同じ画像/サイズの再描画で再エンコードを避ける。エンコードデータ量が大きい場合は
-  エントリ数を制限する。
-- クロップはワーカー内で実行し、`Arc<DynamicImage>` の共有で元画像のコピーを避ける。
-- リサイズフィルタは高速な Nearest を基本とし、必要なら設定で指定可能にする。
-- 背景チェッカーボードは毎フレーム `Vec<Line>` を作らず、背景色/サイズ変更時のみ
-  キャッシュするか、セルスタイル直接設定で描画する。
+1. **専用スレッド方式**: デコード用・エンコード用に blocking な `std::thread` を1本ずつ常駐させ、
+   channel / latest-wins スロットでリクエストを渡す。
+2. **`tokio::task::spawn_blocking` + セマフォ方式**: 既存 tokio runtime の blocking pool へ
+   投げ、`Semaphore(1)` で同時実行を1本に制限する。latest-wins は dispatcher 側で保証。
+3. **固定 worker pool（crossbeam/rayon 等）**: 汎用 pool を追加する案。
 
-### 4. ループ・再描画の軽量化
+### 実測参考値（debug ビルド、2 vCPU、420x626 JPEG → 58x18 セル）
+再現用の一時ベンチマークで計測した参考値（release では絶対値は大幅に小さくなるが、
+順序関係・オーダーの目安になる）:
 
-- **イベント駆動化**:
-  - 固定 20ms `Tick` は、スライドショー実行中・端末フォーカス中・タスク実行中など
-    アニメーション/監視が必要な場合のみ有効化する。
-  - 待機中は入力・バックエンドイベント・ファイル監視イベントを `recv()` で待つ。
-  - スライドショー/タスク進捗は専用タイマーまたは次回時刻までの `tokio::time::sleep` を使う。
-- **端末再描画の差分制御**:
-  - `TerminalSession` に画面更新カウンタ（`AtomicU64`）を持たせ、パーサー更新時のみ加算。
-  - 端末表示中はカウンタ変化時のみ再描画する。
-  - 子プロセス終了監視は 20ms ごとではなく、100ms タイマーまたは待機タスクで行う。
-- **起動時の軽量化**:
-  - `sysinfo::System::new_all()` をやめ、必要なら `System::new()` + `refresh_memory()` のみにする。
-  - メモリ上限が不要なら遅延取得する。
-- **ホットリロード**:
-  - `notify` のデバウンス処理はイベント受信時のみタイマーを開始する（待機中の定期 wake を廃止）。
-- **テキストプレビュー**:
-  - シンタックスハイライトは将来デコードワーカーと同様にバックグラウンド化可能。
-    今回は 256KB 上限を維持し、必要ならハイライトも worker へ移す。
+| 処理 | 実測 |
+|---|---:|
+| ファイルから JPEG デコード (`image::open`) | 176.6 ms |
+| メモリから JPEG デコード (`load_from_memory`) | 84.4 ms |
+| Halfblocks エンコード | 218.5 ms/op |
+| Kitty エンコード | 139.4 ms/op |
+| iTerm2 エンコード | 239.2 ms/op |
+| Sixel エンコード | 696.0 ms/op |
+| 専用スレッド channel 往復ディスパッチ | 8.25 µs/roundtrip |
+| `spawn_blocking` 往復ディスパッチ | 27.15 µs/roundtrip |
 
-### 5. 設定案
+### 比較表
+
+| 観点 | 専用スレッド方式 | spawn_blocking + Semaphore |
+|---|---|---|
+| ディスパッチ遅延 | 約 8 µs | 約 27 µs（差は画像処理オーダーに対し無視できる） |
+| 待機時リソース | スレッド2本常駐（スタック等） | アイドル時はブロッキングスレッドが待機（必要時のみ生成） |
+| 同時実行制御 | ワーカー本数=1 で自然に保証 | `Semaphore` で保証、待機タスクが積まれないよう latest-wins 必須 |
+| キャンセル/最新優先 | condvar/スロットで実装しやすい | generation チェック + スロット/取り消しで実装 |
+| 終了処理 | channel close + join が必要 | runtime 終了に委譲しやすい |
+| テスト容易性 | チャネルを差し替えて同期テストしやすい | tokio テストと相性が良いが blocking 完了待ちに注意 |
+| 追加依存 | なし | なし（tokio 既存） |
+| プラットフォーム | 標準機能のみ | 標準機能のみ |
+| コード量 | やや多い（スレッド管理・latest slot） | やや少ない（dispatcher + semaphore） |
+
+### 暫定推奨
+- 計測上、ディスパッチ差（約 19 µs）は画像デコード/エンコード（数十〜数百 ms）に対して無視できる。
+- 既存コードが tokio ベースであり、終了処理の単純さから **`spawn_blocking` + `Semaphore(1)` +
+  latest-wins dispatcher** を第一候補とする。
+- ただし「厳密に常駐1本・テストで決定的に制御したい」「runtime shutdown と独立させたい」場合は
+  専用スレッド方式が有利。実装前に上記比較で最終決定する。
+- 固定 worker pool（crossbeam/rayon）は依存追加に見合う利点がなく不採用候補。
+
+## 3. PreviewService 分離
+
+新規 `PreviewService` にデコード・エンコード・テキストハイライトを集約する。
+
+```rust
+pub struct PreviewService {
+    event_tx: Sender<TuiEvent>,
+    decode_semaphore: Arc<Semaphore>,   // 1 permit
+    encode_semaphore: Arc<Semaphore>,   // 1 permit
+    highlight_semaphore: Arc<Semaphore>,// 1 permit
+    latest_decode: Arc<Mutex<Option<DecodeRequest>>>,
+    latest_encode: Arc<Mutex<Option<EncodeRequest>>>,
+    latest_highlight: Arc<Mutex<Option<HighlightRequest>>>,
+    image_cache: ImageCache,
+    protocol_cache: ProtocolCache,
+}
+```
+
+- すべてのリクエストに `generation` / `path` / `PreviewRenderKey` を付与。
+- ワーカー結果は `TuiEvent::Backend` で UI へ返し、現在の状態と一致する場合のみ適用する。
+- UI の描画関数は重い処理を一切呼ばない。
+- デコード→(環境に応じ)プリフェッチ→エンコードの順で、不要な古い generation を破棄する。
+
+## 4. メモリキャッシュと同一ディレクトリ先読み
+
+### デコード画像キャッシュ
+- キー: `(backend kind, path, size, mtime, max_pixels, max_dimension)`。
+- 値: `Arc<DynamicImage>` + 概算バイト数 + 最終利用時刻。
+- **LRU + 総バイト上限**（既定 64MiB、設定可能）。現在表示中の画像は退避対象外。
+- ディレクトリ移動時は別ディレクトリ分を段階的に退避（現在ディレクトリ優先）。
+- ホットリロードやファイル変更イベントで該当パスのキャッシュを無効化する。
+- ヒット時はデコードをスキップし、エンコードキャッシュもヒットすれば即描画する。
+
+### 隣接画像のプリフェッチ
+- 現在の表示順（フィルタ・ソート後のエントリ列）から、画像ファイルの前後
+  `prefetch_neighbors` 件（既定 1、つまり前後1枚）を対象にする。
+- 条件:
+  - 現在の画像のデコード/エンコードが完了し、ワーカーがアイドルになってから
+    `prefetch_idle_delay_ms`（既定 100ms）後に開始する。
+  - アクティブな選択リクエストを優先し、プリフェッチは待機キュー/低優先度でのみ処理する。
+  - 選択変更・ディレクトリ移動・終了時にプリフェッチ要求をすべて破棄する。
+  - 圧縮サイズ上限・画素上限を超える画像、リモートバックエンド（後述）では既定で無効。
+  - すでにキャッシュ済み・処理中のパスは重複要求しない。
+- 先読みはまずデコード画像キャッシュまでとし、エンコード済みプロトコルの先読みは
+  「現在のウィンドウサイズ・プロトコル・FitAll」に限定して可能なら行う（オプション）。
+
+## 5. ローカル/リモートバックエンドの最適化
+
+`StorageBackend` にプレビュー特性を問い合わせる API を追加する。
+
+```rust
+pub enum PreviewPolicy {
+    Local,
+    Remote,
+}
+
+pub trait StorageBackend {
+    fn preview_policy(&self) -> PreviewPolicy { PreviewPolicy::Local }
+    ...
+}
+```
+
+- `LocalBackend` は `Local`（既定）。`OneDriveBackend` と `RcloneBackend` は `Remote` を返す。
+- ポリシーごとの既定値:
+
+| 設定 | Local | Remote |
+|---|---:|---:|
+| `preview_delay_ms` | 100ms | 350ms |
+| `prefetch_neighbors` | 1 | 0（無効） |
+| `max_pixels` | 32MP | 16MP |
+| `max_dimension` | 4096 | 2560 |
+| 画像キャッシュ | 64MiB | 32MiB（現在画像中心） |
+| エンコードキャッシュ | 4件 | 2件 |
+
+- リモートでは隣接画像のダウンロードを既定で行わず、ネットワーク・API レートを圧迫しない。
+- 将来 OneDrive のサムネイル API を利用できる場合は、リモートの軽量プレビュー経路として追加検討する。
+- リモート要求は読み込み開始前・完了後に generation を確認し、古いダウンロード結果を破棄する。
+- 設定で上書き可能にする（例: `[preview.remote]` テーブル、または `preview_policy` の個別指定）。
+- ローカルネットワークマウント等の判定はバックエンド実装依存とし、必要なら設定で明示指定できるようにする。
+
+## 6. 構文ハイライトの worker 化
+
+- テキストプレビューの読み込み・シンタックスハイライトを UI スレッドから分離する。
+- 入力: `(path, content, generation)`、出力: スタイル付き `Line<'static>` 群（`TextPreview`）。
+- `HighlightRequest` は latest-wins + `Semaphore(1)` で処理し、古い generation は破棄。
+- 256KB 超は従来通りハイライトを省略し、大きなファイルで worker が長時間占有されないようにする。
+- キャッシュキー: `(path, size, mtime, theme)`、上限件数/バイト数付き。
+- ハイライト完了まではパス付きローディング表示（画像と同じプレースホルダ方針）を出す。
+- 大文字ファイルでの応答性確認のため、UI スレッドではシンタックスセットの初期化も行わない
+  （`SyntaxSet`/`ThemeSet` のロードを worker 側で遅延実行）。
+
+## 7. エンコード・描画・ループの最適化
+
+- クロップは worker 内で `Arc<DynamicImage>` から実行し、元画像全体のコピーを避ける。
+- エンコード結果キャッシュは `PreviewRenderKey` に LRU（件数/バイト上限）。
+- 背景チェッカーボードは描画ごとに `Vec<Line>` を生成せず、背景スタイル直接設定またはキャッシュを使う。
+- 固定 20ms `Tick` を見直し、端末アクティブ・スライドショー・タスク実行・ローディングアニメーション中のみ
+  必要な間隔でタイマーを有効化する。待機中はイベント待ちで wakeup しない。
+- `TerminalSession` に画面更新カウンタを持たせ、変化時のみ再描画する。
+- `notify` デバウンスはイベント受信時のみタイマー開始。`sysinfo` は `new_all()` を避け、
+  必要なら `System::new()` + `refresh_memory()` に限定する。
+
+## 8. 設定案
 
 ```toml
 [preview]
-debounce_ms = 50
-max_pixels = 33554432          # デコード許容画素数（既定 32MP）
-max_dimension = 4096          # デコード後の最大辺（0 で無効）
-encode_cache_entries = 4      # エンコード結果 LRU 数
-# loading_style = "keep_previous" | "placeholder"
+delay_ms = 100                 # 選択確定からデコード開始までの遅延
+loading_animation = true       # ローディングアニメーション
+loading_animation_ms = 120     # アニメーション更新間隔
+prefetch_neighbors = 1         # 同一ディレクトリ前後何枚を先読みするか
+prefetch_idle_delay_ms = 100   # アイドル後に先読みを開始するまでの時間
+max_pixels = 33554432          # デコード許容画素数
+max_dimension = 4096           # デコード後の最大辺（0で無効）
+cache_bytes = 67108864         # デコード画像キャッシュの上限バイト数
+encode_cache_entries = 4       # エンコード結果キャッシュ件数
+
+[preview.remote]
+delay_ms = 350
+prefetch_neighbors = 0
+max_pixels = 16777216
+max_dimension = 2560
+cache_bytes = 33554432
+encode_cache_entries = 2
 ```
 
-既存 `preview_debounce_ms` との互換性を保つため、旧キーが指定された場合は
-`[preview] debounce_ms` より優先するか、エイリアスとして受け付ける。
+- 旧 `preview_debounce_ms` は `[preview] delay_ms` のエイリアス/互換入力として受け付ける。
 
-## UI 状態遷移
+## 9. 性能目標（目安）
 
-```
-選択変更
-  └─ debounce 待ち（キャンセル可能なスリープ）
-       └─ DecodeRequest(generation) を latest スロットへ
-            └─ UI: 前の画像 + "Loading..." を表示
-                 └─ Decoded(generation, image)
-                      └─ generation 一致なら original_image を差し替え
-                           └─ 現在の RenderKey で Encode 要求
-                                └─ Encoded(key, protocol)
-                                     └─ key 一致ならキャッシュ更新 + 再描画
+- キー入力から UI 反応（タイトル・パス表示・フォーカス移動）まで: 16ms 以内
+- 遅延中に選択が移動した場合、デコードが開始されない
+- 連続ズーム/パンでエンコードバックログを作らず、最新キーのみ処理
+- 同時デコード1・エンコード1・ハイライト1 を上限とする
+- ローカルで前後画像へ移動した際、キャッシュヒット時はデコードなしで表示
+- リモートで隣接画像の自動ダウンロードを行わない
+- 待機時の wakeup を現状の約 50回/秒（20ms Tick）からイベント駆動に削減
+- アイドル CPU 1% 未満（端末・アニメーション・スライドショー非実行時）
 
-ズーム/パン操作
-  └─ preview_zoom/pan を更新（UIタイトルは即時更新）
-       └─ 新しい RenderKey を latest encode スロットへ
-            └─ ワーカーは最新キーのみエンコード
-                 └─ UI は前のプロトコルを維持し、結果到着で差し替え
-```
-
-## 性能目標（目安）
-
-- キー入力から UI 反応（タイトル更新・フォーカス移動）まで: **16ms 以内**
-- 画像選択からデコード完了（一般的な写真〜500KB〜2MB）: 体感 200ms 以内を目標
-- ズーム/パン連続操作時にエンコード待ちのバックログを作らない（最新のみ処理）
-- 同時デコード 1 本・同時エンコード 1 本を上限とする
-- 待機時の wakeup: 現在約 50回/秒（20ms Tick）から、待機状態ではイベント時のみに削減
-- アイドル CPU: 1% 未満（端末/スライドショー非実行時）
-- デコード後画像メモリ: `max_pixels` と `max_dimension` で上限を保証
-
-## テスト・検証計画
+## 10. テスト・検証計画
 
 ### 単体テスト
-- PreviewService の latest-wins スロット: 連続リクエスト時に最新のみ処理される
-- 古い generation の Decode/Encode 結果が破棄される
-- `PreviewRenderKey` キャッシュヒット/ミス、LRU 退避
-- 画素上限・最大辺の縮小ロジック
+- 遅延中に選択変更した場合にデコードが発火しない
+- latest-wins: 連続要求で最新のみ処理、古い generation の結果を破棄
+- 画像キャッシュ LRU とバイト上限、mtime/size 変更による無効化
+- 同一ディレクトリ前後画像のプリフェッチ対象選択（ディレクトリ・非画像・上限超過を除外）
+- Local/Remote ポリシーで遅延・先読み・上限が切り替わる
+- Loading 状態・アニメーション off の描画内容（パス表示、アニメーションフレーム）
+- 構文ハイライト worker の最新優先・サイズ上限・キャッシュ
 - 画像フィット・ズーム・パン・クロップ計算（既存テストを拡張）
-- 画像エンコード結果のプロトコル別出力（既存 iTerm2/Halfblocks テストを維持）
 
 ### E2E（`feature/e2e-tests` 側へ追加）
-- 画像を多数含むディレクトリで連続移動し、最終選択の画像のみ表示されること
-- ズームキー連打時にタイトルが即時更新され、操作が固まらないこと
-- レガシー/大きな画像で画素上限エラーが表示されること
-- アイドル時の wakeup/CPU は計測用ログまたは専用ベンチで確認
+- 画像を連続移動した際、最終選択のみ表示され途中画像がデコード/表示されない
+- ズーム連打で UI が固まらず、タイトルが即時更新される
+- キャッシュ済みの前後画像へ戻ると高速表示される
+- Loading 中のパス表示、アニメーション on/off の画面確認
+- リモート相当（テスト用モック/ポリシー強制）で先読みが抑止される
 
 ### 手動・視覚検証
-- 既存の視覚フィクスチャ（写真・イラスト・文字・色パターン）で
-  Halfblocks / Sixel / Kitty / iTerm2 の表示確認
-- スクリーンショットはローカル側へ退避し、作業環境の容量を圧迫しない
+- 既存の視覚フィクスチャで Halfblocks/Sixel/Kitty/iTerm2 の表示確認
+- 大きな画像・連続ズーム・ディレクトリ移動時の体感・CPU 使用率を確認
+- スクリーンショットはローカル側へ退避
 
-## 実装フェーズ
+## 11. 実装フェーズ
 
-1. **PreviewService 導入**: デコード/エンコードの blocking worker、latest-wins、イベント通知
-2. **非ブロッキング描画**: `render_image_preview` の要求登録化、前画像の維持、Loading 表示
-3. **画像制限・キャッシュ**: 画素/最大辺上限、LRU、背景キャッシュ
-4. **イベントループ軽量化**: アダプティブ Tick、端末更新カウンタ、watcher 待機最適化、sysinfo 起動改善
-5. **テスト・計測**: 単体 + E2E + 視覚確認、性能目標の検証
+1. PreviewService 基盤: 遅延タイマー、Placeholder/ローディング表示、worker 分離（方式決定後）
+2. 画像デコード/エンコード worker、latest-wins、イベント通知、非ブロッキング描画
+3. メモリキャッシュ・LRU・隣接プリフェッチ・Local/Remote ポリシー
+4. 構文ハイライト worker 化とテキストキャッシュ
+5. ループ・再描画・起動コスト軽量化（Tick、端末更新カウンタ、notify、sysinfo）
+6. 単体・E2E・視覚検証、性能計測
 
-## 未決事項
+## 未決事項（決定材料あり）
 
-- デコード/エンコードを 1 本ずつの専用スレッドにするか、`tokio::task::spawn_blocking` +
-  セマフォにするか（レイテンシと実装の単純さで比較）。
-- 画素上限の既定値（32MP / 64MP）と、上限超過時の挙動（エラー表示 / 縮小デコード）。
-- エンコード LRU に保持する最大メモリ量（エントリ数だけでなくバイト上限も設けるか）。
-- Loading 中の表示を「前の画像維持」にするか「プレースホルダ」にするか。
-- 端末描画の更新間隔をイベント駆動 100% にするか、30fps 上限でタイマー併用するか。
-- テキストのシンタックスハイライトも同時に worker 化するか（今回のスコープ外とする案）。
+- スレッド方式: 計測上は `spawn_blocking + Semaphore` を推奨。専用スレッド方式との最終選択は
+  上記比較表と実測を基に決定する。
+- 画素上限既定値（Local 32MP / Remote 16MP 案）と上限超過時の表示。
+- キャッシュ上限の既定値と、エンコードキャッシュのバイト評価方法。
+- プリフェッチ枚数の既定値（前後1枚案）とエンコード先読みを行うか。
+- リモートでサムネイル API（OneDrive）を使うか。
+- ローディングアニメーションのフレーム（ASCII スピナー/点滅）と無効化 UI の提供方法。
