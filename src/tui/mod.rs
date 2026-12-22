@@ -14,7 +14,7 @@ use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}}
 use anyhow::Result;
 use syntect::parsing::SyntaxSet;
 use syntect::highlighting::ThemeSet;
-use ratatui_image::picker::Picker;
+use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use crate::core::{StorageBackend, local::LocalBackend, FileMetadata, ProgressUpdate, DuplicateDetector, SearchEngine, TaskData, ActionRunner, config::{Config, ActionConfig}, terminal::TerminalSession};
 use tokio_util::sync::CancellationToken;
 
@@ -56,7 +56,7 @@ pub struct App {
     pub action_menu_open: bool,
     pub active_terminal: Option<PathBuf>, // Key to terminals map
     pub terminals: HashMap<PathBuf, TerminalSession>,
-    pub preview_image: Option<ratatui_image::protocol::Protocol>,
+    pub preview_image: Option<StatefulProtocol>,
     pub esc_timer: Option<std::time::Instant>,
     pub ctrl_a_active: bool,
     pub pending_action: Option<ActionConfig>,
@@ -373,13 +373,17 @@ impl App {
                             if let Ok(data) = self.backend.read_file(&entry.path).await {
                                 let ext = entry.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                                 if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                                    if let Some(picker) = &mut self.picker {
+                                    let mut image_loaded = false;
+                                    if let Some(picker) = &self.picker {
                                         if let Ok(dyn_img) = image::load_from_memory(&data) {
-                                            if let Ok(protocol) = picker.new_protocol(dyn_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
-                                                self.preview_image = Some(protocol);
-                                                self.preview_content = format!("Image: {}", entry.path.display());
-                                            }
+                                            self.preview_image = Some(picker.new_resize_protocol(dyn_img));
+                                            self.preview_content = format!("Image: {}", entry.path.display());
+                                            image_loaded = true;
                                         }
+                                    }
+                                    if !image_loaded {
+                                        self.preview_image = None;
+                                        self.preview_content = self.get_hex_dump(&data);
                                     }
                                 } else if let Ok(content) = String::from_utf8(data.clone()) {
                                     self.preview_image = None;
@@ -518,10 +522,21 @@ impl App {
 
     pub fn toggle_help(&mut self) { self.show_help = !self.show_help; }
 
+    pub async fn move_selection_and_update_preview(&mut self, delta: i32) {
+        let should_update_preview = self.focus != Focus::Preview
+            && self.focus != Focus::Terminal
+            && !self.action_menu_open;
+        self.move_selection(delta);
+        if should_update_preview {
+            let _ = self.update_preview().await;
+        }
+    }
+
     pub async fn go_to_parent(&mut self) -> Result<()> {
         if let Some(parent) = self.current_dir.parent() {
-            let parent_abs = std::fs::canonicalize(parent)?;
-            self.current_dir = parent_abs;
+            // Avoid std::fs::canonicalize here: cloud backends use virtual
+            // paths that do not exist on the local filesystem.
+            self.current_dir = parent.to_path_buf();
             self.refresh().await?;
         }
         Ok(())
@@ -587,8 +602,40 @@ impl App {
     }
 
     pub async fn delete_marked(&mut self) -> Result<()> {
-        for p in self.marked_paths.drain() { let _ = self.backend.delete_file(&p).await; }
-        self.error_message = Some("Marked files deleted".to_string());
+        let mut paths: HashSet<PathBuf> = self.marked_paths.drain().collect();
+        if self.view_mode == ViewMode::Explorer {
+            paths.extend(self.selected_paths.drain());
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let total = paths.len();
+        let mut deleted = HashSet::new();
+        let mut errors = Vec::new();
+        for p in paths {
+            match self.backend.delete_file(&p).await {
+                Ok(()) => { deleted.insert(p); }
+                Err(e) => { errors.push(format!("{}: {}", p.display(), e)); }
+            }
+        }
+
+        for (_, dup_paths) in &mut self.duplicates {
+            dup_paths.retain(|p| !deleted.contains(p));
+        }
+        self.duplicates.retain(|(_, dup_paths)| dup_paths.len() > 1);
+
+        if errors.is_empty() {
+            self.error_message = Some(format!("Deleted {} file(s)", deleted.len()));
+        } else {
+            self.error_message = Some(format!(
+                "Deleted {}/{}; failed: {}",
+                deleted.len(),
+                total,
+                errors.join("; ")
+            ));
+        }
+        let _ = self.refresh().await;
         Ok(())
     }
 
@@ -596,6 +643,8 @@ impl App {
         if let Some(token) = self.cancel_token.take() {
             token.cancel();
             self.is_loading = false;
+            self.progress_rx = None;
+            self.current_progress = None;
             if let Some(last) = self.tasks.iter_mut().rev().find(|t| t.status == TaskStatus::Running) {
                 last.status = TaskStatus::Cancelled;
             }
@@ -614,6 +663,12 @@ impl App {
                         token.cancel();
                     }
                     task.status = TaskStatus::Cancelled;
+                    if self.is_loading {
+                        self.cancel_token = None;
+                        self.progress_rx = None;
+                        self.current_progress = None;
+                        self.is_loading = false;
+                    }
                     if let Some(TaskData::Editor(ref p)) = task.data {
                         self.terminals.remove(p);
                         if self.active_terminal.as_ref() == Some(p) {
@@ -630,6 +685,10 @@ impl App {
     }
 
     pub async fn run_duplicate_search(&mut self) -> Result<()> {
+        if self.is_loading {
+            self.error_message = Some("A task is already running".to_string());
+            return Ok(());
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let token = CancellationToken::new();
         self.cancel_token = Some(token.clone());
@@ -648,11 +707,20 @@ impl App {
         let backend = Arc::clone(&self.backend);
         let detector = Arc::clone(&self.duplicate_detector);
         let root = self.current_dir.clone();
-        tokio::spawn(async move { detector.find_duplicates(backend.as_ref(), &root, Some(tx), token).await });
+        let err_tx = tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = detector.find_duplicates(backend.as_ref(), &root, Some(tx), token).await {
+                let _ = err_tx.send(ProgressUpdate::Error(e.to_string())).await;
+            }
+        });
         Ok(())
     }
 
     pub async fn run_keyword_search(&mut self) -> Result<()> {
+        if self.is_loading {
+            self.error_message = Some("A task is already running".to_string());
+            return Ok(());
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let token = CancellationToken::new();
         self.cancel_token = Some(token.clone());
@@ -671,7 +739,12 @@ impl App {
         });
         let backend = Arc::clone(&self.backend);
         let root = self.current_dir.clone();
-        tokio::spawn(async move { SearchEngine::search(backend.as_ref(), &root, &query, tx, token).await });
+        let err_tx = tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = SearchEngine::search(backend.as_ref(), &root, &query, tx, token).await {
+                let _ = err_tx.send(ProgressUpdate::Error(e.to_string())).await;
+            }
+        });
         Ok(())
     }
 
@@ -882,10 +955,10 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         if let Some(_) = app.terminals.get(path) {
                             f.render_widget(Paragraph::new(format!("Terminal active for: {}\n\nFocus with Tab or switch to terminal.", path.display())).block(pb), chunks[1]);
                         }
-                    } else if let Some(img_protocol) = &app.preview_image {
+                    } else if let Some(img_protocol) = app.preview_image.as_mut() {
                         let inner = pb.inner(chunks[1]);
                         f.render_widget(pb, chunks[1]);
-                        f.render_widget(ratatui_image::Image::new(img_protocol), inner);
+                        f.render_stateful_widget(ratatui_image::StatefulImage::default(), inner, img_protocol);
                     } else {
                         f.render_widget(Paragraph::new(app.preview_content.as_str()).block(pb).scroll((app.preview_scroll, 0)).wrap(ratatui::widgets::Wrap { trim: false }), chunks[1]);
                     }
@@ -1110,7 +1183,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                             let selected = app.list_state.selected().unwrap_or(0);
                             app.cancel_task_at(selected);
                         }
-                        KeyCode::Char('x') if !app.marked_paths.is_empty() => { let _ = app.delete_marked().await; }
+                        KeyCode::Char('x') if !app.marked_paths.is_empty() || !app.selected_paths.is_empty() => { let _ = app.delete_marked().await; }
                         KeyCode::Esc => { 
                             app.error_message = None; 
                             if app.view_mode == ViewMode::Tasks {
@@ -1127,12 +1200,12 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                                 let _ = app.refresh().await; 
                             } 
                         }
-                        KeyCode::Up | KeyCode::Char('k') => { if key.modifiers == KeyModifiers::SHIFT { app.move_selection(-10); } else { app.move_selection(-1); } app.error_message = None; let _ = app.update_preview().await; }
-                        KeyCode::Down | KeyCode::Char('j') => { if key.modifiers == KeyModifiers::SHIFT { app.move_selection(10); } else { app.move_selection(1); } app.error_message = None; let _ = app.update_preview().await; }
-                        KeyCode::Char('K') => { app.error_message = None; app.move_selection(-10); let _ = app.update_preview().await; }
-                        KeyCode::Char('J') => { app.error_message = None; app.move_selection(10); let _ = app.update_preview().await; }
-                        KeyCode::PageUp => { app.error_message = None; app.move_selection(-25); let _ = app.update_preview().await; }
-                        KeyCode::PageDown => { app.error_message = None; app.move_selection(25); let _ = app.update_preview().await; }
+                        KeyCode::Up | KeyCode::Char('k') => { let delta = if key.modifiers == KeyModifiers::SHIFT { -10 } else { -1 }; app.error_message = None; app.move_selection_and_update_preview(delta).await; }
+                        KeyCode::Down | KeyCode::Char('j') => { let delta = if key.modifiers == KeyModifiers::SHIFT { 10 } else { 1 }; app.error_message = None; app.move_selection_and_update_preview(delta).await; }
+                        KeyCode::Char('K') => { app.error_message = None; app.move_selection_and_update_preview(-10).await; }
+                        KeyCode::Char('J') => { app.error_message = None; app.move_selection_and_update_preview(10).await; }
+                        KeyCode::PageUp => { app.error_message = None; app.move_selection_and_update_preview(-25).await; }
+                        KeyCode::PageDown => { app.error_message = None; app.move_selection_and_update_preview(25).await; }
                         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                             app.error_message = None;
                             if app.view_mode == ViewMode::Tasks {
@@ -1183,7 +1256,30 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             let _ = app.refresh().await;
         }
 
-        if let Some(ref mut rx) = app.progress_rx { while let Ok(update) = rx.try_recv() { app.current_progress = Some(update.clone()); match update { ProgressUpdate::Finished(_, data) => { app.is_loading = false; app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Finished; last.data = data; } } ProgressUpdate::Error(e) => { app.is_loading = false; app.error_message = Some(e.clone()); app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Error(e); } } _ => {} } } }
+        if let Some(ref mut rx) = app.progress_rx {
+            while let Ok(update) = rx.try_recv() {
+                app.current_progress = Some(update.clone());
+                match update {
+                    ProgressUpdate::Finished(_, data) => {
+                        app.is_loading = false;
+                        app.cancel_token = None;
+                        if let Some(task) = app.tasks.iter_mut().rev().find(|t| t.status == TaskStatus::Running) {
+                            task.status = TaskStatus::Finished;
+                            task.data = data;
+                        }
+                    }
+                    ProgressUpdate::Error(e) => {
+                        app.is_loading = false;
+                        app.error_message = Some(e.clone());
+                        app.cancel_token = None;
+                        if let Some(task) = app.tasks.iter_mut().rev().find(|t| t.status == TaskStatus::Running) {
+                            task.status = TaskStatus::Error(e);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1230,7 +1326,7 @@ fn key_to_bytes(key: event::KeyEvent) -> Option<Vec<u8>> {
                 let mut b = c as u8;
                 if b >= b'a' && b <= b'z' { b -= b'a' - 1; Some(vec![b]) }
                 else { Some(vec![b]) }
-            } else { Some(vec![c as u8]) }
+            } else { Some(c.to_string().into_bytes()) }
         }
         KeyCode::Enter => Some(vec![b'\r']),
         KeyCode::Backspace => Some(vec![127]),
@@ -1268,6 +1364,63 @@ mod tests {
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.refresh().await?;
         assert_eq!(app.table_state.selected().is_some(), true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_image_preview_is_loaded() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let image_path = dir.path().join("a.png");
+        let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        image.save(&image_path)?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(Picker::halfblocks());
+        app.refresh().await?;
+
+        assert_eq!(app.table_state.selected(), Some(2));
+        assert!(app.preview_image.is_some());
+        assert!(app.preview_content.starts_with("Image:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delete_marked_deletes_explorer_selection() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let file_path = dir.path().join("remove_me.txt");
+        std::fs::write(&file_path, b"data")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.selected_paths.insert(file_path.clone());
+
+        app.delete_marked().await?;
+
+        assert!(!file_path.exists());
+        assert!(app.selected_paths.is_empty());
+        assert!(app.error_message.as_deref().unwrap_or("").contains("Deleted 1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_scroll_not_reset_when_preview_focused() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("a.txt"), "line1\nline2\nline3")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.focus = Focus::Preview;
+        app.preview_scroll = 5;
+
+        app.move_selection_and_update_preview(1).await;
+
+        assert_eq!(app.preview_scroll, 6);
         Ok(())
     }
 }

@@ -99,7 +99,11 @@ impl DuplicateDetector {
             let entries = backend.list_directory(&current_path).await?;
             for entry in entries {
                 if entry.is_dir {
-                    stack.push(entry.path);
+                    // Do not descend into symlinked directories: it can create
+                    // traversal loops (e.g. a symlink pointing to an ancestor).
+                    if !entry.is_symlink {
+                        stack.push(entry.path);
+                    }
                 } else {
                     file_count += 1;
                     size_map.entry(entry.size).or_default().push(entry.path);
@@ -180,7 +184,9 @@ impl SearchEngine {
             let entries = backend.list_directory(&current_path).await?;
             for entry in entries {
                 if entry.is_dir {
-                    stack.push(entry.path);
+                    if !entry.is_symlink {
+                        stack.push(entry.path);
+                    }
                 } else {
                     scanned += 1;
                     if scanned % 20 == 0 {
@@ -286,5 +292,55 @@ mod tests {
         let args = vec!["/tmp".to_string()];
         let result = ActionRunner::format_command(template, &selected, &args);
         assert_eq!(result, "cp \"a.txt\" \"b.txt\" /tmp");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_duplicate_detector_skips_symlink_dirs() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("cache.db");
+        let cache = Cache::new(&db_path)?;
+        let detector = DuplicateDetector::new(cache);
+        let backend = LocalBackend;
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).await?;
+        fs::write(dir.path().join("a.txt"), b"dup").await?;
+        fs::write(sub.join("b.txt"), b"dup").await?;
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop"))?;
+
+        let duplicates = detector
+            .find_duplicates(&backend, &dir.path().to_path_buf(), None, CancellationToken::new())
+            .await?;
+
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates.values().next().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_search_engine_skips_symlink_dirs() -> Result<()> {
+        let dir = tempdir()?;
+        let backend = LocalBackend;
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).await?;
+        fs::write(dir.path().join("a.txt"), b"needle").await?;
+        fs::write(sub.join("b.txt"), b"other").await?;
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop"))?;
+
+        let (tx, _rx) = mpsc::channel(10);
+        let results = SearchEngine::search(
+            &backend,
+            &dir.path().to_path_buf(),
+            "needle",
+            tx,
+            CancellationToken::new(),
+        )
+        .await?;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ends_with("a.txt"));
+        Ok(())
     }
 }
