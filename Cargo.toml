@@ -24,12 +24,15 @@ serde_json = "1.0"
 oauth2 = "4.4"
 
 # Previews & Utils
-syntect = "5.2"
-image = "0.25"
-ratatui-image = { version = "10.0", default-features = false, features = ["crossterm"] }
-# zip = "1.1"
-# tar = "0.4"
-# flate2 = "1.0"
+syntect = { version = "5.2", default-features = false, features = ["parsing", "plist-load", "regex-onig", "default-syntaxes", "default-themes"] }
+image = { version = "0.25" }
+ratatui-image = { version = "10.0", default-features = false, features = ["crossterm", "image-defaults", "tokio"] }
+sysinfo = { version = "0.30" }
+notify = "6.1"
+
+zip = "2.2"
+tar = "0.4"
+flate2 = "1.0"
 chrono = "0.4"
 anyhow = "1.0"
 thiserror = "1.0"
@@ -39,6 +42,7 @@ walkdir = "2.5"
 toml = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 regex = "1.10"
+libc = "0.2"
 portable-pty = "0.8"
 vt100 = "0.15"
 

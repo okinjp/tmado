@@ -14,6 +14,7 @@ pub enum TaskKind {
     KeywordSearch { root: PathBuf, query: String },
     Terminal { path: PathBuf, command: String },
     Action { path: PathBuf, name: String, command: String },
+    BulkAction { name: String, commands: Vec<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ impl TaskKind {
         match self {
             TaskKind::DuplicateSearch { .. } | TaskKind::KeywordSearch { .. } => TaskClass::Scan,
             TaskKind::Terminal { .. } | TaskKind::Action { .. } => TaskClass::Terminal,
+            TaskKind::BulkAction { .. } => TaskClass::Scan,
         }
     }
 
@@ -412,7 +414,6 @@ pub fn spawn_core_task<F, Fut>(
                         format!("Found {} duplicate groups", groups.len())
                     }
                     TaskData::Search(matches) => format!("Found {} matches", matches.len()),
-                    TaskData::Editor(_) => "Completed".to_string(),
                 };
                 TaskUpdate::Finished {
                     message,

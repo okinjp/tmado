@@ -78,6 +78,16 @@ impl StorageBackend for LocalBackend {
         Ok(fs::read(path).await?)
     }
 
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut file = fs::File::open(path).await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut buffer = vec![0; length as usize];
+        let n = file.read(&mut buffer).await?;
+        buffer.truncate(n);
+        Ok(buffer)
+    }
+
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         fs::write(path, data).await?;
         Ok(())
@@ -111,6 +121,21 @@ mod tests {
         assert!(!entries[0].is_dir);
         assert!(!entries[0].is_symlink);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_backend_file_operations() -> Result<()> {
+        let dir = tempdir()?;
+        let file_path = dir.path().join("ops.txt");
+        let backend = LocalBackend;
+        backend.write_file(&file_path, b"0123456789").await?;
+        let meta = backend.get_metadata(&file_path).await?;
+        assert_eq!(meta.size, 10);
+        assert!(!meta.is_dir);
+        assert_eq!(backend.read_range(&file_path, 2, 4).await?, b"2345");
+        backend.delete_file(&file_path).await?;
+        assert!(!file_path.exists());
         Ok(())
     }
 

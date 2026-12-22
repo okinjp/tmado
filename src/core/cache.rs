@@ -49,3 +49,23 @@ impl Cache {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_cache_hash_roundtrip_and_miss() -> Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("cache.db");
+        let cache = Cache::new(&db)?;
+        let path = dir.path().join("a.txt");
+        let modified = Utc::now();
+        assert!(cache.get_hash(&path, 10, Some(modified))?.is_none());
+        cache.update_hash(&path, 10, Some(modified), "abc")?;
+        assert_eq!(cache.get_hash(&path, 10, Some(modified))?.as_deref(), Some("abc"));
+        assert!(cache.get_hash(&path, 11, Some(modified))?.is_none());
+        Ok(())
+    }
+}

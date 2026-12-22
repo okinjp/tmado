@@ -18,6 +18,24 @@ pub struct TokenData {
     pub expiry: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+pub fn default_token_path() -> PathBuf {
+    crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"))
+}
+
+pub fn save_token(path: &std::path::Path, token: &TokenData) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(token)?;
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+pub fn load_token(path: &std::path::Path) -> Result<TokenData> {
+    let content = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&content)?)
+}
+
 pub struct OneDriveBackend {
     client: Client,
     token_data: Arc<RwLock<TokenData>>,
@@ -115,10 +133,9 @@ impl OneDriveBackend {
             }
 
             if let Some(ref path) = self.token_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if let Err(error) = save_token(path, &new_data) {
+                    log::warn!("Failed to save refreshed OneDrive token to {:?}: {}", path, error);
                 }
-                let _ = std::fs::write(path, serde_json::to_string(&new_data)?);
             }
 
             Ok(new_access)
@@ -205,6 +222,21 @@ impl StorageBackend for OneDriveBackend {
             .await?;
         let response = Self::ensure_success(response, "read file").await?;
         
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let token = self.get_valid_token().await?;
+        let normalized = Self::normalize_remote_path(path);
+        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
+        let range_header = format!("bytes={}-{}", offset, offset.saturating_add(length.saturating_sub(1)));
+        let response = self.client
+            .get(url)
+            .header("Range", range_header)
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let response = Self::ensure_success(response, "read file range").await?;
         Ok(response.bytes().await?.to_vec())
     }
 
@@ -409,5 +441,94 @@ mod tests {
         assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("")), "");
         assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("/")), "");
         assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("foo/bar/")), "/foo/bar");
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_write_and_delete() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        let item = serde_json::json!({
+            "name": "file.txt",
+            "size": 4,
+            "file": { "hashes": { "sha1Hash": "abc" } },
+            "lastModifiedDateTime": "2024-01-01T00:00:00Z"
+        });
+        Mock::given(method("GET"))
+            .and(path("/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(item))
+            .mount(&server)
+            .await;
+        let meta = backend.get_metadata(&PathBuf::from("dir/file.txt")).await?;
+        assert_eq!(meta.path, PathBuf::from("dir/file.txt"));
+        assert_eq!(meta.size, 4);
+        assert_eq!(meta.hash.as_deref(), Some("abc"));
+
+        Mock::given(method("PUT"))
+            .and(path("/drive/root:/dir/file.txt:/content"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        backend.write_file(&PathBuf::from("dir/file.txt"), b"data").await?;
+
+        Mock::given(method("DELETE"))
+            .and(path("/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        backend.delete_file(&PathBuf::from("dir/file.txt")).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_list_directory_propagates_http_error() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/drive/root/children"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+            .mount(&server)
+            .await;
+        let result = backend.list_directory(&PathBuf::from("/")).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("500"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_expired_token_without_refresh_is_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let token = TokenData {
+            access_token: "expired".to_string(),
+            refresh_token: None,
+            expiry: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        };
+        save_token(&token_path, &token)?;
+        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let backend = OneDriveBackend::new(token, auth_client, Some(token_path));
+        let result = backend.list_directory(&PathBuf::from("/")).await;
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no refresh token"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_and_load_token_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested").join("token.json");
+        let token = TokenData {
+            access_token: "access".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            expiry: Some(chrono::Utc::now()),
+        };
+        save_token(&path, &token)?;
+        let loaded = load_token(&path)?;
+        assert_eq!(loaded.access_token, "access");
+        assert_eq!(loaded.refresh_token.as_deref(), Some("refresh"));
+        assert!(loaded.expiry.is_some());
+        Ok(())
     }
 }

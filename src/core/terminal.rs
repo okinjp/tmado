@@ -92,9 +92,21 @@ impl TerminalSession {
         }
         Ok(())
     }
+}
 
-    pub fn is_alive(&mut self) -> bool {
-        self.check_exit().is_none()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_resize_updates_parser_size() -> Result<()> {
+        let dir = tempdir()?;
+        let session = TerminalSession::new("exec sleep 1", dir.path(), 5, 20)?;
+        assert_eq!(session.parser.lock().unwrap().screen().size(), (5, 20));
+        session.resize(12, 40)?;
+        assert_eq!(session.parser.lock().unwrap().screen().size(), (12, 40));
+        Ok(())
     }
 }
 

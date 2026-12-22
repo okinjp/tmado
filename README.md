@@ -1,15 +1,20 @@
 # DD4X File Manager
 
-DD4Xは、Rustで書かれた高性能かつモジュール式のファイルマネージャーです。ローカルストレージとOneDriveのサポート、メタデータキャッシュによる重複ファイル検出、そしてモダンなTUI（Terminal UI）を特徴としています。
+DD4Xは、Rustで書かれた高性能かつモジュール式のファイルマネージャーです。ローカルストレージとOneDriveのサポート、メタデータキャッシュによる重複ファイル検出、画像・テキスト・アーカイブのリッチなプレビュー、そしてモダンなTUI（Terminal UI）を特徴としています。
 
 ## 主な機能
 
 - **マルチバックエンド対応**: ローカルディスクとOneDriveをシームレスに操作可能。
 - **重複ファイル検出**: ファイルサイズによるグルーピングとBLAKE3ハッシュを用いた高速検索。
 - **メタデータキャッシュ**: SQLiteベースのキャッシュにより、2回目以降の重複検索を高速化。
-- **モダンなTUI**: `ratatui`を使用した、マウス操作にも対応したインタラクティブなインターフェース。
-- **高速プレビュー**: ファイルのテキスト内容を瞬時にプレビュー。
-- **拡張性**: モジュール式のバックエンド構成。将来的にGUIラッパー用のJSON-RPCサポートを予定。
+- **並列タスク**: 重複検索・キーワード検索の同時実行、上限キュー、タスク単位キャンセル、履歴。
+- **リッチプレビュー**:
+  - 画像: Sixel / Kitty graphics / iTerm2 / Halfblocks フォールバック、ズーム・パン・スケールモード・背景切替・スライドショー
+  - テキスト: シンタックスハイライト
+  - アーカイブ: zip / tar / tar.gz の内容一覧
+- **モダンなTUI**: `ratatui` によるコンポーネント分割されたインターフェース。マウス操作、ガイドオーバーレイ、ホットリロード対応。
+- **ローカル JSON-RPC**: `127.0.0.1:5000` で改行区切り JSON の JSON-RPC サーバーを提供。
+- **OneDrive 認証**: CLI からデバイスフロー認証を実行可能。
 
 ## インストール
 
@@ -17,6 +22,7 @@ DD4Xは、Rustで書かれた高性能かつモジュール式のファイルマ
 
 - Rust (最新のstable)
 - SQLite3 開発用ヘッダー (bundled機能を使用しない場合)
+- アーカイブプレビュー・通知機能は通常のクレートビルドで導入される
 
 ### ビルド
 
@@ -29,19 +35,32 @@ cargo build --release
 ## 使い方
 
 TUIを起動する:
+
 ```bash
 cargo run
 ```
 
+### OneDrive 認証
+
+OneDrive を `od://` で利用する前に、デバイスフローで認証してトークンを保存します。
+
+```bash
+cargo run -- --onedrive-auth
+# またはインストール後:
+dd4x --onedrive-auth
+```
+
+`dd4x.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `~/.cache/dd4x/onedrive_token.json` に保存されます。
+
 ### キー操作
 
 #### エクスプローラー画面
-- **矢印キー / j, k**: ファイルリストの移動。
-- **Enter / l / 右矢印**: ディレクトリを開く / ファイルを開く。
-- **Backspace / h / 左矢印**: 親ディレクトリへ移動。
+- **矢印キー**: ファイルリストの移動。
+- **Enter / 右矢印**: ディレクトリを開く / ファイルを開く（アーカイブはプレビューへ移動）。
+- **Backspace / 左矢印**: 親ディレクトリへ移動。
 - **Space**: ファイルを選択（マーク）。
 - **Tab**: フォーカスの切り替え（リスト ↔ プレビュー）。
-- **s**: ファイル内容の検索（文字入力モードへ）。
+- **s**: ファイル内容の検索。
 - **d**: 現在のディレクトリで重複ファイル検索を開始。
 - **e**: 外部エディタで開く。
 - **a**: アクションメニューを表示。
@@ -50,14 +69,31 @@ cargo run
 - **r**: 最後の検索結果にジャンプ。
 - **x**: 選択（マーク）したファイルを削除。
 - **n / z / D**: 名前順 / サイズ順 / 日付順でソート。
-- **?**: ヘルプの表示。
+- **h / ?**: ガイドの表示切替。
 - **q**: 終了。
 
-#### 重複検索画面
-- **Esc**: エクスプローラーモードに戻る。
-- **A**: グループ内のすべてのファイルを選択。
-- **I**: グループ内の選択を反転。
-- **N / O**: スマート選択（新しい方を残す / 古い方を残す）。
+#### プレビュー画面
+- **矢印キー**: テキストスクロール / 画像パン。
+- **+ / = / z / x / -**: 画像のズームイン・ズームアウト。
+- **m**: 画像スケールモード切替（FitAll / FitWidth / FitHeight / ActualSize）。
+- **b**: 画像背景切替（Checkerboard / Gray / None）。
+- **n / p**: 次の画像 / 前の画像。
+- **s**: スライドショー開始・停止。
+- **e**: 編集 / ターミナルを開く。
+- **h / ?**: ガイド表示。
+- **Tab / Esc**: エクスプローラーへ戻る。
+
+#### タスク画面
+- **Up / Down**: 選択。
+- **x / c**: 選択中タスクをキャンセル。
+- **Enter / 右矢印**: 結果へジャンプ / 実行中ターミナルを開く。
+- **Esc**: 戻る。
+- **Ctrl-C**: タスク画面では選択中タスク、それ以外では最新の実行中タスクをキャンセル。
+
+#### マウス操作
+- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く。
+- **右クリック**: ファイル上でアクションメニューを表示。
+- **ホイール**: リスト移動 / プレビューのスクロール・パン。
 
 ## 設定
 
@@ -67,20 +103,31 @@ DD4Xは以下の優先順位で設定ファイルを参照します。
 2. カレントディレクトリの `dd4x.toml`
 3. ユーザーワイド設定: `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）
 
-ユーザーワイド設定は、共通のテーマやタスク並列度などを複数プロジェクトで共有するために利用できます。
-
 ### 設定例 (`dd4x.toml`)
 
 ```toml
+theme_color = "Yellow"
+confirm_quit = true
+reverse_scroll = false
+preview_debounce_ms = 50
+show_hidden = false
+show_dotdot = true
+show_current = true
+duplicate_preview = true
+image_scale_mode = "FitAll"
+image_background = "Checkerboard"
+
 [storage.local]
 default_path = "/home/user/Documents"
 
 [storage.onedrive]
 client_id = "your-microsoft-client-id"
 tenant_id = "common"
+redirect_uri = "http://localhost:8080"
 
-[cache]
-path = "~/.cache/dd4x/metadata.db"
+[preview]
+max_size = 1048576
+protocol = "auto"
 
 [tasks]
 max_concurrent = 2
@@ -89,11 +136,21 @@ history_limit = 100
 deduplicate = true
 ```
 
+### プレビュー設定
+
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `preview.max_size` | `1048576` | テキストプレビュー対象の最大ファイルサイズ（バイト） |
+| `preview.protocol` | `"auto"` | 画像プロトコル。`auto` / `halfblocks` / `sixel` / `kitty` / `iterm2` |
+| `preview_debounce_ms` | `50` | 連続選択時のプレビュー読み込み遅延（ミリ秒） |
+| `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード |
+| `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
+
 ### タスク設定
 
 | キー | 既定値 | 説明 |
 |---|---:|---|
-| `tasks.max_concurrent` | `2` | 重複検索・キーワード検索の同時実行数上限 |
+| `tasks.max_concurrent` | `2` | 重複検索・キーワード検索・一括アクションの同時実行数上限 |
 | `tasks.max_terminals` | `4` | ターミナル/エディタ/アクションの同時実行数上限 |
 | `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
 | `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
@@ -108,8 +165,8 @@ cargo test
 
 ### アーキテクチャ
 
-本プロジェクトはモジュール化された構造を採用しています：
-- `src/core`: ストレージトレイト、ローカル/OneDriveバックエンド、重複検出エンジン。
-- `src/tui`: ターミナルUIの実装。
-- `src/rpc`: JSON-RPCインターフェース (開発中)。
-- `GEMINI.md`: 詳細な設計指針およびアーキテクチャの規約。
+- `src/core`: ストレージトレイト、Local / OneDrive / rclone バックエンド、重複検出、検索、アクション、アーカイブ、キャッシュ、設定、ターミナル。
+- `src/tui`: TUI状態 (`app.rs`)、コンポーネント (`components/`)、イベント/ホットリロード (`events.rs`, `handler.rs`)、並列タスク (`tasks.rs`)。
+- `src/rpc`: JSON-RPC インターフェース（`ping`, `get_version`, `list_directory`, `get_metadata`, `read_file`）。
+- `GEMINI.md`: 開発者向けの設計・実装メモ。
+- `tests/fixtures/visual/`: 画像プレビュー検証用フィクスチャ（出典・ライセンスは同ディレクトリの README を参照）。

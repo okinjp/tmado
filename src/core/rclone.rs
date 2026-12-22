@@ -92,6 +92,22 @@ impl StorageBackend for RcloneBackend {
         }
     }
 
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
+        let offset_str = offset.to_string();
+        let count_str = length.to_string();
+        let output = Command::new("rclone")
+            .args(["cat", "--offset", &offset_str, "--count", &count_str, &full_path])
+            .output()
+            .await?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr);
+            Err(anyhow!("rclone cat range failed: {}", err))
+        }
+    }
+
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
         let mut child = Command::new("rclone")
