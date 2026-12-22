@@ -1,7 +1,7 @@
 use ratatui::{
     widgets::{Block, Borders, Paragraph, Clear},
     layout::{Rect, Layout, Direction, Constraint},
-    style::{Color, Style, Stylize},
+    style::{Color, Style},
     Frame,
 };
 use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};

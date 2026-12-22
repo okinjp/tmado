@@ -28,7 +28,7 @@ impl Component for GuideOverlayComponent {
         let guide_text = match app.view_mode {
             ViewMode::Explorer => {
                 if app.focus == Focus::Preview {
-                    if app.preview_image.is_some() {
+                    if app.has_image_preview() {
                         "\n [ Image Preview Mode ]\n\n +/- or z/x : Zoom In/Out\n Arrow Keys : Pan Image\n n / p      : Next / Prev Image\n s          : Toggle Slideshow\n Tab        : Back to Explorer\n Esc        : Back to Explorer\n h          : Close this guide"
                     } else {
                         "\n [ Text Preview Mode ]\n\n Arrow Keys : Scroll Text\n e          : Edit File\n Tab        : Back to Explorer\n Esc        : Back to Explorer\n h          : Close this guide"

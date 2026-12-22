@@ -23,6 +23,10 @@ struct Args {
     /// Path to output debug logs (only works in debug builds)
     #[arg(long)]
     debug_log: Option<PathBuf>,
+
+    /// Authenticate with OneDrive using the device flow and save the token
+    #[arg(long)]
+    onedrive_auth: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -44,6 +48,20 @@ async fn main() -> anyhow::Result<()> {
         log::debug!("Logger initialized");
     }
 
+    if args.onedrive_auth {
+        let config = core::config::Config::load(args.config.clone());
+        let auth_client = core::onedrive::auth::create_client(
+            &config.storage.onedrive.client_id,
+            &config.storage.onedrive.tenant_id,
+            &config.storage.onedrive.redirect_uri,
+        );
+        let token = core::onedrive::auth::authenticate_device_flow(&auth_client).await?;
+        let token_path = core::onedrive::default_token_path();
+        core::onedrive::save_token(&token_path, &token)?;
+        println!("OneDrive authentication succeeded. Token saved to {}", token_path.display());
+        return Ok(());
+    }
+
     // Start RPC server in background
     tokio::spawn(async {
         if let Err(e) = rpc::start_server("127.0.0.1", 5000).await {
@@ -58,4 +76,17 @@ async fn main() -> anyhow::Result<()> {
     }
     
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn test_parse_onedrive_auth_flag() {
+        let args = Args::try_parse_from(["dd4x", "--onedrive-auth"]).unwrap();
+        assert!(args.onedrive_auth);
+        assert_eq!(args.path, PathBuf::from("."));
+    }
 }

@@ -1,23 +1,57 @@
 # Sample Configuration for DD4X
 
-[general]
-# Theme options: "dark" or "light"
-theme = "dark"
-
-[cache]
-# Path to the SQLite cache database
-path = "dd4x_cache.db"
+# Accent color used by the TUI: "Yellow", "Blue", "Green", "Cyan"
+theme_color = "Yellow"
+# Confirm before quitting when not on the initial screen
+confirm_quit = true
+# Reverse mouse wheel scroll direction
+reverse_scroll = false
+# Debounce delay before loading previews (milliseconds)
+preview_debounce_ms = 50
+# Show hidden files / ".." / "." entries in the file list
+show_hidden = false
+show_dotdot = true
+show_current = true
+# Show file preview in the duplicates view
+duplicate_preview = true
+# Initial image scale mode: "FitAll", "FitWidth", "FitHeight", "ActualSize"
+image_scale_mode = "FitAll"
+# Image background: "None", "Gray", "Checkerboard"
+image_background = "Checkerboard"
+# External editor command (defaults to $EDITOR or vim)
+# editor_command = "vim"
 
 [storage.local]
-# Root directory for local explorer
-root = "."
+# Starting directory for local explorer
+default_path = "."
 
 [storage.onedrive]
-# Your Azure AD Application Client ID
+# Azure AD Application Client ID / tenant
 client_id = "00000000-0000-0000-0000-000000000000"
-# Scopes required for file access
-scopes = ["Files.Read", "Files.ReadWrite", "User.Read"]
+tenant_id = "common"
+redirect_uri = "http://localhost:8080"
 
 [preview]
-# Maximum file size (in bytes) to attempt text preview
-max_size = 1048576 # 1MB
+# Maximum file size (in bytes) to attempt text preview (1MB)
+max_size = 1048576
+# Image protocol: "auto", "halfblocks", "sixel", "kitty", "iterm2"
+protocol = "auto"
+
+[tasks]
+# Maximum number of concurrent background scan/search/bulk-action tasks
+max_concurrent = 2
+# Maximum number of concurrent terminal/editor/action tasks
+max_terminals = 4
+# Number of finished tasks kept in the task history
+history_limit = 100
+# Prevent starting the same duplicate/search scan while it is already active
+deduplicate = true
+
+# Actions (examples; omit to use the built-in defaults)
+# [[actions]]
+# name = "Copy (cp)"
+# command = "cp -r {0} {1:destination}"
+# shortcut = "c"
+# confirm = true
+# bulk = true
+# separator = " "

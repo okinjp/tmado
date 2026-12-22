@@ -4,20 +4,37 @@ use ratatui::{
     style::{Color, Style, Stylize},
 };
 use crossterm::event::{MouseEvent, MouseEventKind, MouseButton};
-use std::{path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}, time::{Instant, Duration}};
+use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap}, time::{Instant, Duration}};
 use anyhow::Result;
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
-use syntect::highlighting::ThemeSet;
-use ratatui_image::picker::Picker;
+use syntect::util::LinesWithEndings;
+use ratatui_image::picker::{Picker, ProtocolType};
 use sysinfo::System;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{
-    StorageBackend, local::LocalBackend, FileMetadata, ProgressUpdate, 
+    StorageBackend, local::LocalBackend, FileMetadata,
     DuplicateDetector, SearchEngine, TaskData, ActionRunner, 
     config::{Config, ActionConfig, ImageScaleMode, ImageBackground}, 
     terminal::TerminalSession
 };
+use crate::tui::tasks::{
+    spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskId, TaskKind,
+    TaskManager, TaskProgress, TaskStatus, TaskUpdate
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewRenderKey {
+    generation: u64,
+    width: u16,
+    height: u16,
+    zoom_bits: u32,
+    pan_x: i32,
+    pan_y: i32,
+    scale_mode: u8,
+}
 
 pub struct App {
     pub current_dir: PathBuf,
@@ -29,22 +46,19 @@ pub struct App {
     pub action_menu_state: ListState,
     pub backend: Arc<dyn StorageBackend>,
     pub preview_content: String,
+    pub preview_lines: Vec<ratatui::text::Line<'static>>,
+    pub preview_protocol: Option<&'static str>,
     pub preview_scroll: u16,
     pub duplicate_detector: Arc<DuplicateDetector>,
     pub view_mode: ViewMode,
     pub duplicates: Vec<(String, Vec<PathBuf>)>,
     pub search_results: Vec<PathBuf>,
-    pub is_loading: bool,
     pub sort_by: SortBy,
     pub focus: Focus,
-    pub show_help: bool,
-    pub progress_rx: Option<tokio::sync::mpsc::Receiver<ProgressUpdate>>,
-    pub current_progress: Option<ProgressUpdate>,
     pub input_mode: InputMode,
     pub input_value: String,
     pub error_message: Option<String>,
-    pub cancel_token: Option<CancellationToken>,
-    pub tasks: Vec<TaskRecord>,
+    pub task_manager: TaskManager,
     pub config: Config,
     pub syntax_set: Option<Arc<SyntaxSet>>,
     pub theme_set: Option<Arc<ThemeSet>>,
@@ -59,6 +73,8 @@ pub struct App {
     pub terminals: HashMap<PathBuf, TerminalSession>,
     pub original_image: Option<image::DynamicImage>,
     pub preview_image: Option<ratatui_image::protocol::Protocol>,
+    pub preview_render_key: Option<PreviewRenderKey>,
+    pub preview_generation: u64,
     pub preview_image_dims: (u32, u32),
     pub preview_zoom: f32,
     pub preview_pan: (i32, i32),
@@ -81,24 +97,6 @@ pub struct App {
     pub slideshow_active: bool,
     pub slideshow_interval: Duration,
     pub last_slideshow_tick: Instant,
-}
-
-pub struct TaskRecord {
-    pub id: usize,
-    pub description: String,
-    pub status: TaskStatus,
-    pub data: Option<TaskData>,
-    pub timestamp: chrono::DateTime<chrono::Local>,
-    pub cwd: PathBuf,
-    pub cancel_token: Option<CancellationToken>,
-}
-
-#[derive(PartialEq, Debug, Clone)]
-pub enum TaskStatus {
-    Running,
-    Finished,
-    Cancelled,
-    Error(String),
 }
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -141,12 +139,11 @@ impl App {
         
         let (backend, start_path): (Arc<dyn StorageBackend>, PathBuf) = if path_str.starts_with("od://") {
             let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
-            let token_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"));
+            let token_path = crate::core::onedrive::default_token_path();
             let token_data = if token_path.exists() {
-                let content = std::fs::read_to_string(&token_path)?;
-                serde_json::from_str(&content)?
+                crate::core::onedrive::load_token(&token_path)?
             } else {
-                anyhow::bail!("OneDrive not authenticated. Run authentication first.")
+                anyhow::bail!("OneDrive not authenticated. Run `dd4x --onedrive-auth` first.")
             };
             let auth_client = crate::core::onedrive::auth::create_client(
                 &config.storage.onedrive.client_id,
@@ -177,6 +174,54 @@ impl App {
         sys.refresh_memory();
         let total_memory = sys.total_memory();
 
+        let forced_protocol = Self::parse_preview_protocol(&final_config.preview.protocol);
+        let in_multiplexer = std::env::var("TMUX").is_ok()
+            || std::env::var("TERM")
+                .map(|term| term.starts_with("tmux") || term.starts_with("screen"))
+                .unwrap_or(false);
+        let env_wezterm = std::env::var("WEZTERM_EXECUTABLE").is_ok()
+            || std::env::var("TERM_PROGRAM")
+                .map(|program| program.to_ascii_lowercase().contains("wezterm"))
+                .unwrap_or(false);
+        let detected_version = if forced_protocol.is_none() && !in_multiplexer && !env_wezterm {
+            Self::query_terminal_version(250)
+        } else {
+            None
+        };
+        if let Some(version) = &detected_version {
+            log::debug!("Terminal version response: {}", version);
+        }
+        let detected_wezterm = env_wezterm
+            || detected_version
+                .as_deref()
+                .map(|version| version.to_ascii_lowercase().contains("wezterm"))
+                .unwrap_or(false);
+        let picker = if forced_protocol == Some(ProtocolType::Halfblocks) {
+            Picker::halfblocks()
+        } else {
+            let mut picker = if in_multiplexer {
+                Picker::halfblocks()
+            } else {
+                Picker::from_query_stdio().unwrap_or_else(|_| {
+                    log::warn!("Terminal query failed, falling back to Halfblocks");
+                    Picker::halfblocks()
+                })
+            };
+            if let Some(protocol) = forced_protocol {
+                picker.set_protocol_type(protocol);
+            } else if detected_wezterm {
+                picker.set_protocol_type(ProtocolType::Iterm2);
+            }
+            picker
+        };
+        let preview_protocol = Some(Self::protocol_label(picker.protocol_type()));
+        log::debug!(
+            "Preview picker: protocol={:?}, font_size={:?}",
+            picker.protocol_type(),
+            picker.font_size()
+        );
+        let task_manager = TaskManager::new(&final_config.tasks);
+
         let mut app = Self {
             current_dir: start_path.clone(),
             start_dir: start_path,
@@ -187,29 +232,23 @@ impl App {
             action_menu_state: ListState::default(),
             backend,
             preview_content: String::new(),
+            preview_lines: Vec::new(),
+            preview_protocol,
             preview_scroll: 0,
             duplicate_detector: Arc::new(DuplicateDetector::new(cache)),
             view_mode: ViewMode::Explorer,
             duplicates: Vec::new(),
             search_results: Vec::new(),
-            is_loading: false,
             sort_by: SortBy::Name,
             focus: Focus::Explorer,
-            show_help: false,
-            progress_rx: None,
-            current_progress: None,
             input_mode: InputMode::Normal,
             input_value: String::new(),
             error_message: None,
-            cancel_token: None,
-            tasks: Vec::new(),
+            task_manager,
             config: final_config.clone(),
             syntax_set: None,
             theme_set: None,
-            picker: Picker::from_query_stdio().ok().or_else(|| {
-                log::warn!("Terminal query failed, falling back to Halfblocks");
-                Some(Picker::halfblocks())
-            }),
+            picker: Some(picker),
             waiting_to_quit: false,
             marked_paths: HashSet::new(),
             selected_paths: HashSet::new(),
@@ -220,6 +259,8 @@ impl App {
             terminals: HashMap::new(),
             original_image: None,
             preview_image: None,
+            preview_render_key: None,
+            preview_generation: 0,
             preview_image_dims: (0, 0),
             preview_zoom: 1.0,
             preview_pan: (0, 0),
@@ -258,12 +299,11 @@ impl App {
         
         let (new_backend, new_dir): (Option<Arc<dyn StorageBackend>>, PathBuf) = if path_str.starts_with("od://") {
             let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
-            let token_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"));
+            let token_path = crate::core::onedrive::default_token_path();
             let token_data = if token_path.exists() {
-                let content = std::fs::read_to_string(&token_path)?;
-                serde_json::from_str(&content)?
+                crate::core::onedrive::load_token(&token_path)?
             } else {
-                anyhow::bail!("OneDrive not authenticated. Run authentication first.")
+                anyhow::bail!("OneDrive not authenticated. Run `dd4x --onedrive-auth` first.")
             };
             let auth_client = crate::core::onedrive::auth::create_client(
                 &self.config.storage.onedrive.client_id,
@@ -308,6 +348,111 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn parse_terminal_version_response(bytes: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(bytes);
+        let start = text.find("P>|")? + 3;
+        let rest = &text[start..];
+        let end = rest
+            .find('\x1b')
+            .or_else(|| rest.find('\x07'))
+            .unwrap_or(rest.len());
+        let value = rest[..end].trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn query_terminal_version(timeout_ms: u64) -> Option<String> {
+        use std::io::{IsTerminal, Write};
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return None;
+        }
+        let mut stdout = io::stdout();
+        stdout.write_all(b"\x1b[>0q").ok()?;
+        stdout.flush().ok()?;
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut buffer = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let mut pollfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, timeout.max(1)) };
+            if ready <= 0 {
+                break;
+            }
+            if pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut chunk = [0u8; 128];
+                let read = unsafe {
+                    libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
+                };
+                if read <= 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read as usize]);
+                if buffer.windows(2).any(|window| window == b"\x1b\\") || buffer.len() > 512 {
+                    break;
+                }
+            }
+        }
+        Self::parse_terminal_version_response(&buffer)
+    }
+
+    #[cfg(not(unix))]
+    fn query_terminal_version(_timeout_ms: u64) -> Option<String> {
+        None
+    }
+
+    pub(crate) fn parse_preview_protocol(value: &str) -> Option<ProtocolType> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "halfblocks" => Some(ProtocolType::Halfblocks),
+            "sixel" => Some(ProtocolType::Sixel),
+            "kitty" => Some(ProtocolType::Kitty),
+            "iterm2" | "iterm" => Some(ProtocolType::Iterm2),
+            "auto" | "" => None,
+            other => {
+                log::warn!("Unknown preview protocol '{}'; using auto detection", other);
+                None
+            }
+        }
+    }
+
+    fn protocol_label(protocol: ProtocolType) -> &'static str {
+        match protocol {
+            ProtocolType::Halfblocks => "Halfblocks",
+            ProtocolType::Sixel => "Sixel",
+            ProtocolType::Kitty => "Kitty",
+            ProtocolType::Iterm2 => "iTerm2",
+        }
+    }
+
+    pub fn preview_title(&self) -> String {
+        let mut title = String::from(" Preview");
+        if let Some(protocol) = self.preview_protocol {
+            title.push_str(&format!(" [{}]", protocol));
+        }
+        if self.original_image.is_some() {
+            title.push_str(&format!(" {:.0}%", self.preview_zoom * 100.0));
+        }
+        title.push(' ');
+        title
+    }
+
+    pub fn has_image_preview(&self) -> bool {
+        self.original_image.is_some()
+    }
+
     pub fn ensure_syntax_highlighter(&mut self) {
         if self.syntax_set.is_none() {
             log::debug!("Loading syntax set...");
@@ -316,6 +461,74 @@ impl App {
         if self.theme_set.is_none() {
             log::debug!("Loading theme set...");
             self.theme_set = Some(Arc::new(ThemeSet::load_defaults()));
+        }
+    }
+
+    pub(crate) fn highlight_content(
+        syntax_set: &SyntaxSet,
+        theme_set: &ThemeSet,
+        path: &Path,
+        content: &str,
+    ) -> Vec<ratatui::text::Line<'static>> {
+        let syntax = syntax_set
+            .find_syntax_for_file(path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
+        let theme: &Theme = theme_set
+            .themes
+            .get("base16-ocean.dark")
+            .or_else(|| theme_set.themes.values().next())
+            .expect("syntect default theme set is not empty");
+        let mut highlighter = HighlightLines::new(syntax, theme);
+        let mut lines = Vec::new();
+        for line in LinesWithEndings::from(content) {
+            let ranges = highlighter.highlight_line(line, syntax_set).unwrap_or_default();
+            let mut spans = Vec::new();
+            for (style, text) in ranges {
+                let text = text.trim_end_matches(['\r', '\n']);
+                if text.is_empty() {
+                    continue;
+                }
+                let mut ratatui_style = Style::default().fg(Color::Rgb(
+                    style.foreground.r,
+                    style.foreground.g,
+                    style.foreground.b,
+                ));
+                if style.font_style.contains(FontStyle::BOLD) {
+                    ratatui_style = ratatui_style.add_modifier(ratatui::style::Modifier::BOLD);
+                }
+                if style.font_style.contains(FontStyle::ITALIC) {
+                    ratatui_style = ratatui_style.add_modifier(ratatui::style::Modifier::ITALIC);
+                }
+                if style.font_style.contains(FontStyle::UNDERLINE) {
+                    ratatui_style = ratatui_style.add_modifier(ratatui::style::Modifier::UNDERLINED);
+                }
+                spans.push(ratatui::text::Span::styled(text.to_string(), ratatui_style));
+            }
+            lines.push(ratatui::text::Line::from(spans));
+        }
+        lines
+    }
+
+    pub fn set_text_preview(&mut self, path: &Path, content: String) {
+        self.preview_content = content;
+        self.preview_image = None;
+        self.preview_render_key = None;
+        self.original_image = None;
+        self.preview_lines.clear();
+        // Keep very large text previews responsive.
+        if self.preview_content.len() > 262_144 {
+            return;
+        }
+        self.ensure_syntax_highlighter();
+        if let (Some(syntax_set), Some(theme_set)) = (&self.syntax_set, &self.theme_set) {
+            self.preview_lines = Self::highlight_content(
+                syntax_set,
+                theme_set,
+                path,
+                &self.preview_content,
+            );
         }
     }
 
@@ -345,8 +558,9 @@ impl App {
         let inner = block.inner(area);
         f.render_widget(block, area);
 
-        if self.original_image.is_none() || self.preview_image.is_none() { return; }
-        let orig = self.original_image.as_ref().unwrap();
+        if self.original_image.is_none() || inner.width == 0 || inner.height == 0 {
+            return;
+        }
 
         match self.image_background {
             ImageBackground::Gray => { f.render_widget(Block::default().bg(Color::Rgb(64, 64, 64)), inner); }
@@ -365,46 +579,76 @@ impl App {
             ImageBackground::None => {}
         }
 
-        if let Some(picker) = &mut self.picker {
-            let (iw, ih) = (orig.width() as f32, orig.height() as f32);
-            let fs = picker.font_size();
-            let cell_aspect = if fs.0 > 0 && fs.1 > 0 { fs.0 as f32 / fs.1 as f32 } else { 0.5 };
-            let aspect = iw / ih;
+        let scale_mode = match self.image_scale_mode {
+            ImageScaleMode::FitAll => 0,
+            ImageScaleMode::FitWidth => 1,
+            ImageScaleMode::FitHeight => 2,
+            ImageScaleMode::ActualSize => 3,
+        };
+        let key = PreviewRenderKey {
+            generation: self.preview_generation,
+            width: inner.width,
+            height: inner.height,
+            zoom_bits: self.preview_zoom.to_bits(),
+            pan_x: self.preview_pan.0,
+            pan_y: self.preview_pan.1,
+            scale_mode,
+        };
 
-            let (tw, th) = match self.image_scale_mode {
-                ImageScaleMode::FitAll => {
-                    let v_aspect = (inner.width as f32) / (inner.height as f32 / cell_aspect);
-                    if aspect > v_aspect {
-                        (inner.width as f32, inner.width as f32 / aspect * cell_aspect)
-                    } else {
-                        (inner.height as f32 / cell_aspect * aspect, inner.height as f32)
+        if self.preview_render_key != Some(key) || self.preview_image.is_none() {
+            let result = if let (Some(orig), Some(picker)) =
+                (self.original_image.as_ref(), self.picker.as_mut())
+            {
+                let (iw, ih) = (orig.width() as f32, orig.height() as f32);
+                let fs = picker.font_size();
+                let cell_aspect = if fs.0 > 0 && fs.1 > 0 { fs.0 as f32 / fs.1 as f32 } else { 0.5 };
+                let aspect = iw / ih;
+
+                let (tw, th) = match self.image_scale_mode {
+                    ImageScaleMode::FitAll => {
+                        let v_aspect = (inner.width as f32) / (inner.height as f32 / cell_aspect);
+                        if aspect > v_aspect {
+                            (inner.width as f32, inner.width as f32 / aspect * cell_aspect)
+                        } else {
+                            (inner.height as f32 / cell_aspect * aspect, inner.height as f32)
+                        }
                     }
+                    ImageScaleMode::FitWidth => (inner.width as f32, inner.width as f32 / aspect * cell_aspect),
+                    ImageScaleMode::FitHeight => (inner.height as f32 / cell_aspect * aspect, inner.height as f32),
+                    ImageScaleMode::ActualSize => (iw * cell_aspect, ih),
+                };
+
+                let zoom = self.preview_zoom;
+                let final_tw = tw * zoom;
+                let final_th = th * zoom;
+                let (px, py) = self.preview_pan;
+                let vx = if final_tw <= inner.width as f32 { (final_tw - inner.width as f32) / 2.0 } else { -px as f32 };
+                let vy = if final_th <= inner.height as f32 { (final_th - inner.height as f32) / 2.0 } else { -py as f32 };
+                let rw = iw / final_tw;
+                let rh = ih / final_th;
+
+                let crop_x = (vx * rw).max(0.0) as u32;
+                let crop_y = (vy * rh).max(0.0) as u32;
+                let crop_w = (inner.width as f32 * rw).min(iw - crop_x as f32) as u32;
+                let crop_h = (inner.height as f32 * rh).min(ih - crop_y as f32) as u32;
+
+                if crop_w > 0 && crop_h > 0 {
+                    let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
+                    picker
+                        .new_protocol(cropped, inner, ratatui_image::Resize::Fit(None))
+                        .ok()
+                } else {
+                    None
                 }
-                ImageScaleMode::FitWidth => (inner.width as f32, inner.width as f32 / aspect * cell_aspect),
-                ImageScaleMode::FitHeight => (inner.height as f32 / cell_aspect * aspect, inner.height as f32),
-                ImageScaleMode::ActualSize => (iw * cell_aspect, ih),
+            } else {
+                None
             };
+            self.preview_image = result;
+            self.preview_render_key = Some(key);
+        }
 
-            let zoom = self.preview_zoom;
-            let final_tw = tw * zoom;
-            let final_th = th * zoom;
-            let (px, py) = self.preview_pan;
-            let vx = if final_tw <= inner.width as f32 { (final_tw - inner.width as f32) / 2.0 } else { -px as f32 };
-            let vy = if final_th <= inner.height as f32 { (final_th - inner.height as f32) / 2.0 } else { -py as f32 };
-            let rw = iw / final_tw;
-            let rh = ih / final_th;
-
-            let crop_x = (vx * rw).max(0.0) as u32;
-            let crop_y = (vy * rh).max(0.0) as u32;
-            let crop_w = (inner.width as f32 * rw).min(iw - crop_x as f32) as u32;
-            let crop_h = (inner.height as f32 * rh).min(ih - crop_y as f32) as u32;
-
-            if crop_w > 0 && crop_h > 0 {
-                let cropped = orig.crop_imm(crop_x, crop_y, crop_w, crop_h);
-                if let Ok(new_protocol) = picker.new_protocol(cropped, inner, ratatui_image::Resize::Fit(None)) {
-                    f.render_widget(ratatui_image::Image::new(&new_protocol), inner);
-                }
-            }
+        if let Some(protocol) = &self.preview_image {
+            f.render_widget(ratatui_image::Image::new(protocol), inner);
         }
     }
 
@@ -416,6 +660,14 @@ impl App {
             .map(|e| e.path.clone());
 
         let mut entries = self.backend.list_directory(&self.current_dir).await?;
+        if !self.config.show_hidden {
+            entries.retain(|e| {
+                e.path
+                    .file_name()
+                    .map(|name| !name.to_string_lossy().starts_with('.'))
+                    .unwrap_or(true)
+            });
+        }
         
         let mut extra = Vec::new();
         if self.config.show_dotdot {
@@ -467,54 +719,8 @@ impl App {
         }
     }
 
-    pub fn apply_preview_data(&mut self, path: PathBuf, data: crate::tui::events::PreviewData) {
-        use crate::tui::events::PreviewData;
-        
-        // Only apply if the path is still what we expect (though this is double-checked in mod.rs)
-        self.preview_image = None;
-        self.preview_scroll = 0;
-        match data {
-            PreviewData::Text(content) => {
-                self.preview_content = content;
-            }
-            PreviewData::Binary(data) => {
-                self.preview_content = self.get_hex_dump(&data);
-            }
-            PreviewData::Image(dyn_img) => {
-                let (w, h) = (dyn_img.width(), dyn_img.height());
-                self.original_image = Some(dyn_img.clone());
-                if let Some(picker) = &mut self.picker {
-                    let mut preview_img = dyn_img;
-                    if w > 4000 || h > 4000 { preview_img = preview_img.thumbnail(4000, 4000); }
-                    if let Ok(protocol) = picker.new_protocol(preview_img, Rect::new(0, 0, 1000, 1000), ratatui_image::Resize::Fit(None)) {
-                        self.preview_image = Some(protocol);
-                        self.preview_image_dims = (w, h);
-                        self.preview_zoom = 1.0;
-                        self.preview_pan = (0, 0);
-                        self.image_scale_mode = self.config.image_scale_mode;
-                        self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
-                    }
-                }
-            }
-            PreviewData::Directory(entries) => {
-                let mut content = format!("Directory: {}\n\n", path.display());
-                for sub in entries.iter().take(20) {
-                    let icon = if sub.is_dir { "📁" } else { "📄" };
-                    content.push_str(&format!("{} {}\n", icon, sub.path.file_name().unwrap_or_default().to_string_lossy()));
-                }
-                if entries.len() > 20 { content.push_str("..."); }
-                self.preview_content = content;
-            }
-        }
-    }
-
-    pub async fn update_preview(&mut self) -> Result<()> {
-        // Cancel existing task
-        if let Some(token) = self.preview_token.take() {
-            token.cancel();
-        }
-
-        let selected_path = match self.view_mode {
+    pub fn current_preview_path(&self) -> Option<PathBuf> {
+        match self.view_mode {
             ViewMode::Explorer => {
                 let selected = self.table_state.selected().unwrap_or(0);
                 self.entries.get(selected).map(|e| e.path.clone())
@@ -528,26 +734,142 @@ impl App {
                 if let Some((_, paths)) = self.duplicates.get(group_idx) {
                     let path_idx = self.path_list_state.selected().unwrap_or(0);
                     paths.get(path_idx).cloned()
-                } else { None }
+                } else {
+                    None
+                }
             }
-            ViewMode::Tasks => {
-                let selected = self.list_state.selected().unwrap_or(0);
-                if let Some(task) = self.tasks.iter().rev().nth(selected) {
-                    if let Some(TaskData::Editor(ref p)) = task.data { Some(p.clone()) } else { None }
-                } else { None }
-            }
-        };
+            ViewMode::Tasks => None,
+        }
+    }
 
-        let path = match selected_path {
+    fn task_details_text(&self) -> String {
+        let selected = self.list_state.selected().unwrap_or(0);
+        let Some(task) = self.task_manager.tasks().iter().rev().nth(selected) else {
+            return String::new();
+        };
+        let mut details = format!(
+            "Description: {}\nStatus: {}\nStarted: {}\nCWD: {}\n",
+            task.description,
+            task.status.label(),
+            task.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            task.cwd.display()
+        );
+        if let Some(finished) = task.finished_at {
+            details.push_str(&format!(
+                "Finished: {}\n",
+                finished.format("%Y-%m-%d %H:%M:%S")
+            ));
+        }
+        if let TaskStatus::Failed(error) = &task.status {
+            details.push_str(&format!("Error: {}\n", error));
+        }
+        if let Some(progress) = &task.progress {
+            details.push_str(&format!("Progress: {}\n", progress.message));
+            if progress.total > 0 {
+                details.push_str(&format!(
+                    "  {}/{} ({})\n",
+                    progress.current, progress.total, progress.phase
+                ));
+            }
+        }
+        if let Some(message) = &task.result_message {
+            details.push_str(&format!("Result: {}\n", message));
+        }
+        details.push_str("\nResults Summary:\n");
+        if let Some(data) = &task.result {
+            match data {
+                TaskData::Duplicates(groups) => {
+                    details.push_str(&format!("{} duplicate groups found.\n", groups.len()));
+                    for (h, p) in groups.iter().take(5) {
+                        details.push_str(&format!(
+                            "  - {}...: {} files\n",
+                            &h[..h.len().min(8)],
+                            p.len()
+                        ));
+                    }
+                }
+                TaskData::Search(matches) => {
+                    details.push_str(&format!("{} matches found.\n", matches.len()));
+                    for p in matches.iter().take(10) {
+                        details.push_str(&format!("  - {}\n", p.display()));
+                    }
+                }
+            }
+        }
+        details
+    }
+
+    pub fn apply_preview_data(&mut self, path: PathBuf, data: crate::tui::events::PreviewData) {
+        use crate::tui::events::PreviewData;
+
+        if self.current_preview_path().as_ref() != Some(&path) {
+            return;
+        }
+
+        self.preview_image = None;
+        self.preview_render_key = None;
+        self.preview_lines.clear();
+        self.preview_scroll = 0;
+        match data {
+            PreviewData::Text(content) => {
+                self.set_text_preview(&path, content);
+            }
+            PreviewData::Binary(data) => {
+                self.original_image = None;
+                self.preview_content = self.get_hex_dump(&data);
+            }
+            PreviewData::Image(dyn_img) => {
+                let (w, h) = (dyn_img.width(), dyn_img.height());
+                self.preview_lines.clear();
+                self.original_image = Some(dyn_img);
+                self.preview_image = None;
+                self.preview_render_key = None;
+                self.preview_generation = self.preview_generation.wrapping_add(1);
+                self.preview_image_dims = (w, h);
+                self.preview_zoom = 1.0;
+                self.preview_pan = (0, 0);
+                self.image_scale_mode = self.config.image_scale_mode;
+                self.preview_content = format!("Image: {} ({}x{})", path.display(), w, h);
+            }
+            PreviewData::Directory(entries) => {
+                self.original_image = None;
+                let mut content = format!("Directory: {}\n\n", path.display());
+                for sub in entries.iter().take(20) {
+                    let icon = if sub.is_dir { "📁" } else { "📄" };
+                    content.push_str(&format!("{} {}\n", icon, sub.path.file_name().unwrap_or_default().to_string_lossy()));
+                }
+                if entries.len() > 20 { content.push_str("..."); }
+                self.preview_content = content;
+            }
+        }
+    }
+
+    pub async fn update_preview(&mut self) -> Result<()> {
+        // Cancel existing preview task.
+        if let Some(token) = self.preview_token.take() {
+            token.cancel();
+        }
+        self.preview_image = None;
+        self.preview_render_key = None;
+        self.original_image = None;
+        self.preview_lines.clear();
+        self.preview_scroll = 0;
+
+        if self.view_mode == ViewMode::Tasks {
+            self.active_terminal = None;
+            self.preview_content = self.task_details_text();
+            return Ok(());
+        }
+
+        let path = match self.current_preview_path() {
             Some(p) => p,
             None => {
                 self.preview_content = String::new();
-                self.preview_image = None;
+                self.active_terminal = None;
                 return Ok(());
             }
         };
 
-        // Terminal check (synchronous for now as it's just a focus change)
         if self.terminals.contains_key(&path) {
             self.active_terminal = Some(path.clone());
             self.preview_content = format!("Terminal active for: {}", path.display());
@@ -555,32 +877,28 @@ impl App {
         }
         self.active_terminal = None;
 
-        // Start background load
         let token = CancellationToken::new();
         self.preview_token = Some(token.clone());
         let debounce_ms = self.config.preview_debounce_ms;
-        
+
         let tx = match &self.event_tx {
             Some(tx) => tx.clone(),
-            None => return Ok(()), // No way to report back
+            None => return Ok(()),
         };
 
         let backend = Arc::clone(&self.backend);
         let config = self.config.clone();
         let total_memory = self.total_memory;
-        
-        // Special case for parent/current dir placeholders
+
         let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == path).unwrap_or(false);
         let is_current = self.config.show_current && path == self.current_dir;
-        
+
         tokio::spawn(async move {
             use crate::tui::events::{TuiEvent, BackendEvent, PreviewData};
-            
-            // Debounce: Wait a bit before starting heavy work
+
             if debounce_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
             }
-            
             if token.is_cancelled() { return; }
 
             let data = if is_parent {
@@ -599,7 +917,9 @@ impl App {
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                         if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
                             if let Ok(raw_data) = backend.read_file(&path).await {
-                                let mem_limit = total_memory / 100;
+                                // Decoding large images can be expensive; keep the
+                                // memory budget bounded for UI responsiveness.
+                                let mem_limit = (total_memory / 100).clamp(1_048_576, 64 * 1024 * 1024);
                                 if raw_data.len() as u64 > mem_limit {
                                     PreviewData::Text(format!("Image too large (>{:.1}MB)", raw_data.len() as f64 / 1_048_576.0))
                                 } else {
@@ -614,7 +934,7 @@ impl App {
                                 Ok(content) => PreviewData::Text(content),
                                 Err(e) => PreviewData::Text(format!("Failed to preview archive: {}", e)),
                             }
-                        } else if meta.size < config.preview_max_size {
+                        } else if meta.size < config.effective_preview_max_size() {
                             if let Ok(raw_data) = backend.read_file(&path).await {
                                 if let Ok(text) = String::from_utf8(raw_data.clone()) {
                                     PreviewData::Text(text)
@@ -623,7 +943,7 @@ impl App {
                                 }
                             } else { PreviewData::Text("Failed to read file".to_string()) }
                         } else {
-                            PreviewData::Text(format!("File too large (>{:.1}MB)", config.preview_max_size as f64 / 1_048_576.0))
+                            PreviewData::Text(format!("File too large (>{:.1}MB)", config.effective_preview_max_size() as f64 / 1_048_576.0))
                         }
                     }
                     Err(e) => PreviewData::Text(format!("Failed to get metadata: {}", e)),
@@ -640,12 +960,12 @@ impl App {
 
     pub fn move_selection(&mut self, mut delta: i32) {
         if self.config.reverse_scroll { delta = -delta; }
-        if (self.focus == Focus::Preview || self.focus == Focus::Terminal) && self.preview_image.is_none() {
+        if (self.focus == Focus::Preview || self.focus == Focus::Terminal) && self.original_image.is_none() {
             if delta > 0 { self.preview_scroll = self.preview_scroll.saturating_add(delta as u16); }
             else { self.preview_scroll = self.preview_scroll.saturating_sub(delta.unsigned_abs() as u16); }
             return;
         }
-        if self.focus == Focus::Preview && self.preview_image.is_some() {
+        if self.focus == Focus::Preview && self.original_image.is_some() {
             self.preview_pan.1 += delta * 20; 
             return;
         }
@@ -664,7 +984,7 @@ impl App {
                 } else { (0, 0) }
             },
             ViewMode::Search => (self.list_state.selected().unwrap_or(0), self.search_results.len()),
-            ViewMode::Tasks => (self.list_state.selected().unwrap_or(0), self.tasks.len()),
+            ViewMode::Tasks => (self.list_state.selected().unwrap_or(0), self.task_manager.tasks().len()),
         };
         if max == 0 { return; }
         let next = if delta > 0 { (current + delta as usize).min(max.saturating_sub(1)) } 
@@ -684,11 +1004,11 @@ impl App {
 
     pub fn move_preview_horizontal(&mut self, mut delta: i32) {
         if self.config.reverse_scroll { delta = -delta; }
-        if self.focus == Focus::Preview && self.preview_image.is_some() { self.preview_pan.0 += delta * 20; }
+        if self.focus == Focus::Preview && self.original_image.is_some() { self.preview_pan.0 += delta * 20; }
     }
 
     pub fn zoom_preview(&mut self, delta: f32) {
-        if self.focus == Focus::Preview && self.preview_image.is_some() { self.preview_zoom = (self.preview_zoom + delta).clamp(0.1, 10.0); }
+        if self.focus == Focus::Preview && self.original_image.is_some() { self.preview_zoom = (self.preview_zoom + delta).clamp(0.1, 10.0); }
     }
 
     pub fn cycle_image_scale_mode(&mut self) {
@@ -798,7 +1118,6 @@ impl App {
     }
 
     pub fn toggle_guide_overlay(&mut self) { self.show_guide_overlay = !self.show_guide_overlay; }
-    pub fn toggle_help(&mut self) { self.show_help = !self.show_help; }
 
     pub fn is_image_file(&self, path: &Path) -> bool {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
@@ -870,8 +1189,9 @@ impl App {
 
     pub async fn go_to_parent(&mut self) -> Result<()> {
         if let Some(parent) = self.current_dir.parent() {
-            let parent_abs = std::fs::canonicalize(parent)?;
-            self.current_dir = parent_abs;
+            // Avoid std::fs::canonicalize here: cloud backends use virtual
+            // paths that do not exist on the local filesystem.
+            self.current_dir = parent.to_path_buf();
             self.refresh().await?;
         }
         Ok(())
@@ -937,110 +1257,439 @@ impl App {
     }
 
     pub async fn delete_marked(&mut self) -> Result<()> {
-        for p in self.marked_paths.drain() { let _ = self.backend.delete_file(&p).await; }
-        self.error_message = Some("Marked files deleted".to_string());
+        let mut paths: HashSet<PathBuf> = self.marked_paths.drain().collect();
+        if self.view_mode == ViewMode::Explorer {
+            paths.extend(self.selected_paths.drain());
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let total = paths.len();
+        let mut deleted = HashSet::new();
+        let mut errors = Vec::new();
+        for p in paths {
+            match self.backend.delete_file(&p).await {
+                Ok(()) => { deleted.insert(p); }
+                Err(e) => { errors.push(format!("{}: {}", p.display(), e)); }
+            }
+        }
+        for (_, dup_paths) in &mut self.duplicates {
+            dup_paths.retain(|p| !deleted.contains(p));
+        }
+        self.duplicates.retain(|(_, dup_paths)| dup_paths.len() > 1);
+        if errors.is_empty() {
+            self.error_message = Some(format!("Deleted {} file(s)", deleted.len()));
+        } else {
+            self.error_message = Some(format!(
+                "Deleted {}/{}; failed: {}",
+                deleted.len(),
+                total,
+                errors.join("; ")
+            ));
+        }
+        let _ = self.refresh().await;
         Ok(())
     }
 
     pub fn cancel_task(&mut self) {
-        if let Some(token) = self.cancel_token.take() {
-            token.cancel();
-            self.is_loading = false;
-            if let Some(last) = self.tasks.iter_mut().rev().find(|t| t.status == TaskStatus::Running) { last.status = TaskStatus::Cancelled; }
-            self.error_message = Some("Task cancelled".to_string());
+        self.cancel_latest_running();
+    }
+
+    pub fn cancel_task_by_id(&mut self, id: TaskId) {
+        let Some(task) = self.task_manager.get(id) else { return; };
+        let status = task.status.clone();
+        let kind = task.kind.clone();
+        let description = task.description.clone();
+        match status {
+            TaskStatus::Queued => {
+                self.task_manager.scan_queue.retain(|qid| *qid != id);
+                self.task_manager.terminal_queue.retain(|job| job.id != id);
+                self.task_manager.mark_cancelled(id);
+                self.error_message = Some(format!("Task '{}' cancelled", description));
+                self.pump_tasks();
+            }
+            TaskStatus::Running => match kind {
+                TaskKind::DuplicateSearch { .. }
+                | TaskKind::KeywordSearch { .. }
+                | TaskKind::BulkAction { .. } => {
+                    self.task_manager.mark_cancelling(id);
+                    self.error_message = Some(format!("Cancelling task '{}'", description));
+                }
+                TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+                    if let Some(mut session) = self.terminals.remove(&path) {
+                        let _ = session.kill();
+                    }
+                    if self.active_terminal.as_ref() == Some(&path) {
+                        self.active_terminal = None;
+                        if self.focus == Focus::Terminal {
+                            self.focus = Focus::Explorer;
+                        }
+                    }
+                    self.task_manager.mark_cancelled(id);
+                    self.error_message = Some(format!("Task '{}' cancelled", description));
+                    self.pump_tasks();
+                }
+            },
+            _ => {}
         }
     }
 
     pub fn cancel_task_at(&mut self, index: usize) {
-        let tasks_len = self.tasks.len();
-        if index < tasks_len {
-            let actual_idx = tasks_len - 1 - index;
-            if let Some(task) = self.tasks.get_mut(actual_idx) {
-                if task.status == TaskStatus::Running {
-                    if let Some(token) = task.cancel_token.take() { token.cancel(); }
-                    task.status = TaskStatus::Cancelled;
-                    if let Some(TaskData::Editor(ref p)) = task.data {
-                        self.terminals.remove(p);
-                        if self.active_terminal.as_ref() == Some(p) { self.active_terminal = None; if self.focus == Focus::Terminal { self.focus = Focus::Explorer; } }
-                    }
-                    self.error_message = Some(format!("Task '{}' cancelled", task.description));
-                }
-            }
+        let id = self.task_manager.tasks().iter().rev().nth(index).map(|t| t.id);
+        if let Some(id) = id {
+            self.cancel_task_by_id(id);
         }
     }
 
-    pub async fn run_duplicate_search(&mut self) -> Result<()> {
-        let (tx, rx) = tokio::sync::mpsc::channel(100);
-        let token = CancellationToken::new();
-        self.cancel_token = Some(token.clone());
-        self.progress_rx = Some(rx);
-        self.is_loading = true;
-        let task_id = self.tasks.len();
-        self.tasks.push(TaskRecord { 
-            id: task_id, description: format!("Duplicates in {}", self.current_dir.display()), 
-            status: TaskStatus::Running, data: None, timestamp: chrono::Local::now(), 
-            cwd: self.current_dir.clone(), cancel_token: Some(token.clone()),
-        });
+    pub fn cancel_latest_running(&mut self) {
+        let id = self
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .find(|t| t.status.is_active())
+            .map(|t| t.id);
+        if let Some(id) = id {
+            self.cancel_task_by_id(id);
+        }
+    }
+
+    pub fn pump_tasks(&mut self) -> bool {
+        let scans = self.start_queued_scans();
+        let terminals = self.start_queued_terminals();
+        scans || terminals
+    }
+
+    fn start_queued_scans(&mut self) -> bool {
+        let mut started = false;
+        loop {
+            if self.task_manager.active_count(TaskClass::Scan)
+                >= self.task_manager.max_concurrent()
+            {
+                break;
+            }
+            let Some(id) = self.task_manager.scan_queue.pop_front() else {
+                break;
+            };
+            let is_queued = self
+                .task_manager
+                .get(id)
+                .map(|t| t.status == TaskStatus::Queued)
+                .unwrap_or(false);
+            if !is_queued {
+                continue;
+            }
+            self.launch_scan_task(id);
+            started = true;
+        }
+        started
+    }
+
+    fn start_queued_terminals(&mut self) -> bool {
+        let mut started = false;
+        loop {
+            if self.task_manager.active_count(TaskClass::Terminal)
+                >= self.task_manager.max_terminals()
+            {
+                break;
+            }
+            let Some(job) = self.task_manager.terminal_queue.pop_front() else {
+                break;
+            };
+            let is_queued = self
+                .task_manager
+                .get(job.id)
+                .map(|t| t.status == TaskStatus::Queued)
+                .unwrap_or(false);
+            if !is_queued {
+                continue;
+            }
+            self.launch_terminal_job(job, false);
+            started = true;
+        }
+        started
+    }
+
+    fn launch_scan_task(&mut self, id: TaskId) {
+        let Some(task) = self.task_manager.get(id) else { return; };
+        let kind = task.kind.clone();
+        let cwd = task.cwd.clone();
+        let Some(token) = self.task_manager.cancel_token(id) else { return; };
+        self.task_manager.mark_running(id);
+        let event_tx = self.task_manager.sender();
         let backend = Arc::clone(&self.backend);
         let detector = Arc::clone(&self.duplicate_detector);
-        let root = self.current_dir.clone();
-        tokio::spawn(async move { detector.find_duplicates(backend.as_ref(), &root, Some(tx), token).await });
+        match kind {
+            TaskKind::DuplicateSearch { root } => {
+                spawn_core_task(
+                    id,
+                    token,
+                    event_tx,
+                    move |progress_tx, work_token| async move {
+                        let duplicates = detector
+                            .find_duplicates(backend.as_ref(), &root, Some(progress_tx), work_token)
+                            .await?;
+                        let mut groups: Vec<(String, Vec<PathBuf>)> = duplicates.into_iter().collect();
+                        groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+                        Ok(TaskData::Duplicates(groups))
+                    },
+                );
+            }
+            TaskKind::KeywordSearch { root, query } => {
+                spawn_core_task(
+                    id,
+                    token,
+                    event_tx,
+                    move |progress_tx, work_token| async move {
+                        let results = SearchEngine::search(
+                            backend.as_ref(),
+                            &root,
+                            &query,
+                            Some(progress_tx),
+                            work_token,
+                        )
+                        .await?;
+                        Ok(TaskData::Search(results))
+                    },
+                );
+            }
+            TaskKind::BulkAction { commands, .. } => {
+                let work_token = token.clone();
+                tokio::spawn(async move {
+                    let total = commands.len();
+                    let mut final_update = TaskUpdate::Finished {
+                        message: format!("Completed {} command(s)", total),
+                        data: None,
+                    };
+                    for (i, cmd) in commands.iter().enumerate() {
+                        if work_token.is_cancelled() {
+                            final_update = TaskUpdate::Cancelled;
+                            break;
+                        }
+                        let _ = event_tx.send(TaskEvent {
+                            task_id: id,
+                            update: TaskUpdate::Progress(TaskProgress {
+                                phase: "Executing".to_string(),
+                                current: (i + 1) as u64,
+                                total: total as u64,
+                                message: format!("Executing: {}", cmd),
+                            }),
+                        });
+                        let status = tokio::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(cmd)
+                            .current_dir(&cwd)
+                            .status()
+                            .await;
+                        match status {
+                            Err(error) => {
+                                final_update = TaskUpdate::Failed(format!("Command failed: {}", error));
+                                break;
+                            }
+                            Ok(status) if !status.success() => {
+                                final_update = TaskUpdate::Failed(format!(
+                                    "Command failed ({}): {}",
+                                    status, cmd
+                                ));
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    if work_token.is_cancelled() {
+                        final_update = TaskUpdate::Cancelled;
+                    }
+                    let _ = event_tx.send(TaskEvent {
+                        task_id: id,
+                        update: final_update,
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_scan_task(&mut self, kind: TaskKind, description: String) -> Result<()> {
+        if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
+            self.error_message = Some(format!("Task already running (id {})", existing));
+            return Ok(());
+        }
+        let cwd = self.current_dir.clone();
+        let (id, _) = self.task_manager.add_task(kind, description, cwd);
+        self.task_manager.scan_queue.push_back(id);
+        self.pump_tasks();
         Ok(())
+    }
+
+    pub async fn run_duplicate_search(&mut self) -> Result<()> {
+        let root = self.current_dir.clone();
+        let kind = TaskKind::DuplicateSearch { root: root.clone() };
+        let description = format!("Duplicates in {}", root.display());
+        self.submit_scan_task(kind, description)
     }
 
     pub async fn run_keyword_search(&mut self) -> Result<()> {
-        let (tx, rx) = tokio::sync::mpsc::channel(100);
-        let token = CancellationToken::new();
-        self.cancel_token = Some(token.clone());
-        self.progress_rx = Some(rx);
-        self.is_loading = true;
-        let task_id = self.tasks.len();
         let query = self.input_value.clone();
-        self.tasks.push(TaskRecord { 
-            id: task_id, description: format!("Search '{}' in {}", query, self.current_dir.display()), 
-            status: TaskStatus::Running, data: None, timestamp: chrono::Local::now(), 
-            cwd: self.current_dir.clone(), cancel_token: Some(token.clone()),
-        });
-        let backend = Arc::clone(&self.backend);
         let root = self.current_dir.clone();
-        tokio::spawn(async move { SearchEngine::search(backend.as_ref(), &root, &query, tx, token).await });
-        Ok(())
+        let kind = TaskKind::KeywordSearch {
+            root: root.clone(),
+            query: query.clone(),
+        };
+        let description = format!("Search '{}' in {}", query, root.display());
+        self.submit_scan_task(kind, description)
     }
 
     pub async fn jump_to_last_result(&mut self) {
-        let task_info = self.tasks.iter().rev()
-            .find(|t| t.status == TaskStatus::Finished && t.data.is_some())
-            .map(|t| (t.cwd.clone(), t.data.clone()));
-        if let Some((task_cwd, Some(data))) = task_info {
-            match data {
-                TaskData::Duplicates(d) => { self.duplicates = d; self.view_mode = ViewMode::Duplicates; self.focus = Focus::DuplicateGroups; },
-                TaskData::Search(s) => { self.search_results = s; self.view_mode = ViewMode::Search; self.focus = Focus::Explorer; },
-                TaskData::Editor(p) => { self.current_dir = task_cwd; let _ = self.refresh().await; self.active_terminal = Some(p); self.focus = Focus::Terminal; }
+        let task_info = self
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .find(|t| t.status == TaskStatus::Finished && t.result.is_some())
+            .map(|t| (t.kind.clone(), t.result.clone()));
+        if let Some((kind, Some(data))) = task_info {
+            match (kind, data) {
+                (TaskKind::DuplicateSearch { .. }, TaskData::Duplicates(d)) => {
+                    self.duplicates = d;
+                    self.view_mode = ViewMode::Duplicates;
+                    self.focus = Focus::DuplicateGroups;
+                }
+                (TaskKind::KeywordSearch { .. }, TaskData::Search(s)) => {
+                    self.search_results = s;
+                    self.view_mode = ViewMode::Search;
+                    self.focus = Focus::Explorer;
+                }
+                _ => return,
             }
             self.list_state.select(Some(0));
             let _ = self.update_preview().await;
         }
     }
 
-    pub fn start_terminal(&mut self, target_path: PathBuf, command: &str, rows: u16, cols: u16) -> Result<()> {
-        let session = TerminalSession::new(command, &self.current_dir, rows, cols)?;
-        self.terminals.insert(target_path.clone(), session);
-        self.active_terminal = Some(target_path);
-        self.focus = Focus::Terminal;
-        Ok(())
+    pub async fn open_task_at(&mut self, index: usize) {
+        let Some(task) = self.task_manager.tasks().iter().rev().nth(index) else {
+            return;
+        };
+        let kind = task.kind.clone();
+        let status = task.status.clone();
+        let cwd = task.cwd.clone();
+        let result = task.result.clone();
+        match kind {
+            TaskKind::DuplicateSearch { .. } => {
+                if status == TaskStatus::Finished {
+                    if let Some(TaskData::Duplicates(d)) = result {
+                        self.duplicates = d;
+                        self.view_mode = ViewMode::Duplicates;
+                        self.focus = Focus::DuplicateGroups;
+                        self.list_state.select(Some(0));
+                        self.path_list_state.select(Some(0));
+                        let _ = self.update_preview().await;
+                    }
+                } else {
+                    self.error_message = Some("Task is still running".to_string());
+                }
+            }
+            TaskKind::KeywordSearch { .. } => {
+                if status == TaskStatus::Finished {
+                    if let Some(TaskData::Search(s)) = result {
+                        self.search_results = s;
+                        self.view_mode = ViewMode::Search;
+                        self.focus = Focus::Explorer;
+                        self.list_state.select(Some(0));
+                        let _ = self.update_preview().await;
+                    }
+                } else {
+                    self.error_message = Some("Task is still running".to_string());
+                }
+            }
+            TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+                if self.terminals.contains_key(&path) {
+                    self.current_dir = cwd;
+                    self.view_mode = ViewMode::Explorer;
+                    let _ = self.refresh().await;
+                    self.active_terminal = Some(path);
+                    self.focus = Focus::Terminal;
+                } else {
+                    self.error_message = Some("Terminal is no longer running".to_string());
+                }
+            }
+            TaskKind::BulkAction { .. } => {
+                self.error_message = Some("Bulk action has no interactive terminal".to_string());
+            }
+        }
+    }
+
+    fn terminal_dimensions(&self) -> (u16, u16) {
+        let rows = self.preview_area.height.saturating_sub(2);
+        let cols = self.preview_area.width.saturating_sub(2);
+        if rows > 0 && cols > 0 {
+            (rows, cols)
+        } else {
+            (20, 60)
+        }
+    }
+
+    fn start_terminal_task(
+        &mut self,
+        kind: TaskKind,
+        description: String,
+        target_path: PathBuf,
+        command: String,
+        cwd: PathBuf,
+        rows: u16,
+        cols: u16,
+        focus_on_start: bool,
+    ) -> Result<TaskId> {
+        let (id, _) = self.task_manager.add_task(kind, description, cwd.clone());
+        let job = PendingTerminal {
+            id,
+            target_path,
+            command,
+            cwd,
+            rows,
+            cols,
+        };
+        if self.task_manager.active_count(TaskClass::Terminal)
+            < self.task_manager.max_terminals()
+        {
+            self.launch_terminal_job(job, focus_on_start);
+        } else {
+            self.task_manager.terminal_queue.push_back(job);
+            self.error_message = Some(format!(
+                "Terminal queued (max {})",
+                self.task_manager.max_terminals()
+            ));
+        }
+        Ok(id)
+    }
+
+    fn launch_terminal_job(&mut self, job: PendingTerminal, focus_on_start: bool) {
+        match TerminalSession::new(&job.command, &job.cwd, job.rows, job.cols) {
+            Ok(session) => {
+                self.terminals.insert(job.target_path.clone(), session);
+                self.task_manager.mark_running(job.id);
+                if focus_on_start {
+                    self.active_terminal = Some(job.target_path);
+                    self.focus = Focus::Terminal;
+                }
+            }
+            Err(error) => {
+                self.task_manager.apply_event(TaskEvent {
+                    task_id: job.id,
+                    update: TaskUpdate::Failed(error.to_string()),
+                });
+                self.error_message = Some(format!("Failed to start terminal: {}", error));
+            }
+        }
     }
 
     pub fn open_in_editor(&mut self) -> Result<()> {
         let selected = self.table_state.selected().unwrap_or(0);
         if let Some(entry) = self.entries.get(selected) {
             let target_path = entry.path.clone();
-            
-            // Preview area inner size
-            let rows = self.preview_area.height.saturating_sub(2);
-            let cols = self.preview_area.width.saturating_sub(2);
+            let (rows, cols) = self.terminal_dimensions();
 
-            if let Some(session) = self.terminals.get_mut(&target_path) {
-                let _ = session.resize(rows, cols);
+            if self.terminals.contains_key(&target_path) {
                 self.active_terminal = Some(target_path);
                 self.focus = Focus::Terminal;
                 return Ok(());
@@ -1048,19 +1697,17 @@ impl App {
 
             let is_current = self.config.show_current && target_path == self.current_dir && (selected == 0 || (selected == 1 && self.config.show_dotdot));
             let command = if is_current { std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()) }
-                         else if !entry.is_dir { 
+                         else if !entry.is_dir {
                              let editor = self.config.editor_command.clone().or_else(|| std::env::var("EDITOR").ok()).unwrap_or_else(|| "vim".to_string());
                              format!("{} \"{}\"", editor, target_path.to_string_lossy())
                          } else { return Ok(()); };
-            
-            self.start_terminal(target_path.clone(), &command, rows, cols)?;
-            let task_id = self.tasks.len();
-            let token = CancellationToken::new();
-            self.tasks.push(TaskRecord {
-                id: task_id, description: format!("Terminal: {}", command), status: TaskStatus::Running,
-                data: Some(TaskData::Editor(target_path)), timestamp: chrono::Local::now(),
-                cwd: self.current_dir.clone(), cancel_token: Some(token),
-            });
+            let description = format!("Terminal: {}", command);
+            let kind = TaskKind::Terminal {
+                path: target_path.clone(),
+                command: command.clone(),
+            };
+            let cwd = self.current_dir.clone();
+            self.start_terminal_task(kind, description, target_path, command, cwd, rows, cols, true)?;
         }
         Ok(())
     }
@@ -1089,72 +1736,125 @@ impl App {
         }
     }
 
-    pub fn execute_pending_action(&mut self) -> Result<()> {
-        if let Some(a) = self.pending_action.take() {
-            let selected: Vec<PathBuf> = if self.selected_paths.is_empty() {
-                self.entries.get(self.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
-            } else { self.selected_paths.iter().cloned().collect() };
-            
-            let commands = ActionRunner::format_command(&a.command, &selected, &self.action_inputs, a.bulk, &a.separator);
-            
-            if commands.is_empty() { return Ok(()); }
+    pub fn execute_action_task(&mut self, action: &ActionConfig, args: &[String]) -> Result<()> {
+        let selected: Vec<PathBuf> = if self.selected_paths.is_empty() {
+            self.entries.get(self.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
+        } else { self.selected_paths.iter().cloned().collect() };
+        let commands = ActionRunner::format_command(&action.command, &selected, args, action.bulk, &action.separator);
+        if commands.is_empty() { return Ok(()); }
 
-            if commands.len() == 1 {
-                // Single command (Bulk mode or 1 file): Run in terminal
-                let cmd_str = &commands[0];
-                let target = self.current_dir.join("__action__");
-                self.start_terminal(target.clone(), cmd_str, 20, 60)?;
-                let task_id = self.tasks.len();
-                let token = CancellationToken::new();
-                self.tasks.push(TaskRecord {
-                    id: task_id, description: format!("Action: {}", a.name), status: TaskStatus::Running,
-                    data: Some(TaskData::Editor(target)), timestamp: chrono::Local::now(),
-                    cwd: self.current_dir.clone(), cancel_token: Some(token),
-                });
-            } else {
-                // Multiple commands (Parallel mode or chunked bulk): Run in background
-                let (tx, rx) = tokio::sync::mpsc::channel(100);
-                self.progress_rx = Some(rx);
-                self.is_loading = true;
-                
-                let task_id = self.tasks.len();
-                let token = CancellationToken::new();
-                self.tasks.push(TaskRecord {
-                    id: task_id, description: format!("Bulk Action: {} ({} cmds)", a.name, commands.len()), 
-                    status: TaskStatus::Running, data: None, timestamp: chrono::Local::now(),
-                    cwd: self.current_dir.clone(), cancel_token: Some(token.clone()),
-                });
-
-                let commands_clone = commands.clone();
-                let cwd = self.current_dir.clone();
-                tokio::spawn(async move {
-                    use std::process::Command;
-                    let total = commands_clone.len();
-                    for (i, cmd) in commands_clone.iter().enumerate() {
-                        if token.is_cancelled() { break; }
-                        let _ = tx.send(ProgressUpdate::Running { 
-                            current: (i + 1) as u64, 
-                            total: total as u64, 
-                            message: format!("Executing: {}", cmd) 
-                        }).await;
-                        
-                        // Execute shell command
-                        let status = if cfg!(target_os = "windows") {
-                            Command::new("cmd").args(["/C", cmd]).current_dir(&cwd).status()
-                        } else {
-                            Command::new("sh").args(["-c", cmd]).current_dir(&cwd).status()
-                        };
-
-                        if let Err(e) = status {
-                            let _ = tx.send(ProgressUpdate::Error(format!("Command failed: {}", e))).await;
-                            return;
-                        }
-                    }
-                    let _ = tx.send(ProgressUpdate::Finished("Completed all commands".to_string(), None)).await;
-                });
+        if commands.len() == 1 {
+            let cmd_str = commands[0].clone();
+            let target = self.current_dir.join(format!("__action_{}", chrono::Local::now().timestamp_micros()));
+            let cwd = self.current_dir.clone();
+            let (rows, cols) = self.terminal_dimensions();
+            let kind = TaskKind::Action {
+                path: target.clone(),
+                name: action.name.clone(),
+                command: cmd_str.clone(),
+            };
+            self.start_terminal_task(kind, format!("Action: {}", action.name), target, cmd_str, cwd, rows, cols, true)?;
+        } else {
+            let count = commands.len();
+            let kind = TaskKind::BulkAction {
+                name: action.name.clone(),
+                commands,
+            };
+            let description = format!("Bulk Action: {} ({} cmds)", action.name, count);
+            let cwd = self.current_dir.clone();
+            if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
+                self.error_message = Some(format!("Task already running (id {})", existing));
+                return Ok(());
             }
+            let (id, _) = self.task_manager.add_task(kind, description, cwd);
+            self.task_manager.scan_queue.push_back(id);
+            self.pump_tasks();
+        }
+        Ok(())
+    }
+
+    pub fn execute_pending_action(&mut self) -> Result<()> {
+        if let Some(action) = self.pending_action.take() {
+            let inputs = self.action_inputs.clone();
+            self.execute_action_task(&action, &inputs)?;
         }
         self.input_mode = InputMode::Normal;
         Ok(())
     }
+
+    pub fn process_task_events(&mut self) -> bool {
+        let events = self.task_manager.process_events();
+        let changed = !events.is_empty();
+        for event in events {
+            if let TaskUpdate::Failed(error) = event.update {
+                self.error_message = Some(error);
+            }
+        }
+        changed
+    }
+
+    pub async fn poll_terminal_tasks(&mut self) -> bool {
+        let running: Vec<(TaskId, PathBuf)> = self
+            .task_manager
+            .tasks()
+            .iter()
+            .filter(|t| t.status == TaskStatus::Running)
+            .filter_map(|t| t.kind.terminal_path().map(|p| (t.id, p.clone())))
+            .collect();
+
+        let mut exited: Vec<(TaskId, PathBuf, bool, u32)> = Vec::new();
+        for (id, path) in running {
+            let status = match self.terminals.get_mut(&path) {
+                Some(session) => match session.check_exit() {
+                    Some((success, code)) => Some((success, code)),
+                    None => continue,
+                },
+                None => Some((false, 1)),
+            };
+            if let Some((success, code)) = status {
+                exited.push((id, path, success, code));
+            }
+        }
+
+        let mut changed = false;
+        for (id, path, success, code) in exited {
+            changed = true;
+            let was_active = self.active_terminal.as_ref() == Some(&path);
+            self.terminals.remove(&path);
+            if was_active {
+                self.active_terminal = None;
+                if self.focus == Focus::Terminal {
+                    self.focus = Focus::Explorer;
+                }
+            }
+            let update = if success {
+                TaskUpdate::Finished {
+                    message: "Terminal exited".to_string(),
+                    data: None,
+                }
+            } else {
+                TaskUpdate::Failed(format!("Terminal exited with code {}", code))
+            };
+            self.task_manager.apply_event(TaskEvent { task_id: id, update });
+            if was_active {
+                let _ = self.refresh().await;
+            }
+        }
+        changed
+    }
+
+    pub async fn tick_tasks(&mut self) -> bool {
+        let mut changed = self.process_task_events();
+        if self.poll_terminal_tasks().await {
+            changed = true;
+        }
+        if self.pump_tasks() {
+            changed = true;
+        }
+        if self.process_task_events() {
+            changed = true;
+        }
+        changed
+    }
+
 }

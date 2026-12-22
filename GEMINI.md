@@ -1,36 +1,165 @@
-# DD4X Project Instructions
+# DD4X Developer Notes
 
-## Architecture
-DD4X is a modular file manager built in Rust.
+DD4X は Rust で実装されたモジュール式ファイルマネージャーです。この文書は外部開発者向けの実装メモです。利用者向けの機能・設定方法は `README.md` を参照してください。
 
-### Core Components
-- **StorageBackend Trait**: Abstract interface for all storage types (Local, OneDrive).
-- **Metadata Cache**: SQLite-based cache for fast duplicate detection.
-- **TUI**: Ratatui-based terminal interface with mouse support.
-- **RPC Layer (Planned)**: JSON-RPC interface for GUI extensions (currently a placeholder).
+## アーキテクチャ
 
-### Modularity Rules
-- All new storage backends must implement the `StorageBackend` trait.
-- Keep UI logic (TUI) separate from storage logic (Core).
-- Use `tokio` for all asynchronous operations.
+Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同期処理には `tokio` を使用します。
 
-#### Implementing a New StorageBackend
-To add a new storage type (e.g., S3, Google Drive):
-1.  **Implement the Trait**: Create a new struct in `src/core/` and implement `StorageBackend`.
-    - `list_directory`: Return file metadata for a given path.
-    - `get_metadata`: Return metadata for a single file/directory.
-    - `calculate_hash`: Provide a unique hash (BLAKE3 for local, or backend-provided hashes like SHA1 for OneDrive).
-    - `read_file`: Return the raw bytes of a file.
-    - `delete_file`: Permanently remove a file.
-2.  **Add Configuration**: Update `src/core/config.rs` to include settings for the new backend.
-3.  **Update Factory**: Ensure the TUI can instantiate the new backend based on the current path or configuration.
+### モジュール構成
 
-### Testing Standards
-- Follow TDD: Write tests before implementation.
-- Target 80%+ coverage using `cargo-tarpaulin`.
-- Mock external APIs (OneDrive) in tests.
+- `src/main.rs`: CLI (`clap`) 引数解析、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動、TUI 起動。
+- `src/core/mod.rs`: `StorageBackend` trait、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
+- `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（`read_range` を含む）。
+- `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ。
+- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`、OAuth2 デバイスフロー、トークン保存/読み込み。
+- `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`）。
+- `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
+- `src/core/search.rs`: `SearchEngine`（キーワード検索）。
+- `src/core/action.rs`: `ActionRunner`（プレースホルダ置換、一括/個別コマンド生成）。
+- `src/core/archive.rs`: zip / tar / tar.gz の内容一覧（`StorageBackend::read_range` を使用）。
+- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、画像スケール/背景設定、設定ファイル探索。
+- `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
+- `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
+- `src/tui/app.rs`: `App` 状態、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
+- `src/tui/components/`: Explorer / Preview / StatusBar / Duplicate / Search / ActionMenu / ActionForm / InputBox / GuideOverlay。
+- `src/tui/tasks.rs`: 並列タスク管理 (`TaskManager`、`TaskKind`、`TaskStatus`、`TaskEvent`、`spawn_core_task`)。
+- `src/tui/events.rs` / `src/tui/handler.rs`: TUI イベント定義、入力スレッド、`notify` によるディレクトリ監視（デバウンス付き）。
+- `src/rpc/mod.rs`: 改行区切り JSON の JSON-RPC 2.0 サーバー。
 
-### Implementation Guidelines
-- Use `blake3` for fast hashing.
-- Ensure all file operations are safe and handle errors gracefully.
-- Support Sixel/iTerm2 for image previews where available (Planned).
+### 設計方針
+
+- ストレージ固有の処理は `src/core/` の `StorageBackend` 実装に閉じ込め、TUI 側にバックエンド固有処理を追加しない。
+- TUI は `TaskManager` のイベントと状態のみを参照する。ワーカーは `StorageBackend` とコア機能を使い、結果を `TaskData` として返す。
+- 非同期処理は `tokio` を使い、UI スレッドを長時間ブロックしない。ブロッキング入力（crossterm のポーリング）は専用スレッドで扱う。
+- エラーは `anyhow::Result` で伝播し、握りつぶさない。ユーザーに影響するエラーはステータスバーやタスク状態に反映する。
+- ファイル走査ではシンボリックリンクによるループを避ける（重複検出・検索では symlink ディレクトリを辿らない）。
+
+### 新しい StorageBackend の追加
+
+1. `src/core/` に構造体を作り `StorageBackend` を実装する:
+   - `list_directory`: ディレクトリ一覧と `FileMetadata` を返す。
+   - `get_metadata`: 1 ファイル/ディレクトリのメタデータを返す。
+   - `calculate_hash`: コンテンツの一意ハッシュを返す（ローカルは BLAKE3、クラウドはバックエンド提供ハッシュを利用可）。
+   - `read_file` / `read_range`: 全内容読み込み・部分読み込み（アーカイブプレビュー等で使用）。
+   - `write_file` / `delete_file`: 書き込み・削除。HTTP や CLI の失敗ステータスは必ずエラーにする。
+2. `src/core/config.rs` に必要な設定を追加する。
+3. TUI のパススキーム解析・ナビゲーション（例: `od://`, `rc://`）とバックエンド生成箇所を更新する。バックエンドは `Send + Sync` であること。
+4. クラウドバックエンドでは並列タスクから共有される前提で、認証トークン更新などの共有状態を競合しないよう保護する。
+5. `wiremock` などで外部 API をモックしテストを追加する。
+
+## 設定
+
+読み込み優先順位（先勝ち）:
+
+1. `--config` で明示指定されたファイル
+2. カレントディレクトリの `dd4x.toml`
+3. ユーザーワイド設定: `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）
+4. デフォルト値
+
+- `serde` の `#[serde(default = "...")]` により部分指定を可能にする。新しいキーには必ずデフォルト値を用意する。
+- `dd4x.toml.sample` にサンプルを追記する。
+- 互換性のため旧トップレベル `preview_max_size` も受け付ける（`[preview] max_size` を推奨）。
+
+### プレビュー設定（既定値）
+
+```toml
+[preview]
+max_size = 1048576   # テキストプレビュー対象の最大サイズ（バイト）
+protocol = "auto"    # "auto", "halfblocks", "sixel", "kitty", "iterm2"
+```
+
+その他の関連設定: `preview_debounce_ms`（既定 50）、`image_scale_mode`（既定 `FitAll`）、`image_background`（既定 `Checkerboard`）、`duplicate_preview`（既定 true）。
+
+### タスク設定（既定値）
+
+```toml
+[tasks]
+max_concurrent = 2   # 重複検索・キーワード検索・一括アクションの同時実行数
+max_terminals = 4    # ターミナル/エディタ/アクションの同時実行数
+history_limit = 100  # 完了タスク履歴の保持数
+deduplicate = true   # 同一スキャンの実行中重複を抑止
+```
+
+## 並列タスク
+
+- `TaskManager` (`src/tui/tasks.rs`) が単調増加の `TaskId`、タスク記録、イベント受信、キューを管理する。
+- タスク状態: `Queued` → `Running` → (`Cancelling` →) `Finished` / `Cancelled` / `Failed(String)`。
+- ワーカーは `spawn_core_task` で起動し、`ProgressUpdate` を `TaskEvent` に変換して単一の unbounded channel へ送る。一括アクションは `TaskKind::BulkAction` として非同期コマンド実行し、進捗・結果を同じイベント系へ流す。
+- 進捗イベントには必ず `TaskId` が付く。結果データは `TaskUpdate::Finished` でのみ運び、進捗と混在させない。
+- 終了イベントは 1 タスクにつき 1 回のみ有効。終了済みタスクへの遅延イベントは無視する。
+- キャンセルはタスク単位。`Queued` は即時キャンセル、スキャン系・一括アクションの `Running` は `Cancelling` にして `CancellationToken` を通知し、ワーカーが `Cancelled` を返す。ターミナル系はセッションを kill して即時キャンセルする。
+- 並列上限超過は FIFO キューで待機し、完了・キャンセル時に `pump_tasks` が次を起動する。
+- ターミナル/アクションは `poll_terminal_tasks` が子プロセス終了を監視し、終了コードに応じて `Finished` / `Failed` に遷移させる。`TerminalSession` は Drop 時・kill 時に子プロセスを終了する。
+- 履歴は `history_limit` 超過時に古い完了タスクから削除する。実行中・待機中タスクは削除しない。
+- TUI 操作:
+  - ステータスバーに実行中/待機中数と最新進捗を表示する。
+  - Tasks 画面 (`t`): `x` / `c` で選択中タスクをキャンセル、`Enter` で結果またはターミナルを開く、`Esc` で戻る。
+  - `Ctrl-C`: Tasks 画面では選択タスク、それ以外では最新の実行中タスクをキャンセルする（ターミナルフォーカス中は子プロセスへ送信）。
+  - `Esc` は画面遷移のみでタスクをキャンセルしない。
+
+## TUI・プレビュー
+
+- `ratatui` + `crossterm`。コンポーネントは `Component` trait を通じて描画・イベント処理を分離する。
+- 端末監視は `notify` によりカレントディレクトリを監視し、300ms デバウンスで `FileChanged` イベントを送る。変更時は一覧をリフレッシュする。
+- プレビュー読み込みはデバウンス付きバックグラウンドタスクで行い、選択変更時は `CancellationToken` で古いタスクをキャンセルする。結果適用時に現在の選択パスと一致するか確認する。
+- 画像プレビュー:
+  - `original_image` を保持し、ズーム・パン・スケールモード・背景を適用してクロップした画像をプロトコル別にエンコードする。
+  - 描画キャッシュ (`PreviewRenderKey`) により、ズーム・パン・サイズ・画像が変わらない場合は再エンコードしない。
+  - 対応プロトコルは Sixel / Kitty graphics / iTerm2 / Halfblocks（`ratatui-image` 経由）。Halfblocks は primitive 実装（`▀` + 前景/背景色）で、chafa 機能は無効。
+  - プレビュータイトルに選択中プロトコルとズーム率を表示する。
+  - 画像サイズはメモリ上限（総メモリの1%、1MB〜64MBにクランプ）で制限する。
+- テキストプレビュー: syntect の `SyntaxSet` / `ThemeSet` を遅延ロードし、行ごとのスタイル付き `Line` を描画する。256KBを超えるテキストはハイライトを省略して応答性を維持する。
+- アーカイブプレビュー: `zip` は EOCD/Central Directory を `read_range` で読み、`tar` / `tar.gz` は先頭部分から一覧を生成する。
+- 画像プレビューの操作: `+`/`-`（および `z`/`x`）でズーム、矢印でパン、`m` でスケールモード、`b` で背景、`n`/`p` で前後画像、`s` でスライドショー。
+- `Picker` は `[preview] protocol` で固定可能。`auto` 時は端末クエリを使用する。tmux/screen では `Picker::halfblocks()` にフォールバックし、クエリタイムアウトによる初回キー入力消費を避ける。
+- WezTerm は Kitty/Sixel を広告するが `ratatui-image` では iTerm2 プロトコルのみ安定動作する。環境変数（`WEZTERM_EXECUTABLE` / `TERM_PROGRAM`）が SSH 越しに失われることがあるため、XTVERSION クエリ（`CSI > 0 q`）の応答に `WezTerm` が含まれる場合も iTerm2 を選択する。選択したプロトコルはデバッグログに出力される。
+- マウス操作: 左クリックで選択・フォーカス切替・ダブルクリックでディレクトリ移動、右クリックでアクションメニュー、ホイールで移動/スクロール/パン。
+
+## テスト・検証
+
+- TDD を基本とし、テストは各モジュール内 `#[cfg(test)] mod tests` に置く。
+- 実行: `cargo test`。
+- ターゲットカバレッジは 80% 以上（`cargo-tarpaulin`）。新機能追加時はテストを追加する。
+- 外部 API（OneDrive）は `wiremock` でモックする。一時ファイルは `tempfile` を使う。
+- 並列タスクは `TaskManager` の単体テストに加え、`App` の並列実行・上限キュー・キャンセル・ターミナル終了を検証する。
+- 画像表示の検証用フィクスチャは `tests/fixtures/visual/` に置く（写真・イラスト・図・文字・生成色パターン）。ライセンスと出典は同ディレクトリの `README.md` に記載し、テストで1MiB未満・デコード可能・Halfblocks描画可能を確認する。
+
+### ヘッドレス環境での視覚的検証
+
+GUI や端末エミュレーターがない環境では、仮想ディスプレイ上で端末を動かしスクリーンショットを取得して検証できる。必要なツールの例: `Xvfb`, `xterm`, `kitty`, `WezTerm`, `imagemagick` (`import`, `convert`), `xdotool`, `tmux`。
+
+- TUI スナップショット: `Xvfb :99 ...` → `xterm`/`kitty`/`wezterm` でビルド済みバイナリを起動 → `DISPLAY=:99 import -window root out.png` でキャプチャする。
+- プロトコル別確認:
+  - Sixel: `xterm -ti vt340`（DA 応答に `4` を含む）
+  - Halfblocks: `xterm -ti vt100`
+  - Kitty: `kitty`（ソフトウェア GL 環境では `LIBGL_ALWAYS_SOFTWARE=1`）
+  - iTerm2: WezTerm（ソフトウェア GL 環境では `LIBGL_ALWAYS_SOFTWARE=1`、`libegl1` が必要）
+- tmux 内では端末クエリが外側端末へ届かず Halfblocks にフォールバックするため、Sixel/Kitty/iTerm2 の確認は tmux を挟まず直接実行する。
+- キー操作は tmux の `send-keys` が安定。スクリーンショットは `tmux capture-pane -p -e` でも取得可能（ANSI 色付き、画像プロトコル本体は不可）。
+
+## RPC
+
+`src/main.rs` から `127.0.0.1:5000` で改行区切り JSON の JSON-RPC 2.0 サーバーを起動する。1リクエスト1行、1レスポンス1行。
+
+実装済みメソッド:
+
+- `ping`: `"pong"` を返す。
+- `get_version`: クレートバージョンを返す。
+- `list_directory` (`params: {"path": "..."}`): ローカルディレクトリのエントリ一覧を返す。
+- `get_metadata` (`params: {"path": "..."}`): ローカルパスのメタデータを返す。
+- `read_file` (`params: {"path": "...", "max_bytes": 1048576}`): UTF-8 テキスト内容を返す。上限超過・バイナリ・ディレクトリはエラー。
+
+## OneDrive 認証
+
+- CLI からデバイスフロー認証を実行できる: `dd4x --onedrive-auth`。
+- トークンは `~/.cache/dd4x/onedrive_token.json` に保存され、`od://` パスを開く際に読み込まれる。
+- 認証には `[storage.onedrive]` の `client_id` / `tenant_id` / `redirect_uri` 設定を使用する。
+
+## 既知の課題
+
+- RPC のストレージ抽象化（現状はローカルパスのみ）と書き込み系メソッド。
+- OneDrive 認証フローの TUI 内導線（現状は CLI `--onedrive-auth` のみ）。
+- カバレッジ 80% 目標への引き上げ。
+- 設定画面の TUI 内 UI（現状は設定ファイル編集のみ）。
+- ホットリロードはカレントディレクトリの非再帰監視。

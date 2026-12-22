@@ -17,8 +17,9 @@ mod components;
 mod utils;
 mod events;
 mod handler;
+mod tasks;
 
-pub use app::{App, Focus, ViewMode, InputMode, TaskStatus};
+pub use app::{App, Focus, ViewMode, InputMode};
 use components::{Component, Message};
 use components::explorer::ExplorerComponent;
 use components::preview::PreviewComponent;
@@ -29,7 +30,6 @@ use components::input_box::InputBoxComponent;
 use components::action_form::ActionFormComponent;
 use components::duplicate::DuplicateComponent;
 use components::search::SearchComponent;
-use crate::core::{ProgressUpdate, TaskData};
 use crate::tui::utils::{centered_rect};
 use crate::tui::events::{TuiEvent, BackendEvent};
 use crate::tui::handler::EventHandler;
@@ -75,6 +75,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
     let _ = event_handler.watch(&app.current_dir);
     let mut last_watched_dir = app.current_dir.clone();
     app.event_tx = Some(event_handler.tx.clone());
+    app.update_preview().await?;
 
     let mut explorer = ExplorerComponent::new();
     let mut preview = PreviewComponent::new();
@@ -182,7 +183,13 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         _ => {
                             if let Event::Key(key) = &event {
                                 if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
-                                    app.cancel_task();
+                                    if app.view_mode == ViewMode::Tasks {
+                                        let selected = app.list_state.selected().unwrap_or(0);
+                                        app.cancel_task_at(selected);
+                                    } else {
+                                        app.cancel_task();
+                                    }
+                                    should_redraw = true;
                                 }
                             }
                         }
@@ -198,9 +205,6 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                                 }
                             }
                         }
-                        BackendEvent::TaskFinished(msg) => {
-                            app.error_message = Some(format!("Task Finished: {}", msg));
-                        }
                         BackendEvent::PreviewLoaded { path, data } => {
                             app.apply_preview_data(path, data);
                         }
@@ -213,8 +217,11 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         should_redraw = true;
                     }
 
-                    // Redraw if loading (for progress bar) or terminal is active (for blink/output)
-                    if app.is_loading || app.active_terminal.is_some() {
+                    // Redraw if tasks are active (for progress bar) or a terminal is active
+                    if app.task_manager.running_count() > 0
+                        || app.task_manager.queued_count() > 0
+                        || app.active_terminal.is_some()
+                    {
                         should_redraw = true;
                     }
                     // Refresh watcher if dir changed
@@ -228,31 +235,8 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             }
         }
         
-        // Terminal Auto-Focus check
-        let mut to_remove = None;
-        if let Some(path) = app.active_terminal.clone() {
-            if let Some(session) = app.terminals.get_mut(&path) {
-                if !session.is_alive() {
-                    to_remove = Some(path);
-                    if let Some(last) = app.tasks.iter_mut().rev().find(|t| matches!(t.data, Some(TaskData::Editor(_)))) {
-                        last.status = TaskStatus::Finished;
-                    }
-                    should_redraw = true;
-                }
-            }
-        }
-        if let Some(path) = to_remove { app.terminals.remove(&path); app.active_terminal = None; if app.focus == Focus::Terminal { app.focus = Focus::Explorer; } should_redraw = true; }
-
-        if let Some(ref mut rx) = app.progress_rx { 
-            while let Ok(update) = rx.try_recv() { 
-                app.current_progress = Some(update.clone()); 
-                should_redraw = true;
-                match update { 
-                    ProgressUpdate::Finished(_, data) => { app.is_loading = false; app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Finished; last.data = data; } } 
-                    ProgressUpdate::Error(e) => { app.is_loading = false; app.error_message = Some(e.clone()); app.cancel_token = None; if let Some(last) = app.tasks.last_mut() { last.status = TaskStatus::Error(e); } } 
-                    _ => {} 
-                } 
-            } 
+        if app.tick_tasks().await {
+            should_redraw = true;
         }
     }
     Ok(())
@@ -291,7 +275,7 @@ fn key_to_bytes(key: event::KeyEvent) -> Option<Vec<u8>> {
                 let mut b = c as u8;
                 if b >= b'a' && b <= b'z' { b -= b'a' - 1; Some(vec![b]) }
                 else { Some(vec![b]) }
-            } else { Some(vec![c as u8]) }
+            } else { Some(c.to_string().into_bytes()) }
         }
         KeyCode::Enter => Some(vec![b'\r']),
         KeyCode::Backspace => Some(vec![127]),
@@ -312,6 +296,7 @@ mod tests {
     use crate::tui::app::{App, Focus};
     use ratatui::layout::Rect;
     use crossterm::event::{MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
+    use crate::tui::tasks::TaskStatus;
 
     #[tokio::test]
     async fn test_app_init() -> Result<()> {
@@ -353,5 +338,319 @@ mod tests {
         assert_eq!(app.focus, Focus::Preview);
         
         Ok(())
+    }
+
+    async fn wait_for_all_tasks(app: &mut App) {
+        for _ in 0..300 {
+            app.tick_tasks().await;
+            let all_done = app
+                .task_manager
+                .tasks()
+                .iter()
+                .all(|t| t.status.is_terminal());
+            if all_done {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("tasks did not finish in time");
+    }
+
+    #[tokio::test]
+    async fn test_parallel_scan_tasks_and_dedup() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("a.txt"), "needle one")?;
+        std::fs::write(dir.path().join("b.txt"), "needle two")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.input_value = "needle one".to_string();
+        app.run_keyword_search().await?;
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Running);
+
+        app.run_keyword_search().await?;
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        assert!(app.error_message.as_deref().unwrap_or("").contains("already"));
+
+        app.error_message = None;
+        app.input_value = "needle two".to_string();
+        app.run_keyword_search().await?;
+        assert_eq!(app.task_manager.tasks().len(), 2);
+        assert_eq!(app.task_manager.running_count(), 2);
+
+        wait_for_all_tasks(&mut app).await;
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
+        assert_eq!(app.task_manager.tasks()[1].status, TaskStatus::Finished);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_scan_task_concurrency_limit_queues() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let config_path = db_dir.path().join("dd4x.toml");
+        std::fs::write(&config_path, "[tasks]\nmax_concurrent = 1\n")?;
+        std::fs::write(dir.path().join("a.txt"), "needle one")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, Some(config_path), false).await?;
+        app.input_value = "needle one".to_string();
+        app.run_keyword_search().await?;
+        app.input_value = "missing".to_string();
+        app.run_keyword_search().await?;
+
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Running);
+        assert_eq!(app.task_manager.tasks()[1].status, TaskStatus::Queued);
+
+        wait_for_all_tasks(&mut app).await;
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
+        assert_eq!(app.task_manager.tasks()[1].status, TaskStatus::Finished);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_terminal_task_lifecycle_and_cancel() -> Result<()> {
+        use crate::tui::tasks::TaskKind;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("a.txt"), "data")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.config.editor_command = Some("sh -c 'exit 0' sh".to_string());
+        app.open_in_editor()?;
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        let id = app.task_manager.tasks()[0].id;
+        let target = match &app.task_manager.tasks()[0].kind {
+            TaskKind::Terminal { path, .. } => path.clone(),
+            other => panic!("unexpected task kind: {:?}", other),
+        };
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Running);
+        assert_eq!(app.focus, Focus::Terminal);
+        let mut finished = false;
+        for _ in 0..300 {
+            app.tick_tasks().await;
+            if app.task_manager.get(id).unwrap().status.is_terminal() {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(finished);
+        assert_eq!(app.task_manager.get(id).unwrap().status, TaskStatus::Finished);
+        assert!(!app.terminals.contains_key(&target));
+
+        // Cancel a long-running terminal task.
+        let target2 = dir.path().join("b.txt");
+        std::fs::write(&target2, "data2")?;
+        app.refresh().await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        if let Some(idx) = app.entries.iter().position(|e| e.path == target2) {
+            app.table_state.select(Some(idx));
+        }
+        app.open_in_editor()?;
+        let running = app
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .find(|t| t.status == TaskStatus::Running)
+            .unwrap()
+            .id;
+        app.cancel_task_by_id(running);
+        assert_eq!(app.task_manager.get(running).unwrap().status, TaskStatus::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delete_marked_deletes_explorer_selection() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let file_path = dir.path().join("remove_me.txt");
+        std::fs::write(&file_path, b"data")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.selected_paths.insert(file_path.clone());
+        app.delete_marked().await?;
+
+        assert!(!file_path.exists());
+        assert!(app.selected_paths.is_empty());
+        assert!(app.error_message.as_deref().unwrap_or("").contains("Deleted 1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mouse_click_selects_file() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("a.txt"), "hello a")?;
+        std::fs::write(dir.path().join("b.txt"), "hello b")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.explorer_area = Rect::new(0, 0, 40, 20);
+        app.preview_area = Rect::new(40, 0, 60, 20);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::empty(),
+        }).await?;
+        assert_eq!(app.table_state.selected(), Some(2));
+        assert_eq!(app.focus, Focus::Explorer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_iterm2_and_halfblocks_image_preview_render() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+        use ratatui_image::picker::ProtocolType;
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let image_path = dir.path().join("a.png");
+        let mut png = image::RgbaImage::new(8, 8);
+        for (x, y, pixel) in png.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x * 30) as u8, (y * 30) as u8, 128, 255]);
+        }
+        png.save(&image_path)?;
+        let dyn_img = image::open(&image_path)?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+
+        // Halfblocks
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_protocol = Some("Halfblocks");
+        app.apply_preview_data(image_path.clone(), PreviewData::Image(dyn_img.clone()));
+        assert!(app.has_image_preview());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|f| {
+            app.render_image_preview(f, Rect::new(0, 0, 60, 20), Block::default().borders(Borders::ALL));
+        })?;
+        let symbols: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(symbols.contains('▀') || symbols.contains('▄'));
+
+        // iTerm2
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        app.picker = Some(picker);
+        app.preview_protocol = Some("iTerm2");
+        app.apply_preview_data(image_path.clone(), PreviewData::Image(dyn_img));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|f| {
+            app.render_image_preview(f, Rect::new(0, 0, 60, 20), Block::default().borders(Borders::ALL));
+        })?;
+        let symbols: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(symbols.contains("\x1b]1337;File=inline=1;"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_zoom_pan_and_scale_controls() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let image_path = dir.path().join("a.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(&image_path)?;
+        let dyn_img = image::open(&image_path)?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.apply_preview_data(image_path, crate::tui::events::PreviewData::Image(dyn_img));
+        app.focus = Focus::Preview;
+        app.zoom_preview(0.1);
+        assert!((app.preview_zoom - 1.1).abs() < 0.001);
+        app.zoom_preview(100.0);
+        assert_eq!(app.preview_zoom, 10.0);
+        app.zoom_preview(-100.0);
+        assert_eq!(app.preview_zoom, 0.1);
+        app.move_preview_horizontal(2);
+        assert_ne!(app.preview_pan.0, 0);
+        let old = app.image_scale_mode;
+        app.cycle_image_scale_mode();
+        assert_ne!(app.image_scale_mode, old);
+        app.cycle_image_background();
+        Ok(())
+    }
+
+    #[test]
+    fn test_syntax_highlighting_produces_styled_lines() {
+        let syntax_set = syntect::parsing::SyntaxSet::load_defaults_newlines();
+        let theme_set = syntect::highlighting::ThemeSet::load_defaults();
+        let lines = App::highlight_content(
+            &syntax_set,
+            &theme_set,
+            std::path::Path::new("main.rs"),
+            "fn main() {}\n",
+        );
+        assert!(!lines.is_empty());
+        assert!(lines.iter().flat_map(|l| l.spans.iter()).any(|s| s.style.fg.is_some()));
+    }
+
+    #[test]
+    fn test_visual_fixture_images_render_with_halfblocks() -> Result<()> {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::StatefulWidget;
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visual");
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let area = Rect::new(0, 0, 60, 20);
+        let mut image_count = 0;
+        for entry in std::fs::read_dir(&fixture_dir)? {
+            let path = entry?.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) { continue; }
+            assert!(std::fs::metadata(&path)?.len() < 1_048_576);
+            let image = image::open(&path)?;
+            let mut protocol = picker.new_resize_protocol(image);
+            let mut buffer = Buffer::empty(area);
+            StatefulWidget::render(ratatui_image::StatefulImage::default(), area, &mut buffer, &mut protocol);
+            let symbols: String = buffer.content().iter().map(|c| c.symbol()).collect();
+            assert!(symbols.contains('▀'), "no Halfblocks output for {:?}", path);
+            image_count += 1;
+        }
+        assert!(image_count >= 9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hidden_files_respect_show_hidden() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join(".hidden"), "secret")?;
+        std::fs::write(dir.path().join("visible.txt"), "public")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        assert!(app.entries.iter().all(|e| e.path.file_name().and_then(|n| n.to_str()) != Some(".hidden")));
+
+        app.config.show_hidden = true;
+        app.refresh().await?;
+        assert!(app.entries.iter().any(|e| e.path.file_name().and_then(|n| n.to_str()) == Some(".hidden")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_protocol_parsing_and_terminal_version() {
+        use ratatui_image::picker::ProtocolType;
+        assert_eq!(App::parse_preview_protocol("auto"), None);
+        assert_eq!(App::parse_preview_protocol("halfblocks"), Some(ProtocolType::Halfblocks));
+        assert_eq!(App::parse_preview_protocol("sixel"), Some(ProtocolType::Sixel));
+        assert_eq!(App::parse_preview_protocol("kitty"), Some(ProtocolType::Kitty));
+        assert_eq!(App::parse_preview_protocol("iterm2"), Some(ProtocolType::Iterm2));
+        assert_eq!(App::parse_preview_protocol("unknown"), None);
+        let response = b"\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\";
+        assert_eq!(
+            App::parse_terminal_version_response(response).as_deref(),
+            Some("WezTerm 20240203-110809-5046fc22")
+        );
+        assert_eq!(App::parse_terminal_version_response(b"noise"), None);
+        assert!(App::query_terminal_version(10).is_none());
     }
 }

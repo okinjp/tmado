@@ -22,15 +22,12 @@ pub use action::ActionRunner;
 pub enum TaskData {
     Duplicates(Vec<(String, Vec<PathBuf>)>),
     Search(Vec<PathBuf>),
-    Editor(PathBuf),
 }
 
 #[derive(Debug, Clone)]
 pub enum ProgressUpdate {
     Started(String),
     Running { current: u64, total: u64, message: String },
-    Finished(String, Option<TaskData>),
-    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -73,4 +70,24 @@ pub async fn copy_between_backends(
     let data = src_backend.read_file(src_path).await?;
     dest_backend.write_file(dest_path, &data).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::local::LocalBackend;
+    use tempfile::tempdir;
+    use tokio::fs;
+
+    #[tokio::test]
+    async fn test_copy_between_backends() -> Result<()> {
+        let dir = tempdir()?;
+        let source = dir.path().join("source.txt");
+        let dest = dir.path().join("dest.txt");
+        fs::write(&source, b"copy data").await?;
+        let backend = LocalBackend;
+        copy_between_backends(&backend, &source, &backend, &dest).await?;
+        assert_eq!(fs::read(&dest).await?, b"copy data");
+        Ok(())
+    }
 }

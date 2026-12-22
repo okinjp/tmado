@@ -1,5 +1,4 @@
 use ratatui::layout::{Rect, Layout, Direction, Constraint};
-use ratatui::style::Color;
 
 pub fn format_size(size: u64) -> String {
     if size < 1024 { format!("{} B", size) }
@@ -26,12 +25,4 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
-}
-
-pub fn map_color(color: vt100::Color) -> Option<Color> {
-    match color {
-        vt100::Color::Default => None,
-        vt100::Color::Idx(i) => Some(Color::Indexed(i)),
-        vt100::Color::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
-    }
 }

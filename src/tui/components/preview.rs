@@ -21,7 +21,7 @@ impl Component for PreviewComponent {
     fn draw(&mut self, f: &mut Frame, area: Rect, app: &mut App) {
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" Preview ")
+            .title(app.preview_title())
             .border_style(if app.focus == Focus::Preview || app.focus == Focus::Terminal {
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow)
             } else {
@@ -31,22 +31,32 @@ impl Component for PreviewComponent {
         let inner_area = block.inner(area);
         
         // Priority 1: Active Terminal (for editing/shell)
-        if let Some(path) = &app.active_terminal {
-            if let Some(session) = app.terminals.get(path) {
+        if let Some(path) = app.active_terminal.clone() {
+            if let Some(session) = app.terminals.get_mut(&path) {
                 f.render_widget(block, area);
+                let rows = inner_area.height.max(1);
+                let cols = inner_area.width.max(1);
+                let current_size = {
+                    let parser = session.parser.lock().unwrap();
+                    parser.screen().size()
+                };
+                if current_size != (rows, cols) {
+                    let _ = session.resize(rows, cols);
+                }
                 let parser = session.parser.lock().unwrap();
                 let screen = parser.screen();
+                let visible_rows = rows.min(screen.size().0);
+                let visible_cols = cols.min(screen.size().1);
                 
                 let mut lines = Vec::new();
-                for y in 0..inner_area.height {
+                for y in 0..visible_rows {
                     let mut spans = Vec::new();
-                    for x in 0..inner_area.width {
+                    for x in 0..visible_cols {
                         let cell = screen.cell(y, x);
                         if let Some(cell) = cell {
                             let mut style = ratatui::style::Style::default();
                             let (fg, bg) = (cell.fgcolor(), cell.bgcolor());
                             
-                            // Map VT100 colors to Ratatui colors
                             let map_color = |c: vt100::Color| -> Option<ratatui::style::Color> {
                                 match c {
                                     vt100::Color::Default => None,
@@ -69,53 +79,42 @@ impl Component for PreviewComponent {
                     lines.push(ratatui::text::Line::from(spans));
                 }
                 f.render_widget(Paragraph::new(lines), inner_area);
+                if inner_area.width > 0 && inner_area.height > 0 {
+                    let cursor = screen.cursor_position();
+                    let cx = inner_area.x.saturating_add(cursor.1.min(inner_area.width.saturating_sub(1)));
+                    let cy = inner_area.y.saturating_add(cursor.0.min(inner_area.height.saturating_sub(1)));
+                    f.set_cursor_position((cx, cy));
+                }
                 return;
             }
         }
 
         // Priority 2: Image Preview
-        if app.preview_image.is_some() {
+        if app.has_image_preview() {
             app.render_image_preview(f, area, block);
         } else {
             f.render_widget(block, area);
             // Priority 3: Text Fallback
-            let pb = Block::default().borders(Borders::NONE);
-            match app.view_mode {
-                ViewMode::Explorer => {
-                    f.render_widget(
-                        Paragraph::new(app.preview_content.as_str())
-                            .block(pb)
-                            .scroll((app.preview_scroll, 0))
-                            .wrap(ratatui::widgets::Wrap { trim: false }), 
-                        inner_area
-                    );
-                }
-                ViewMode::Duplicates => {
-                    f.render_widget(
-                        Paragraph::new(app.preview_content.as_str())
-                            .block(pb)
-                            .scroll((app.preview_scroll, 0))
-                            .wrap(ratatui::widgets::Wrap { trim: false }), 
-                        inner_area
-                    );
-                }
-                ViewMode::Search => {
-                    f.render_widget(
-                        Paragraph::new(app.preview_content.as_str())
-                            .block(pb)
-                            .scroll((app.preview_scroll, 0))
-                            .wrap(ratatui::widgets::Wrap { trim: false }), 
-                        inner_area
-                    );
-                }
-                ViewMode::Tasks => {
-                    f.render_widget(
-                        Paragraph::new(app.preview_content.as_str())
-                            .block(pb)
-                            .scroll((app.preview_scroll, 0)), 
-                        inner_area
-                    );
-                }
+            if !app.preview_lines.is_empty() {
+                f.render_widget(
+                    Paragraph::new(app.preview_lines.clone())
+                        .scroll((app.preview_scroll, 0))
+                        .wrap(ratatui::widgets::Wrap { trim: false }),
+                    inner_area,
+                );
+            } else if app.view_mode == ViewMode::Tasks {
+                f.render_widget(
+                    Paragraph::new(app.preview_content.as_str())
+                        .scroll((app.preview_scroll, 0)),
+                    inner_area,
+                );
+            } else {
+                f.render_widget(
+                    Paragraph::new(app.preview_content.as_str())
+                        .scroll((app.preview_scroll, 0))
+                        .wrap(ratatui::widgets::Wrap { trim: false }),
+                    inner_area,
+                );
             }
         }
     }

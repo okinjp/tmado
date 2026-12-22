@@ -2,17 +2,13 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use crossterm::event::Event;
 use anyhow::Result;
-use std::path::PathBuf;
-use crate::tui::app::{App, Focus};
+use crate::tui::app::App;
 
 #[derive(Debug)]
 pub enum Message {
     None,
     Consume,
-    Refresh,
-    Navigate(PathBuf),
     Quit,
-    Focus(Focus),
     Error(String),
 }
 

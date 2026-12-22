@@ -7,7 +7,6 @@ use ratatui::{
 use crossterm::event::{Event, KeyCode};
 use anyhow::Result;
 use crate::tui::app::{App, Focus, ViewMode};
-use crate::core::TaskData;
 use crate::tui::components::{Component, Message};
 
 pub struct SearchComponent;
@@ -44,8 +43,19 @@ impl Component for SearchComponent {
             ViewMode::Search => app.search_results.iter()
                 .map(|p| ListItem::new(p.display().to_string()))
                 .collect(),
-            ViewMode::Tasks => app.tasks.iter().rev()
-                .map(|t| ListItem::new(format!("[{}] {}", t.timestamp.format("%H:%M"), t.description)))
+            ViewMode::Tasks => app.task_manager.tasks().iter().rev()
+                .map(|t| {
+                    let progress = t.progress.as_ref().map(|p| {
+                        if p.total > 0 { format!(" [{}/{}]", p.current, p.total) } else { String::new() }
+                    }).unwrap_or_default();
+                    ListItem::new(format!(
+                        "[{}] {:<10} {}{}",
+                        t.timestamp.format("%H:%M"),
+                        t.status.label(),
+                        t.description,
+                        progress
+                    ))
+                })
                 .collect(),
             _ => Vec::new(),
         };
@@ -65,8 +75,13 @@ impl Component for SearchComponent {
             &mut app.list_state
         );
 
+        let details_title = if app.view_mode == ViewMode::Search {
+            app.preview_title()
+        } else {
+            " Details ".to_string()
+        };
         let pb = Block::default()
-            .title(" Details ")
+            .title(details_title)
             .borders(Borders::ALL)
             .border_style(if app.focus == Focus::Preview { 
                 Style::default().fg(theme_color) 
@@ -74,14 +89,22 @@ impl Component for SearchComponent {
                 Style::default() 
             });
 
-        if app.preview_image.is_some() {
+        if app.view_mode == ViewMode::Search && app.has_image_preview() {
             app.render_image_preview(f, main_chunks[1], pb);
+        } else if !app.preview_lines.is_empty() {
+            f.render_widget(
+                Paragraph::new(app.preview_lines.clone())
+                    .block(pb)
+                    .scroll((app.preview_scroll, 0))
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+                main_chunks[1]
+            );
         } else {
             f.render_widget(
                 Paragraph::new(app.preview_content.as_str())
                     .block(pb)
                     .scroll((app.preview_scroll, 0))
-                    .wrap(ratatui::widgets::Wrap { trim: false }), 
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
                 main_chunks[1]
             );
         }
@@ -102,21 +125,7 @@ impl Component for SearchComponent {
                     KeyCode::Enter | KeyCode::Right => {
                         if app.view_mode == ViewMode::Tasks {
                             let selected = app.list_state.selected().unwrap_or(0);
-                            let task_info = app.tasks.iter().rev().nth(selected).map(|t| (t.cwd.clone(), t.data.clone()));
-                            if let Some((task_cwd, Some(data))) = task_info {
-                                match data {
-                                    TaskData::Duplicates(d) => { app.duplicates = d; app.view_mode = ViewMode::Duplicates; app.focus = Focus::DuplicateGroups; },
-                                    TaskData::Search(s) => { app.search_results = s; app.view_mode = ViewMode::Search; app.focus = Focus::Explorer; },
-                                    TaskData::Editor(p) => { 
-                                        app.current_dir = task_cwd; 
-                                        app.view_mode = ViewMode::Explorer;
-                                        let _ = app.refresh().await; 
-                                        app.active_terminal = Some(p); app.focus = Focus::Terminal; 
-                                    }
-                                }
-                                app.list_state.select(Some(0));
-                                let _ = app.update_preview().await;
-                            }
+                            app.open_task_at(selected).await;
                         } else if app.view_mode == ViewMode::Search {
                             let selected = app.list_state.selected().unwrap_or(0);
                             if let Some(path) = app.search_results.get(selected).cloned() {

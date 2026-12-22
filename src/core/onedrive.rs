@@ -18,6 +18,24 @@ pub struct TokenData {
     pub expiry: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+pub fn default_token_path() -> PathBuf {
+    crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"))
+}
+
+pub fn save_token(path: &std::path::Path, token: &TokenData) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(token)?;
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+pub fn load_token(path: &std::path::Path) -> Result<TokenData> {
+    let content = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&content)?)
+}
+
 pub struct OneDriveBackend {
     client: Client,
     token_data: Arc<RwLock<TokenData>>,
@@ -41,6 +59,34 @@ impl OneDriveBackend {
     pub fn with_base_url(mut self, url: String) -> Self {
         self.base_url = url;
         self
+    }
+
+    fn normalize_remote_path(path: &std::path::Path) -> String {
+        let path_str = path.to_string_lossy();
+        let trimmed = path_str.trim_matches('/');
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", trimmed)
+        }
+    }
+
+    fn child_path(base: &std::path::Path, name: &str) -> PathBuf {
+        if base.as_os_str().is_empty() || base == std::path::Path::new("/") {
+            PathBuf::from(name)
+        } else {
+            base.join(name)
+        }
+    }
+
+    async fn ensure_success(response: reqwest::Response, action: &str) -> Result<reqwest::Response> {
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("OneDrive {} failed: {} - {}", action, status, text)
+        }
     }
 
     async fn get_valid_token(&self) -> Result<String> {
@@ -67,7 +113,10 @@ impl OneDriveBackend {
 
             let new_access = token_res.access_token().secret().to_string();
             let new_refresh = token_res.refresh_token().map(|r| r.secret().to_string());
-            let new_expiry = token_res.expires_in().map(|d| chrono::Utc::now() + chrono::Duration::from_std(d).unwrap());
+            let new_expiry = token_res
+                .expires_in()
+                .and_then(|d| chrono::Duration::from_std(d).ok())
+                .map(|d| chrono::Utc::now() + d);
 
             let new_data = TokenData {
                 access_token: new_access.clone(),
@@ -84,15 +133,14 @@ impl OneDriveBackend {
             }
 
             if let Some(ref path) = self.token_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if let Err(error) = save_token(path, &new_data) {
+                    log::warn!("Failed to save refreshed OneDrive token to {:?}: {}", path, error);
                 }
-                let _ = std::fs::write(path, serde_json::to_string(&new_data)?);
             }
 
             Ok(new_access)
         } else {
-            Ok(access_token)
+            anyhow::bail!("OneDrive access token expired and no refresh token is available")
         }
     }
 }
@@ -101,10 +149,11 @@ impl OneDriveBackend {
 impl StorageBackend for OneDriveBackend {
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
         let token = self.get_valid_token().await?;
-        let drive_path = if path.to_string_lossy() == "/" || path.to_string_lossy() == "" {
+        let normalized = Self::normalize_remote_path(path);
+        let drive_path = if normalized.is_empty() {
             "/drive/root/children".to_string()
         } else {
-            format!("/drive/root:{}:/children", path.to_string_lossy())
+            format!("/drive/root:{}:/children", normalized)
         };
 
         let url = format!("{}{}", self.base_url, drive_path);
@@ -112,14 +161,14 @@ impl StorageBackend for OneDriveBackend {
             .get(url)
             .bearer_auth(token)
             .send()
-            .await?
-            .json::<GraphChildrenResponse>()
             .await?;
+        let response = Self::ensure_success(response, "list directory").await?;
+        let response = response.json::<GraphChildrenResponse>().await?;
 
         let mut entries = Vec::new();
         for item in response.value {
             entries.push(FileMetadata {
-                path: PathBuf::from(item.name),
+                path: Self::child_path(path, &item.name),
                 size: item.size,
                 is_dir: item.folder.is_some(),
                 is_symlink: false, // OneDrive entries are not typically symlinks in this API
@@ -133,14 +182,19 @@ impl StorageBackend for OneDriveBackend {
 
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
         let token = self.get_valid_token().await?;
-        let url = format!("{}/drive/root:{}", self.base_url, path.to_string_lossy());
-        let item = self.client
+        let normalized = Self::normalize_remote_path(path);
+        let url = if normalized.is_empty() {
+            format!("{}/drive/root", self.base_url)
+        } else {
+            format!("{}/drive/root:{}", self.base_url, normalized)
+        };
+        let response = self.client
             .get(url)
             .bearer_auth(token)
             .send()
-            .await?
-            .json::<GraphItem>()
             .await?;
+        let response = Self::ensure_success(response, "get metadata").await?;
+        let item = response.json::<GraphItem>().await?;
 
         Ok(FileMetadata {
             path: path.clone(),
@@ -159,65 +213,58 @@ impl StorageBackend for OneDriveBackend {
 
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
         let token = self.get_valid_token().await?;
-        let url = format!("{}/drive/root:{}:/content", self.base_url, path.to_string_lossy());
+        let normalized = Self::normalize_remote_path(path);
+        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
         let response = self.client
             .get(url)
             .bearer_auth(token)
             .send()
             .await?;
+        let response = Self::ensure_success(response, "read file").await?;
         
         Ok(response.bytes().await?.to_vec())
     }
 
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
         let token = self.get_valid_token().await?;
-        let url = format!("{}/drive/root:{}:/content", self.base_url, path.to_string_lossy());
-        let range_header = format!("bytes={}-{}", offset, offset + length - 1);
+        let normalized = Self::normalize_remote_path(path);
+        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
+        let range_header = format!("bytes={}-{}", offset, offset.saturating_add(length.saturating_sub(1)));
         let response = self.client
             .get(url)
             .header("Range", range_header)
             .bearer_auth(token)
             .send()
             .await?;
-        
+        let response = Self::ensure_success(response, "read file range").await?;
         Ok(response.bytes().await?.to_vec())
     }
 
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         let token = self.get_valid_token().await?;
-        let url = format!("{}/drive/root:{}:/content", self.base_url, path.to_string_lossy());
+        let normalized = Self::normalize_remote_path(path);
+        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
         let response = self.client
             .put(url)
             .bearer_auth(token)
             .body(data.to_vec())
             .send()
             .await?;
-        
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let status = response.status();
-            let text = response.text().await?;
-            anyhow::bail!("Failed to upload file to OneDrive: {} - {}", status, text)
-        }
+        Self::ensure_success(response, "write file").await?;
+        Ok(())
     }
 
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let token = self.get_valid_token().await?;
-        let url = format!("{}/drive/root:{}", self.base_url, path.to_string_lossy());
+        let normalized = Self::normalize_remote_path(path);
+        let url = format!("{}/drive/root:{}", self.base_url, normalized);
         let response = self.client
             .delete(url)
             .bearer_auth(token)
             .send()
             .await?;
-        
-        if response.status().is_success() || response.status() == reqwest::StatusCode::NO_CONTENT {
-            Ok(())
-        } else {
-            let status = response.status();
-            let text = response.text().await?;
-            anyhow::bail!("Failed to delete file: {} - {}", status, text)
-        }
+        Self::ensure_success(response, "delete file").await?;
+        Ok(())
     }
 }
 
@@ -288,7 +335,10 @@ pub mod auth {
         Ok(TokenData {
             access_token: token_res.access_token().secret().to_string(),
             refresh_token: token_res.refresh_token().map(|r| r.secret().to_string()),
-            expiry: token_res.expires_in().map(|d| chrono::Utc::now() + chrono::Duration::from_std(d).unwrap()),
+            expiry: token_res
+                .expires_in()
+                .and_then(|d| chrono::Duration::from_std(d).ok())
+                .map(|d| chrono::Utc::now() + d),
         })
     }
 }
@@ -331,6 +381,154 @@ mod tests {
         let entries = backend.list_directory(&PathBuf::from("/")).await?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path.to_string_lossy(), "file1.txt");
+        Ok(())
+    }
+
+    fn test_backend(server_uri: &str) -> OneDriveBackend {
+        let token_data = TokenData {
+            access_token: "test_access".to_string(),
+            refresh_token: Some("test_refresh".to_string()),
+            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        };
+        let auth_client = auth::create_client("id", "common", "http://localhost");
+        OneDriveBackend::new(token_data, auth_client, None).with_base_url(server_uri.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_list_subdirectory_builds_child_paths() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        let response_body = serde_json::json!({
+            "value": [
+                {
+                    "name": "child.txt",
+                    "size": 10,
+                    "file": { "hashes": { "sha1Hash": "h" } },
+                    "lastModifiedDateTime": "2024-01-01T00:00:00Z"
+                }
+            ]
+        });
+        Mock::given(method("GET"))
+            .and(path("/drive/root:/sub:/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .mount(&server)
+            .await;
+
+        let entries = backend.list_directory(&PathBuf::from("sub")).await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path.to_string_lossy(), "sub/child.txt");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_file_propagates_http_error() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/drive/root:/missing.txt:/content"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let result = backend.read_file(&PathBuf::from("missing.txt")).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("404"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_remote_path() {
+        assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("")), "");
+        assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("/")), "");
+        assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("foo/bar/")), "/foo/bar");
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_write_and_delete() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        let item = serde_json::json!({
+            "name": "file.txt",
+            "size": 4,
+            "file": { "hashes": { "sha1Hash": "abc" } },
+            "lastModifiedDateTime": "2024-01-01T00:00:00Z"
+        });
+        Mock::given(method("GET"))
+            .and(path("/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(item))
+            .mount(&server)
+            .await;
+        let meta = backend.get_metadata(&PathBuf::from("dir/file.txt")).await?;
+        assert_eq!(meta.path, PathBuf::from("dir/file.txt"));
+        assert_eq!(meta.size, 4);
+        assert_eq!(meta.hash.as_deref(), Some("abc"));
+
+        Mock::given(method("PUT"))
+            .and(path("/drive/root:/dir/file.txt:/content"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        backend.write_file(&PathBuf::from("dir/file.txt"), b"data").await?;
+
+        Mock::given(method("DELETE"))
+            .and(path("/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        backend.delete_file(&PathBuf::from("dir/file.txt")).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_list_directory_propagates_http_error() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/drive/root/children"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+            .mount(&server)
+            .await;
+        let result = backend.list_directory(&PathBuf::from("/")).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("500"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_expired_token_without_refresh_is_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let token = TokenData {
+            access_token: "expired".to_string(),
+            refresh_token: None,
+            expiry: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        };
+        save_token(&token_path, &token)?;
+        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let backend = OneDriveBackend::new(token, auth_client, Some(token_path));
+        let result = backend.list_directory(&PathBuf::from("/")).await;
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no refresh token"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_and_load_token_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested").join("token.json");
+        let token = TokenData {
+            access_token: "access".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            expiry: Some(chrono::Utc::now()),
+        };
+        save_token(&path, &token)?;
+        let loaded = load_token(&path)?;
+        assert_eq!(loaded.access_token, "access");
+        assert_eq!(loaded.refresh_token.as_deref(), Some("refresh"));
+        assert!(loaded.expiry.is_some());
         Ok(())
     }
 }

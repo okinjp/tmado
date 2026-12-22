@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use crate::core::{StorageBackend, ProgressUpdate, TaskData, cache::Cache};
+use crate::core::{StorageBackend, ProgressUpdate, cache::Cache};
 
 pub struct DuplicateDetector {
     cache: Cache,
@@ -18,14 +18,14 @@ impl DuplicateDetector {
         &self,
         backend: &dyn StorageBackend,
         root: &PathBuf,
-        progress_tx: Option<mpsc::Sender<ProgressUpdate>>,
+        progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
     ) -> Result<HashMap<String, Vec<PathBuf>>> {
         let mut size_map: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         let mut duplicates: HashMap<String, Vec<PathBuf>> = HashMap::new();
 
         if let Some(ref tx) = progress_tx {
-            let _ = tx.send(ProgressUpdate::Started("Scanning files...".to_string())).await;
+            let _ = tx.send(ProgressUpdate::Started("Scanning files...".to_string()));
         }
 
         let mut stack = vec![root.clone()];
@@ -35,7 +35,11 @@ impl DuplicateDetector {
             let entries = backend.list_directory(&current_path).await?;
             for entry in entries {
                 if entry.is_dir {
-                    stack.push(entry.path);
+                    // Do not descend into symlinked directories: it can create
+                    // traversal loops (e.g. a symlink pointing to an ancestor).
+                    if !entry.is_symlink {
+                        stack.push(entry.path);
+                    }
                 } else {
                     file_count += 1;
                     size_map.entry(entry.size).or_default().push(entry.path);
@@ -45,7 +49,7 @@ impl DuplicateDetector {
                                 current: file_count,
                                 total: 0,
                                 message: format!("Found {} files", file_count),
-                            }).await;
+                            });
                         }
                     }
                 }
@@ -64,7 +68,7 @@ impl DuplicateDetector {
                     current: processed,
                     total: total_potential,
                     message: format!("Hashing files (Group {}/{})", processed, total_potential),
-                }).await;
+                });
             }
 
             for path in paths {
@@ -82,15 +86,6 @@ impl DuplicateDetector {
         }
 
         duplicates.retain(|_, p| p.len() > 1);
-        let res_vec: Vec<(String, Vec<PathBuf>)> = duplicates.clone().into_iter().collect();
-
-        if let Some(ref tx) = progress_tx {
-            let _ = tx.send(ProgressUpdate::Finished(
-                format!("Found {} duplicate groups", duplicates.len()),
-                Some(TaskData::Duplicates(res_vec))
-            )).await;
-        }
-
         Ok(duplicates)
     }
 }
@@ -123,6 +118,30 @@ mod tests {
         assert_eq!(duplicates.len(), 1);
         let paths = duplicates.values().next().unwrap();
         assert_eq!(paths.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_duplicate_detector_skips_symlink_dirs() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("cache.db");
+        let cache = Cache::new(&db_path)?;
+        let detector = DuplicateDetector::new(cache);
+        let backend = LocalBackend;
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).await?;
+        fs::write(dir.path().join("a.txt"), b"dup").await?;
+        fs::write(sub.join("b.txt"), b"dup").await?;
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop"))?;
+
+        let duplicates = detector
+            .find_duplicates(&backend, &dir.path().to_path_buf(), None, CancellationToken::new())
+            .await?;
+
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates.values().next().unwrap().len(), 2);
         Ok(())
     }
 }

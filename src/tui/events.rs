@@ -12,7 +12,6 @@ pub enum TuiEvent {
 #[derive(Debug)]
 pub enum BackendEvent {
     FileChanged(PathBuf),
-    TaskFinished(String),
     PreviewLoaded { path: PathBuf, data: PreviewData },
 }
 

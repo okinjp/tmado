@@ -10,6 +10,7 @@ pub struct TerminalSession {
     pub parser: Arc<Mutex<Parser>>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
+    exited: bool,
 }
 
 impl TerminalSession {
@@ -47,6 +48,7 @@ impl TerminalSession {
             parser,
             writer,
             child,
+            exited: false,
         })
     }
 
@@ -68,11 +70,50 @@ impl TerminalSession {
         Ok(())
     }
 
-    pub fn is_alive(&mut self) -> bool {
+    pub fn check_exit(&mut self) -> Option<(bool, u32)> {
         match self.child.try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(_) => false,
+            Ok(Some(status)) => {
+                self.exited = true;
+                Some((status.success(), status.exit_code()))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                log::warn!("Failed to poll terminal child: {}", error);
+                self.exited = true;
+                Some((false, 1))
+            }
+        }
+    }
+
+    pub fn kill(&mut self) -> Result<()> {
+        if !self.exited {
+            self.exited = true;
+            self.child.kill()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_resize_updates_parser_size() -> Result<()> {
+        let dir = tempdir()?;
+        let session = TerminalSession::new("exec sleep 1", dir.path(), 5, 20)?;
+        assert_eq!(session.parser.lock().unwrap().screen().size(), (5, 20));
+        session.resize(12, 40)?;
+        assert_eq!(session.parser.lock().unwrap().screen().size(), (12, 40));
+        Ok(())
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
         }
     }
 }

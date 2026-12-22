@@ -86,7 +86,7 @@ impl Component for DuplicateComponent {
 
         if let Some(p_area) = preview_area {
             let pb = Block::default()
-                .title(" Preview ")
+                .title(app.preview_title())
                 .borders(Borders::ALL)
                 .border_style(if app.focus == Focus::Preview { 
                     Style::default().fg(theme_color) 
@@ -94,8 +94,16 @@ impl Component for DuplicateComponent {
                     Style::default() 
                 });
             
-            if app.preview_image.is_some() {
+            if app.has_image_preview() {
                 app.render_image_preview(f, p_area, pb);
+            } else if !app.preview_lines.is_empty() {
+                f.render_widget(
+                    Paragraph::new(app.preview_lines.clone())
+                        .block(pb)
+                        .scroll((app.preview_scroll, 0))
+                        .wrap(ratatui::widgets::Wrap { trim: false }),
+                    p_area
+                );
             } else {
                 f.render_widget(
                     Paragraph::new(app.preview_content.as_str())

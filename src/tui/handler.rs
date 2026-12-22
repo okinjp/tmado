@@ -15,19 +15,19 @@ pub struct EventHandler {
 impl EventHandler {
     pub fn new(tick_rate: Duration) -> Self {
         let (tx, rx) = mpsc::channel(100);
-        let handler_tx = tx.clone();
 
-        // Input handler task
-        tokio::spawn(async move {
+        // Input handler on a dedicated blocking thread (keeps tokio workers free).
+        let input_tx = tx.clone();
+        std::thread::spawn(move || {
             loop {
                 if event::poll(tick_rate).unwrap_or(false) {
                     if let Ok(event) = event::read() {
-                        if let Err(_) = handler_tx.send(TuiEvent::Input(event)).await {
+                        if input_tx.blocking_send(TuiEvent::Input(event)).is_err() {
                             break;
                         }
                     }
                 }
-                if let Err(_) = handler_tx.send(TuiEvent::Tick).await {
+                if input_tx.blocking_send(TuiEvent::Tick).is_err() {
                     break;
                 }
             }
@@ -61,8 +61,6 @@ impl EventHandler {
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
                         if !pending_paths.is_empty() && last_event.elapsed() >= debounce_period {
                             for path in pending_paths.drain() {
-                                let _ = debounced_tx.send(TuiEvent::Input(event::Event::FocusGained)).await; 
-                                // Actually, let's just send the FileChanged event
                                 let _ = debounced_tx.send(TuiEvent::Backend(BackendEvent::FileChanged(path))).await;
                             }
                         }

@@ -125,6 +125,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_local_backend_file_operations() -> Result<()> {
+        let dir = tempdir()?;
+        let file_path = dir.path().join("ops.txt");
+        let backend = LocalBackend;
+        backend.write_file(&file_path, b"0123456789").await?;
+        let meta = backend.get_metadata(&file_path).await?;
+        assert_eq!(meta.size, 10);
+        assert!(!meta.is_dir);
+        assert_eq!(backend.read_range(&file_path, 2, 4).await?, b"2345");
+        backend.delete_file(&file_path).await?;
+        assert!(!file_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_local_backend_calculate_hash() -> Result<()> {
         let dir = tempdir()?;
         let file_path = dir.path().join("test_hash.txt");
