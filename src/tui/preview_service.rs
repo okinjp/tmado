@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -92,7 +93,6 @@ pub struct EncodeRequest {
     pub key: PreviewRenderKey,
     pub image: Arc<DynamicImage>,
     pub area: Rect,
-    pub picker: Picker,
     pub scale_mode: ImageScaleMode,
     pub zoom: f32,
     pub pan: (i32, i32),
@@ -196,6 +196,8 @@ struct Inner {
     highlight_state: Mutex<HighlightState>,
     highlight_notify: Notify,
     cache: Mutex<ImageCache>,
+    picker: RwLock<Arc<Picker>>,
+    encode_delay_ms: AtomicU64,
     latest_active_id: AtomicU64,
     stats: PreviewStats,
 }
@@ -219,6 +221,8 @@ impl PreviewService {
             highlight_state: Mutex::new(HighlightState { pending: None }),
             highlight_notify: Notify::new(),
             cache: Mutex::new(ImageCache::new()),
+            picker: RwLock::new(Arc::new(Picker::halfblocks())),
+            encode_delay_ms: AtomicU64::new(20),
             latest_active_id: AtomicU64::new(0),
             stats: PreviewStats::default(),
         });
@@ -227,6 +231,18 @@ impl PreviewService {
         tokio::spawn(run_encode_worker(service.inner.clone()));
         tokio::spawn(run_highlight_worker(service.inner.clone()));
         service
+    }
+
+    /// Configure the resolved terminal picker once at startup. The protocol and
+    /// font metrics do not change while the application is running.
+    pub fn set_picker(&self, picker: Picker) {
+        *self.inner.picker.write().unwrap() = Arc::new(picker);
+    }
+
+    pub fn set_encode_delay_ms(&self, delay_ms: u64) {
+        self.inner
+            .encode_delay_ms
+            .store(delay_ms, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -443,14 +459,34 @@ async fn run_encode_worker(inner: Arc<Inner>) {
     loop {
         let req = loop {
             let notified = inner.encode_notify.notified();
-            let next = inner.encode_state.lock().unwrap().pending.take();
-            if let Some(req) = next {
-                break req;
+            let has_pending = inner.encode_state.lock().unwrap().pending.is_some();
+            if !has_pending {
+                notified.await;
+                continue;
             }
-            notified.await;
+            let delay_ms = inner.encode_delay_ms.load(Ordering::Relaxed);
+            if delay_ms == 0 {
+                if let Some(req) = inner.encode_state.lock().unwrap().pending.take() {
+                    break req;
+                }
+                continue;
+            }
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if let Some(req) = inner.encode_state.lock().unwrap().pending.take() {
+                        break req;
+                    }
+                }
+                _ = notified => {
+                    // A newer request arrived: restart the coalescing window.
+                }
+            }
         };
         let key = req.key;
-        let result = match tokio::task::spawn_blocking(move || encode_image(req)).await {
+        let picker = inner.picker.read().unwrap().clone();
+        let result = match tokio::task::spawn_blocking(move || encode_image(req, &picker)).await {
             Ok(result) => result,
             Err(error) => Err(format!("Encode worker failed: {}", error)),
         };
@@ -537,7 +573,7 @@ pub fn decode_image_bytes(
     let pixels = width as u64 * height as u64;
     if max_pixels > 0 && pixels > max_pixels {
         return Err(format!(
-            "Image too large ({}x{} = {:.1}MP > {:.1}MP)",
+            "Image too large ({}x{} = {:.1}MP > {:.1}MP); raise [preview] max_pixels to allow",
             width,
             height,
             pixels as f64 / 1_048_576.0,
@@ -550,19 +586,20 @@ pub fn decode_image_bytes(
         .decode()
         .map_err(|e| format!("Failed to load image: {}", e))?;
     if max_dimension > 0 && (image.width() > max_dimension || image.height() > max_dimension) {
-        image = image.resize(
-            max_dimension,
-            max_dimension,
-            image::imageops::FilterType::Triangle,
-        );
+        // thumbnail() uses a fast integer downscale and is cheaper than a full
+        // Triangle resize for very large images while keeping preview quality.
+        image = image.thumbnail(max_dimension, max_dimension);
     }
     Ok(image)
 }
 
-pub fn encode_image(req: EncodeRequest) -> Result<ratatui_image::protocol::Protocol, String> {
+pub fn encode_image(
+    req: EncodeRequest,
+    picker: &Picker,
+) -> Result<ratatui_image::protocol::Protocol, String> {
     let orig = &req.image;
     let (iw, ih) = (orig.width() as f32, orig.height() as f32);
-    let (fw, fh) = req.picker.font_size();
+    let (fw, fh) = picker.font_size();
     let fw = fw.max(1) as f32;
     let fh = fh.max(1) as f32;
     let inner_w = req.area.width as f32;
@@ -625,7 +662,7 @@ pub fn encode_image(req: EncodeRequest) -> Result<ratatui_image::protocol::Proto
         ImageScaleMode::ActualSize => ratatui_image::Resize::Fit(None),
         _ => ratatui_image::Resize::Scale(None),
     };
-    req.picker
+    picker
         .new_protocol(cropped, req.area, resize)
         .map_err(|e| e.to_string())
 }
@@ -749,10 +786,63 @@ mod tests {
         image::DynamicImage::ImageRgba8(png)
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
-        assert!(decode_image_bytes(&bytes, 100, 0).is_err());
+        let error = decode_image_bytes(&bytes, 100, 0).unwrap_err();
+        assert!(error.contains("max_pixels"));
         let img = decode_image_bytes(&bytes, 100_000, 32).unwrap();
         assert_eq!(img.width(), 32);
         assert_eq!(img.height(), 24);
+    }
+
+    #[tokio::test]
+    async fn test_encode_worker_coalesces_rapid_requests() {
+        use crate::core::config::ImageScaleMode;
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_encode_delay_ms(60);
+        let area = Rect::new(0, 0, 20, 10);
+        let image = Arc::new(DynamicImage::new_rgba8(16, 16));
+        let make_key = |generation: u64, zoom: f32| PreviewRenderKey {
+            generation,
+            width: area.width,
+            height: area.height,
+            zoom_bits: zoom.to_bits(),
+            pan_x: 0,
+            pan_y: 0,
+            scale_mode: 0,
+        };
+        let key_a = make_key(1, 1.0);
+        let key_b = make_key(1, 1.1);
+        service.request_encode(EncodeRequest {
+            key: key_a,
+            image: image.clone(),
+            area,
+            scale_mode: ImageScaleMode::FitAll,
+            zoom: 1.0,
+            pan: (0, 0),
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        service.request_encode(EncodeRequest {
+            key: key_b,
+            image,
+            area,
+            scale_mode: ImageScaleMode::FitAll,
+            zoom: 1.1,
+            pan: (0, 0),
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("encode worker timed out")
+            .expect("channel closed");
+        match event {
+            TuiEvent::Backend(BackendEvent::PreviewEncoded { key, result }) => {
+                assert_eq!(key, key_b);
+                assert!(result.is_ok());
+            }
+            _ => panic!("unexpected event"),
+        }
+        let stats = service.stats();
+        assert_eq!(stats.encoded, 1);
+        assert_eq!(stats.encode_superseded, 0);
     }
 
     #[test]

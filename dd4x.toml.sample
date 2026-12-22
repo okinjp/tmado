@@ -45,10 +45,12 @@ loading_animation_ms = 120
 prefetch_neighbors = 1
 prefetch_idle_delay_ms = 100
 # Image decode limits and memory/encode caches (Local backend)
-max_pixels = 33554432      # 32MP
-max_dimension = 4096       # 0 disables downscaling
+max_pixels = 67108864      # 64MP source limit (covers 48MP photos / 8K)
+max_dimension = 4096       # 0 disables downscaling; resident cache stays bounded
 cache_bytes = 67108864     # 64MiB decoded-image cache
 encode_cache_entries = 4
+# Trailing delay for coalescing rapid zoom/pan/resize encodes
+encode_delay_ms = 20
 
 # Remote backend defaults (OneDrive / rclone). Uncomment to override.
 [preview.remote]

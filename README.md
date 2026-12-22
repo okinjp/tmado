@@ -132,10 +132,11 @@ loading_animation = true
 loading_animation_ms = 120
 prefetch_neighbors = 1
 prefetch_idle_delay_ms = 100
-max_pixels = 33554432
+max_pixels = 67108864
 max_dimension = 4096
 cache_bytes = 67108864
 encode_cache_entries = 4
+encode_delay_ms = 20
 
 [preview.remote]
 delay_ms = 350
@@ -163,16 +164,19 @@ deduplicate = true
 | `preview.loading_animation_ms` | `120` | スピナーの更新間隔（ミリ秒） |
 | `preview.prefetch_neighbors` | Local `1` / Remote `0` | 同一ディレクトリで前後に先読みする画像枚数 |
 | `preview.prefetch_idle_delay_ms` | `100` | アイドル後に先読みを開始するまでの待機（ミリ秒） |
-| `preview.max_pixels` | Local `33554432` / Remote `16777216` | デコード許容画素数。超過時はエラー表示 |
+| `preview.max_pixels` | Local `67108864` / Remote `16777216` | デコード許容画素数（Localは48MP写真/8K向け、Remoteは省リソース優先）。超過時はエラー表示 |
 | `preview.max_dimension` | Local `4096` / Remote `2560` | デコード後の最大辺（`0` で無効） |
 | `preview.cache_bytes` | Local `67108864` / Remote `33554432` | デコード画像キャッシュの上限バイト数 |
 | `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
+| `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する trailing delay（`0` で無効） |
 | `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone）用の上書き |
 | `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
 | `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード |
 | `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
 
 画像読み込み中はプレビュー領域をブランクにし、対象パスとスピナーを表示します。デコード・エンコード・構文ハイライトはバックグラウンドworkerで行い、UIスレッドをブロックしません。同一ディレクトリの前後画像はローカル時のみメモリへ先読みされ、リモートバックエンドでは既定で無効です。
+
+大きな画像は `max_pixels` でデコード上限を守りつつ、`max_dimension` へ高速縮小してからメモリキャッシュへ保持するため、常駐メモリを抑えて表示できます（Localは64MPまで対応、Remoteは16MPまで）。上限超過時は設定変更を促すメッセージを表示します。8MiBを超える画像ファイルは自動先読みの対象外です。
 
 ### タスク設定
 

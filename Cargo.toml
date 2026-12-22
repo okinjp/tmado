@@ -27,7 +27,6 @@ oauth2 = "4.4"
 syntect = { version = "5.2", default-features = false, features = ["parsing", "plist-load", "regex-onig", "default-syntaxes", "default-themes"] }
 image = { version = "0.25" }
 ratatui-image = { version = "10.0", default-features = false, features = ["crossterm", "image-defaults", "tokio"] }
-sysinfo = { version = "0.30" }
 notify = "6.1"
 
 zip = "2.2"

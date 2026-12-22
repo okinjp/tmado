@@ -976,6 +976,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prefetch_skips_large_files() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let small = dir.path().join("01_small.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255])).save(&small)?;
+        let large = dir.path().join("02_large.png");
+        let large_file = std::fs::File::create(&large)?;
+        large_file.set_len(8 * 1024 * 1024 + 1)?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        app.config.preview.prefetch_neighbors = 1;
+        app.config.preview.prefetch_idle_delay_ms = 0;
+        app.config.preview.encode_delay_ms = 0;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        app.attach_preview_service(tx);
+        select_path(&mut app, &small);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut rx, |app| app.original_image.is_some()).await?;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        terminal.draw(|f| {
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
+        })?;
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_image.is_some() && app.preview_pending_key.is_none()
+        })
+        .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(app.service_stats_for_test().prefetched, 0);
+        assert_eq!(
+            app.preview_service.as_ref().unwrap().cache_entries(),
+            1,
+            "large neighbor must not be prefetched"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_loading_placeholder_and_animation_setting() -> Result<()> {
         use ratatui::backend::TestBackend;
         use ratatui::widgets::{Block, Borders};
@@ -1051,6 +1099,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "manual performance comparison benchmark"]
     async fn bench_preview_speed_comparison() -> Result<()> {
+        use std::sync::Arc;
         use std::time::Instant;
         use ratatui::backend::TestBackend;
         use ratatui::widgets::{Block, Borders};
@@ -1091,7 +1140,7 @@ mod tests {
             delay_ms: 0,
             prefetch_neighbors: 0,
             prefetch_idle_delay_ms: 0,
-            max_pixels: 33_554_432,
+            max_pixels: 67_108_864,
             max_dimension: 4096,
             cache_bytes: 64 * 1024 * 1024,
             encode_cache_entries: 4,
@@ -1273,6 +1322,76 @@ mod tests {
         println!("old sync highlight ({}KB)    : {:.2} ms", content_kb, sync_highlight.as_secs_f64() * 1000.0);
         println!("new highlight request       : {:.3} ms", async_highlight_request.as_secs_f64() * 1000.0);
         println!("new highlight roundtrip     : {:.2} ms", async_highlight_total.as_secs_f64() * 1000.0);
+
+        // Coalescing comparison: two rapid encode requests for the same image.
+        async fn rapid_encode_roundtrip(
+            delay_ms: u64,
+            fixture: &std::path::Path,
+        ) -> Result<(std::time::Duration, crate::tui::preview_service::PreviewStatsSnapshot)> {
+            use crate::core::config::ImageScaleMode;
+            use crate::tui::preview_service::{EncodeRequest, PreviewRenderKey};
+            let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+            let service = PreviewService::new(tx);
+            service.set_encode_delay_ms(delay_ms);
+            service.set_picker(ratatui_image::picker::Picker::halfblocks());
+            let image = Arc::new(image::open(fixture)?);
+            let area = Rect::new(0, 0, 58, 18);
+            let key = |zoom: f32| PreviewRenderKey {
+                generation: 1,
+                width: 58,
+                height: 18,
+                zoom_bits: zoom.to_bits(),
+                pan_x: 0,
+                pan_y: 0,
+                scale_mode: 0,
+            };
+            let start = Instant::now();
+            service.request_encode(EncodeRequest {
+                key: key(1.0),
+                image: image.clone(),
+                area,
+                scale_mode: ImageScaleMode::FitAll,
+                zoom: 1.0,
+                pan: (0, 0),
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            service.request_encode(EncodeRequest {
+                key: key(1.1),
+                image,
+                area,
+                scale_mode: ImageScaleMode::FitAll,
+                zoom: 1.1,
+                pan: (0, 0),
+            });
+            loop {
+                match recv_backend_event(&mut rx).await {
+                    Some(BackendEvent::PreviewEncoded { key: got, result }) => {
+                        assert!(result.is_ok());
+                        assert_eq!(got, key(1.1));
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => anyhow::bail!("encode channel closed"),
+                }
+            }
+            Ok((start.elapsed(), service.stats()))
+        }
+        let (no_coalesce_time, no_coalesce_stats) =
+            rapid_encode_roundtrip(0, &fixture).await?;
+        let (coalesce_time, coalesce_stats) =
+            rapid_encode_roundtrip(20, &fixture).await?;
+        println!(
+            "rapid 2 encodes, no coalesce: {:.1} ms (encoded={}, superseded={})",
+            no_coalesce_time.as_secs_f64() * 1000.0,
+            no_coalesce_stats.encoded,
+            no_coalesce_stats.encode_superseded
+        );
+        println!(
+            "rapid 2 encodes, coalesce 20ms: {:.1} ms (encoded={}, superseded={})",
+            coalesce_time.as_secs_f64() * 1000.0,
+            coalesce_stats.encoded,
+            coalesce_stats.encode_superseded
+        );
         Ok(())
     }
 

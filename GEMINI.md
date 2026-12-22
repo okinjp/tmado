@@ -72,10 +72,11 @@ loading_animation = true
 loading_animation_ms = 120
 prefetch_neighbors = 1       # Remote 既定 0
 prefetch_idle_delay_ms = 100
-max_pixels = 33554432        # Remote 既定 16777216
+max_pixels = 67108864        # Remote 既定 16777216（Localは48MP/8K向け）
 max_dimension = 4096         # Remote 既定 2560
 cache_bytes = 67108864       # Remote 既定 33554432
 encode_cache_entries = 4     # Remote 既定 2
+encode_delay_ms = 20         # 連続ズーム/パンをまとめる trailing delay
 
 [preview.remote]             # OneDrive / rclone 用の上書き
 delay_ms = 350
@@ -88,7 +89,7 @@ encode_cache_entries = 2
 
 旧トップレベル `preview_debounce_ms` は `preview.delay_ms` の互換エイリアスとして受け付ける（指定時は Local の遅延として優先）。
 その他の関連設定: `image_scale_mode`（既定 `FitAll`）、`image_background`（既定 `Checkerboard`）、`duplicate_preview`（既定 true）。
-プレビューは遅延後にバックグラウンドworkerでデコード/エンコード/構文ハイライトし、読み込み中はブランク領域に対象パスと任意のスピナーを表示する。
+プレビューは遅延後にバックグラウンドworkerでデコード/エンコード/構文ハイライトし、読み込み中はブランク領域に対象パスと任意のスピナーを表示する。エンコードは `encode_delay_ms` で連続操作をまとめて開始する。大きな画像は `max_pixels` で上限を守り、`max_dimension` へ縮小してからキャッシュするため常駐メモリを抑える。8MiB超のファイルは先読みしない。
 
 ### タスク設定（既定値）
 

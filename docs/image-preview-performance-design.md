@@ -188,7 +188,7 @@ pub trait StorageBackend {
 |---|---:|---:|
 | `preview_delay_ms` | 100ms | 350ms |
 | `prefetch_neighbors` | 1 | 0（無効） |
-| `max_pixels` | 32MP | 16MP |
+| `max_pixels` | 64MP | 16MP |
 | `max_dimension` | 4096 | 2560 |
 | 画像キャッシュ | 64MiB | 32MiB（現在画像中心） |
 | エンコードキャッシュ | 4件 | 2件 |
@@ -230,10 +230,11 @@ loading_animation = true       # ローディングアニメーション
 loading_animation_ms = 120     # アニメーション更新間隔
 prefetch_neighbors = 1         # 同一ディレクトリ前後何枚を先読みするか
 prefetch_idle_delay_ms = 100   # アイドル後に先読みを開始するまでの時間
-max_pixels = 33554432          # デコード許容画素数
+max_pixels = 67108864          # デコード許容画素数（Local。Remoteは16777216）
 max_dimension = 4096           # デコード後の最大辺（0で無効）
 cache_bytes = 67108864         # デコード画像キャッシュの上限バイト数
 encode_cache_entries = 4       # エンコード結果キャッシュ件数
+encode_delay_ms = 20           # 連続ズーム/パン/リサイズのエンコードをまとめる trailing delay
 
 [preview.remote]
 delay_ms = 350
@@ -294,7 +295,8 @@ encode_cache_entries = 2
 
 - スレッド方式: 計測上は `spawn_blocking + Semaphore` を推奨。専用スレッド方式との最終選択は
   上記比較表と実測を基に決定する。
-- 画素上限既定値（Local 32MP / Remote 16MP 案）と上限超過時の表示。
+- ~~画素上限既定値（Local 32MP / Remote 16MP 案）と上限超過時の表示。~~
+  → Local 64MP / Remote 16MP を既定値とし、上限超過時は設定変更を促すメッセージを表示。
 - キャッシュ上限の既定値と、エンコードキャッシュのバイト評価方法。
 - プリフェッチ枚数の既定値（前後1枚案）とエンコード先読みを行うか。
 - リモートでサムネイル API（OneDrive）を使うか。
@@ -338,3 +340,38 @@ encode_cache_entries = 2
 
 デバッグビルドでの参考値だが、UI スレッドのブロッキングが画像エンコード・構文ハイライトの
 処理時間から切り離され、キャッシュヒット・先読みで体感の待ち時間が大きく減ることを確認した。
+
+
+## 13. 追加最適化と大きな画像の扱い
+
+### エンコードコアレス
+- `[preview] encode_delay_ms`（既定 20ms）を追加。
+- エンコードworkerはリクエスト到着直後ではなく trailing delay 経過後に最新キーだけを実行する。
+  連続ズーム/パン/リサイズではタイマーがリセットされ、実行中の結果が無駄になる前に
+  最新状態のみ処理する。
+- デバッグ計測（420x626 JPEG）: 5ms間隔の2回エンコード要求で
+  - コアレスなし: 363.2ms（encoded=1, superseded=1）— 1回分のエンコードを破棄
+  - 20msコアレス: 211.3ms（encoded=1, superseded=0）
+
+### 起動時評価の整理
+- 端末プロトコル/フォントサイズは起動時に1回だけ解決し、`PreviewService::set_picker` で固定。
+  エンコードごとの `Picker` 複製を廃止。
+- 起動時の端末クエリを1回化。WezTerm の XTVERSION フォールバックは、
+  SSHセッションで自動判定が Halfblocks になった場合のみ150msで実行する。
+- `App::new` の初期refreshではプレビュー更新を行わず、サービス接続後に1回だけ実行。
+- Explorerの選択中エントリはディレクトリ一覧のメタデータを再利用し、追加のstat/API呼び出しを削減。
+
+### 大きな画像と省リソースの両立
+- Localの `max_pixels` 既定値を **64MP** に引き上げ、48MP写真や8K画像を扱えるようにした。
+  Remoteは16MPのまま（転送・デコード資源を優先して抑制）。
+- デコード後の画像は `max_dimension`（Local 4096px / Remote 2560px）へ高速整数縮小
+  （`thumbnail`）し、その縮小画像だけをメモリキャッシュへ保持する。
+  - デコードは常に同時1件なので、ピークメモリは1画像のデコード分に制限。
+  - 常駐キャッシュは `cache_bytes`（Local 64MiB / Remote 32MiB）のLRUで制限。
+  - 64MPの一時デコードはRGBA換算で約256MBだが、縮小後は約30〜50MB程度に収まる。
+- `max_pixels` 超過時はデコードを拒否し、サイズと `[preview] max_pixels` の変更を促す
+  メッセージを表示する。
+- 8MiBを超える画像ファイルは自動先読み（prefetch）の対象外とし、
+  大きな隣接画像の読み込み・デコードでCPU/メモリを消費しない。
+- 大画像の拡縮・先読みは `thumbnail` / `cache_bytes` / `max_dimension` により
+  「高解像度プレビュー能力」と「常駐・ピーク資源の上限」を両立する。

@@ -81,6 +81,10 @@ pub struct PreviewConfig {
     pub cache_bytes: u64,
     #[serde(default = "default_encode_cache_entries")]
     pub encode_cache_entries: usize,
+    /// Trailing delay before starting an encode, used to coalesce rapid
+    /// zoom/pan/resize changes. 0 disables coalescing.
+    #[serde(default = "default_encode_delay_ms")]
+    pub encode_delay_ms: u64,
     #[serde(default)]
     pub remote: RemotePreviewConfig,
 }
@@ -99,6 +103,7 @@ impl Default for PreviewConfig {
             max_dimension: default_max_dimension(),
             cache_bytes: default_cache_bytes(),
             encode_cache_entries: default_encode_cache_entries(),
+            encode_delay_ms: default_encode_delay_ms(),
             remote: RemotePreviewConfig::default(),
         }
     }
@@ -242,10 +247,11 @@ fn default_loading_animation() -> bool { true }
 fn default_loading_animation_ms() -> u64 { 120 }
 fn default_prefetch_neighbors() -> usize { 1 }
 fn default_prefetch_idle_delay_ms() -> u64 { 100 }
-fn default_max_pixels() -> u64 { 33_554_432 } // 32MP
+fn default_max_pixels() -> u64 { 67_108_864 } // 64MP (covers 48MP photos/8K)
 fn default_max_dimension() -> u32 { 4096 }
 fn default_cache_bytes() -> u64 { 64 * 1024 * 1024 }
 fn default_encode_cache_entries() -> usize { 4 }
+fn default_encode_delay_ms() -> u64 { 20 }
 fn default_remote_delay_ms() -> u64 { 350 }
 fn default_remote_prefetch_neighbors() -> usize { 0 }
 fn default_remote_max_pixels() -> u64 { 16_777_216 } // 16MP
@@ -486,7 +492,7 @@ mod tests {
         let local = config.preview_settings(PreviewPolicy::Local);
         assert_eq!(local.delay_ms, 100);
         assert_eq!(local.prefetch_neighbors, 1);
-        assert_eq!(local.max_pixels, 33_554_432);
+        assert_eq!(local.max_pixels, 67_108_864);
         assert_eq!(local.max_dimension, 4096);
         assert_eq!(local.cache_bytes, 64 * 1024 * 1024);
         assert_eq!(local.encode_cache_entries, 4);
@@ -499,6 +505,7 @@ mod tests {
         assert_eq!(remote.encode_cache_entries, 2);
         assert!(config.preview.loading_animation);
         assert_eq!(config.preview.loading_animation_ms, 120);
+        assert_eq!(config.preview.encode_delay_ms, 20);
     }
 
     #[test]

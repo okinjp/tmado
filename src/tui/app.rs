@@ -31,6 +31,10 @@ pub struct PreviewLoading {
     pub started_at: Instant,
 }
 
+/// Avoid spending CPU/memory on prefetching unusually large image files; the
+/// active selection is still decoded and resource-limited by the worker.
+const PREFETCH_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 pub struct App {
     pub current_dir: PathBuf,
     pub start_dir: PathBuf,
@@ -180,19 +184,6 @@ impl App {
             || std::env::var("TERM_PROGRAM")
                 .map(|program| program.to_ascii_lowercase().contains("wezterm"))
                 .unwrap_or(false);
-        let detected_version = if forced_protocol.is_none() && !in_multiplexer && !env_wezterm {
-            Self::query_terminal_version(250)
-        } else {
-            None
-        };
-        if let Some(version) = &detected_version {
-            log::debug!("Terminal version response: {}", version);
-        }
-        let detected_wezterm = env_wezterm
-            || detected_version
-                .as_deref()
-                .map(|version| version.to_ascii_lowercase().contains("wezterm"))
-                .unwrap_or(false);
         let picker = if forced_protocol == Some(ProtocolType::Halfblocks) {
             Picker::halfblocks()
         } else {
@@ -206,8 +197,22 @@ impl App {
             };
             if let Some(protocol) = forced_protocol {
                 picker.set_protocol_type(protocol);
-            } else if detected_wezterm {
+            } else if env_wezterm {
                 picker.set_protocol_type(ProtocolType::Iterm2);
+            } else if !in_multiplexer
+                && picker.protocol_type() == ProtocolType::Halfblocks
+                && (std::env::var_os("SSH_CONNECTION").is_some()
+                    || std::env::var_os("SSH_TTY").is_some())
+            {
+                // WezTerm over SSH may not forward TERM_PROGRAM/WEZTERM_EXECUTABLE.
+                // Query XTVERSION only as a fallback after protocol detection
+                // already fell back to Halfblocks in an SSH session.
+                if let Some(version) = Self::query_terminal_version(150) {
+                    log::debug!("Terminal version response: {}", version);
+                    if version.to_ascii_lowercase().contains("wezterm") {
+                        picker.set_protocol_type(ProtocolType::Iterm2);
+                    }
+                }
             }
             picker
         };
@@ -287,7 +292,7 @@ impl App {
             slideshow_interval: Duration::from_secs(3),
             last_slideshow_tick: Instant::now(),
         };
-        app.refresh().await?;
+        app.refresh_entries().await?;
         Ok(app)
     }
 
@@ -296,7 +301,12 @@ impl App {
         tx: tokio::sync::mpsc::Sender<crate::tui::events::TuiEvent>,
     ) {
         self.event_tx = Some(tx.clone());
-        self.preview_service = Some(PreviewService::new(tx));
+        let service = PreviewService::new(tx);
+        if let Some(picker) = self.picker.clone() {
+            service.set_picker(picker);
+        }
+        service.set_encode_delay_ms(self.config.preview.encode_delay_ms);
+        self.preview_service = Some(service);
     }
 
     pub fn request_quit(&mut self) -> bool {
@@ -668,14 +678,11 @@ impl App {
                 self.schedule_prefetch();
             } else if let Some(service) = self.preview_service.clone() {
                 if self.preview_pending_key != Some(key) {
-                    if let (Some(orig), Some(picker)) =
-                        (self.original_image.as_ref(), self.picker.as_ref())
-                    {
+                    if let Some(orig) = self.original_image.as_ref() {
                         service.request_encode(EncodeRequest {
                             key,
                             image: orig.clone(),
                             area: inner,
-                            picker: picker.clone(),
                             scale_mode: self.image_scale_mode,
                             zoom: self.preview_zoom,
                             pan: self.preview_pan,
@@ -686,15 +693,17 @@ impl App {
             } else if let (Some(orig), Some(picker)) =
                 (self.original_image.as_ref(), self.picker.as_ref())
             {
-                let result = crate::tui::preview_service::encode_image(EncodeRequest {
-                    key,
-                    image: orig.clone(),
-                    area: inner,
-                    picker: picker.clone(),
-                    scale_mode: self.image_scale_mode,
-                    zoom: self.preview_zoom,
-                    pan: self.preview_pan,
-                })
+                let result = crate::tui::preview_service::encode_image(
+                    EncodeRequest {
+                        key,
+                        image: orig.clone(),
+                        area: inner,
+                        scale_mode: self.image_scale_mode,
+                        zoom: self.preview_zoom,
+                        pan: self.preview_pan,
+                    },
+                    picker,
+                )
                 .ok()
                 .map(Arc::new);
                 self.preview_image = result;
@@ -763,7 +772,7 @@ impl App {
         }
     }
 
-    pub async fn refresh(&mut self) -> Result<()> {
+    async fn refresh_entries(&mut self) -> Result<()> {
         log::debug!("Refreshing directory: {:?}", self.current_dir);
         
         let selected_path = self.table_state.selected()
@@ -811,6 +820,11 @@ impl App {
             self.table_state.select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
         }
         
+        Ok(())
+    }
+
+    pub async fn refresh(&mut self) -> Result<()> {
+        self.refresh_entries().await?;
         self.update_preview().await?;
         Ok(())
     }
@@ -1117,7 +1131,10 @@ impl App {
                 break;
             }
             if let Some(entry) = self.entries.get(selected - offset) {
-                if !entry.is_dir && self.is_image_file(&entry.path) {
+                if !entry.is_dir
+                    && self.is_image_file(&entry.path)
+                    && entry.size <= PREFETCH_MAX_FILE_BYTES
+                {
                     neighbors.push((entry.path.clone(), entry.size, entry.modified));
                     left_count += 1;
                     if left_count >= n {
@@ -1130,7 +1147,10 @@ impl App {
         for offset in 1..len {
             let Some(idx) = selected.checked_add(offset) else { break; };
             let Some(entry) = self.entries.get(idx) else { break; };
-            if !entry.is_dir && self.is_image_file(&entry.path) {
+            if !entry.is_dir
+                && self.is_image_file(&entry.path)
+                && entry.size <= PREFETCH_MAX_FILE_BYTES
+            {
                 neighbors.push((entry.path.clone(), entry.size, entry.modified));
                 right_count += 1;
                 if right_count >= n {
@@ -1243,6 +1263,17 @@ impl App {
         let backend = Arc::clone(&self.backend);
         let config = self.config.clone();
         let service = self.preview_service.clone();
+        // Explorer entries already carry metadata from directory listing;
+        // reuse it instead of issuing another stat/remote API call.
+        let known_meta = if self.view_mode == ViewMode::Explorer {
+            let selected = self.table_state.selected().unwrap_or(0);
+            self.entries
+                .get(selected)
+                .filter(|entry| entry.path == path)
+                .cloned()
+        } else {
+            None
+        };
 
         let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == path).unwrap_or(false);
         let is_current = self.config.show_current && path == self.current_dir;
@@ -1260,7 +1291,11 @@ impl App {
             } else if is_current {
                 PreviewData::Text(format!("Current Directory: {}", path.display()))
             } else {
-                match backend.get_metadata(&path).await {
+                let meta_result = match known_meta {
+                    Some(meta) => Ok(meta),
+                    None => backend.get_metadata(&path).await,
+                };
+                match meta_result {
                     Ok(meta) if meta.is_dir => {
                         match backend.list_directory(&path).await {
                             Ok(entries) => PreviewData::Directory(entries),
