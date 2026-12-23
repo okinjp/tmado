@@ -1,5 +1,5 @@
 use ratatui::{
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, List, ListItem},
     layout::{Rect, Layout, Direction, Constraint},
     style::{Color, Style},
     Frame,
@@ -7,6 +7,7 @@ use ratatui::{
 use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
 use crate::tui::app::{App, Focus, ViewMode};
+use crate::tui::components::preview::render_preview_pane;
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{list_row_at, rect_contains};
 
@@ -91,32 +92,7 @@ impl Component for DuplicateComponent {
         );
 
         if let Some(p_area) = preview_area {
-            let pb = Block::default()
-                .title(app.preview_title_for_width(p_area.width))
-                .borders(Borders::ALL)
-                .border_style(if app.focus == Focus::Preview { 
-                    Style::default().fg(theme_color) 
-                } else { 
-                    Style::default() 
-                });
-            
-            if app.has_image_preview() {
-                app.render_image_preview(f, p_area, pb);
-            } else if !app.preview_lines.is_empty() {
-                let inner = pb.inner(p_area);
-                f.render_widget(pb, p_area);
-                if let Some(paragraph) = app.preview_paragraph() {
-                    f.render_widget(paragraph, inner);
-                }
-            } else {
-                f.render_widget(
-                    Paragraph::new(app.preview_content.as_str())
-                        .block(pb)
-                        .scroll((app.preview_scroll, 0))
-                        .wrap(ratatui::widgets::Wrap { trim: false }), 
-                    p_area
-                );
-            }
+            render_preview_pane(f, p_area, app, app.focus == Focus::Preview);
         }
     }
 

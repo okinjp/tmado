@@ -118,7 +118,10 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
 - 履歴は `history_limit` 超過時に古い完了タスクから削除する。実行中・待機中タスクは削除しない。
 - TUI 操作:
   - ステータスバーに実行中/待機中数と最新進捗を表示する。
-  - Tasks 画面 (`t`): `x` / `c` で選択中タスクをキャンセル、`Enter` で結果またはターミナルを開く、`Esc` で戻る。
+  - Search Results 画面: Files/Previewと同じ左右ペイン関係。一覧は `Up/Down`・`Shift+Up/Down`・`PageUp/PageDown`・`e` Edit・`Enter/Right` 位置ジャンプ・`Tab` でPreviewへ。Previewは共通描画（ローディング/画像/Edit Terminal）で、`n/p`・スライドショーはSearch Results内を移動する。
+  - Tasks 画面 (`t`): 専用コンポーネントでTask一覧とDetailsを表示。`selected_task_id` で新規追加・履歴削除後も選択を維持し、Detailsは `TaskRecord` から直接描画して進捗・完了へ追従（スクロール維持）。一覧は `x` / `c`・`Ctrl+C` でキャンセル、`Enter/Right` で結果またはターミナルを開く、`Tab` でDetails、Detailsは `Up/Down/PageUp/PageDown/Home/End` スクロール、`Ctrl+C` キャンセル、`Esc` で一覧→Explorer。
+  - StatusBarヒントは `(view_mode, focus)` ごとに切り替え、Tasks DetailsにはPreview専用キー（`e`等）を表示しない。Guideの初期セクションはTasksでは常にFiles、Search PreviewではPreview/Edit。
+  - `refresh_current_view`: Tasksではタスク選択同期のみ（ディレクトリ非更新）、Searchでは選択Previewとディレクトリを更新して検索結果集合は維持。
   - `Ctrl-C`: Tasks 画面では選択タスク、それ以外では最新の実行中タスクをキャンセルする（ターミナルフォーカス中は子プロセスへ送信）。
   - `Esc` は画面遷移のみでタスクをキャンセルしない。
   - ターミナル/エディタフォーカス中: `Esc` は即座に子プロセスへ転送し、500ms以内の2回目でデタッチする。`Ctrl+]` はグローバル復旧キーとして端末/モーダル/プレビューからExplorerへ戻る。`Ctrl+A` も子プロセスへ転送する。子プロセスの mouse mode/encoding に従いTerminalペイン内のマウス入力を転送する。

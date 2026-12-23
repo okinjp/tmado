@@ -98,18 +98,27 @@ dd4x --onedrive-auth
 - **Up / Down / PageUp / PageDown / ホイール**: 現在セクションのスクロール。
 - Informationセクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す（セッション限定、設定ファイルへは保存しない）。
 
+#### Search Results 画面
+- **Up / Down / Shift+Up・Down / PageUp・PageDown**: 結果選択（Previewが追従）。
+- **Enter / 右矢印 / ダブルクリック**: 結果のファイル位置へジャンプ。
+- **e**: 選択結果をEditで開く（画像表示中は不可）。
+- **Tab**: 一覧 ↔ Preview のフォーカス切替。Previewの **Esc** は一覧へ戻る。
+- **Esc（一覧）**: Explorerへ戻る。
+- Previewは通常のPreviewと同じ操作（テキストスクロール、画像ズーム/パン、`n/p`でSearch Results内の前後画像、ダブルクリックEdit、`e` Edit）。
+
 #### タスク画面
-- **Up / Down**: 選択。
+- **Up / Down / Shift+Up・Down / PageUp・PageDown**: タスク選択（右Detailsが追従）。
 - **x / c**: 選択中タスクをキャンセル。
-- **Enter / 右矢印**: 結果へジャンプ / 実行中ターミナルを開く。
-- **Esc**: 戻る。
+- **Enter / 右矢印 / ダブルクリック**: 結果へジャンプ / 実行中ターミナルを開く。
+- **Tab**: 一覧 ↔ Details のフォーカス切替。Detailsでは **Up/Down/PageUp/PageDown/Home/End** でスクロール、**Ctrl-C** で選択タスクをキャンセル。
+- **Esc**: Details → 一覧 → Explorer の順に戻る。
 - **Ctrl-C**: タスク画面では選択中タスク、それ以外では最新の実行中タスクをキャンセル。
+- タスク追加・進捗・完了に追従し、選択中タスクはTask IDで保持されます。
 
 #### マウス操作
-- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く。
-- **右クリック**: ファイル上でアクションメニューを表示。
-- **ホイール**: ファイル一覧は1ノッチ1行、プレビューはスクロール/パン（3ステップ）。
+- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasksでは開く/位置へジャンプ）。
 - **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定Action）。
+- **ホイール**: 一覧は1ノッチ1行、Preview/Detailsはスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません。
 - **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックでGuide表示 / 再取得。
 
 ## 設定

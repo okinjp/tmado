@@ -126,6 +126,16 @@ pub fn scroll_window_for_selection(
 
 pub const LIST_WHEEL_STEP: i32 = 1;
 
+pub fn progress_bar(current: u64, total: u64, width: usize) -> String {
+    if total == 0 || width == 0 {
+        return String::new();
+    }
+    let clamped = current.min(total);
+    let filled = ((clamped as f64 / total as f64) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
 pub fn page_step(visible: usize) -> usize {
     visible.saturating_sub(1).max(1)
 }

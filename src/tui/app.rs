@@ -117,6 +117,8 @@ pub struct App {
     pub input_value: String,
     pub notifications: NotificationCenter,
     pub task_manager: TaskManager,
+    pub selected_task_id: Option<TaskId>,
+    pub task_details_scroll: u16,
     pub config: Config,
     pub syntax_set: Option<Arc<SyntaxSet>>,
     pub theme_set: Option<Arc<ThemeSet>>,
@@ -421,6 +423,8 @@ impl App {
             input_value: String::new(),
             notifications: NotificationCenter::new(),
             task_manager,
+            selected_task_id: None,
+            task_details_scroll: 0,
             config: final_config.clone(),
             syntax_set: None,
             theme_set: None,
@@ -647,6 +651,35 @@ impl App {
         } else {
             PreviewPaneMode::Preview
         }
+    }
+
+    pub fn theme_color(&self) -> Color {
+        match self.config.theme_color.to_lowercase().as_str() {
+            "blue" => Color::Blue,
+            "green" => Color::Green,
+            "cyan" => Color::Cyan,
+            _ => Color::Yellow,
+        }
+    }
+
+    pub fn focus_list_pane(&mut self) {
+        self.focus = match self.view_mode {
+            ViewMode::Duplicates => Focus::DuplicateGroups,
+            _ => Focus::Explorer,
+        };
+    }
+
+    pub fn focus_detail_pane(&mut self) {
+        self.focus = Focus::Preview;
+    }
+
+    pub fn is_list_pane_focused(&self) -> bool {
+        self.focus == Focus::Explorer
+            || matches!(self.focus, Focus::DuplicateGroups | Focus::DuplicatePaths)
+    }
+
+    pub fn is_detail_pane_focused(&self) -> bool {
+        self.focus == Focus::Preview
     }
 
     fn preview_target_path(&self) -> Option<PathBuf> {
@@ -1207,6 +1240,10 @@ impl App {
     }
 
     pub async fn refresh_current_view(&mut self) -> Result<()> {
+        if self.view_mode == ViewMode::Tasks {
+            self.sync_task_selection();
+            return Ok(());
+        }
         if let Some(path) = self.current_preview_path() {
             self.invalidate_preview_cache_for(&path);
         }
@@ -1318,61 +1355,254 @@ impl App {
         }
     }
 
-    fn task_details_text(&self) -> String {
+    pub fn selected_task(&self) -> Option<&crate::tui::tasks::TaskRecord> {
         let selected = self.list_state.selected().unwrap_or(0);
-        let Some(task) = self.task_manager.tasks().iter().rev().nth(selected) else {
-            return String::new();
+        self.task_manager.tasks().iter().rev().nth(selected)
+    }
+
+    pub fn task_details_text(&self) -> String {
+        let Some(task) = self.selected_task() else {
+            return "No tasks yet.\n\nStart a keyword search with s, duplicate search with d, open an editor with e, or run an action with a from Explorer.".to_string();
+        };
+        let type_label = match &task.kind {
+            TaskKind::DuplicateSearch { .. } => "Duplicate Search",
+            TaskKind::KeywordSearch { .. } => "Keyword Search",
+            TaskKind::Terminal { .. } => "Terminal",
+            TaskKind::Action { .. } => "Action",
+            TaskKind::BulkAction { .. } => "Bulk Action",
         };
         let mut details = format!(
-            "Description: {}\nStatus: {}\nStarted: {}\nCWD: {}\n",
+            " Task #{}\n Type        : {}\n Description : {}\n Status      : {}\n Started     : {}\n",
+            task.id,
+            type_label,
             task.description,
             task.status.label(),
-            task.timestamp.format("%Y-%m-%d %H:%M:%S"),
-            task.cwd.display()
+            task.timestamp.format("%Y-%m-%d %H:%M:%S")
         );
         if let Some(finished) = task.finished_at {
+            let duration = finished
+                .signed_duration_since(task.timestamp)
+                .num_seconds()
+                .max(0);
             details.push_str(&format!(
-                "Finished: {}\n",
-                finished.format("%Y-%m-%d %H:%M:%S")
+                " Finished    : {} (elapsed {}s)\n",
+                finished.format("%Y-%m-%d %H:%M:%S"),
+                duration
             ));
+        } else if task.status.is_active() {
+            let elapsed = chrono::Local::now()
+                .signed_duration_since(task.timestamp)
+                .num_seconds()
+                .max(0);
+            details.push_str(&format!(" Elapsed     : {}s\n", elapsed));
         }
-        if let TaskStatus::Failed(error) = &task.status {
-            details.push_str(&format!("Error: {}\n", error));
-        }
-        if let Some(progress) = &task.progress {
-            details.push_str(&format!("Progress: {}\n", progress.message));
-            if progress.total > 0 {
+        details.push_str(&format!(" CWD         : {}\n", task.cwd.display()));
+        if task.status == TaskStatus::Queued {
+            let queue_pos = if task.kind.class() == TaskClass::Terminal {
+                self.task_manager
+                    .terminal_queue
+                    .iter()
+                    .position(|job| job.id == task.id)
+                    .map(|pos| (pos + 1, self.task_manager.max_terminals()))
+            } else {
+                self.task_manager
+                    .scan_queue
+                    .iter()
+                    .position(|id| *id == task.id)
+                    .map(|pos| (pos + 1, self.task_manager.max_concurrent()))
+            };
+            if let Some((pos, limit)) = queue_pos {
                 details.push_str(&format!(
-                    "  {}/{} ({})\n",
-                    progress.current, progress.total, progress.phase
+                    " Queue       : position #{} ({} running max)\n",
+                    pos, limit
                 ));
             }
         }
-        if let Some(message) = &task.result_message {
-            details.push_str(&format!("Result: {}\n", message));
+        if task.status == TaskStatus::Cancelling {
+            details.push_str(" Cancellation requested; waiting for worker to stop...\n");
         }
-        details.push_str("\nResults Summary:\n");
+        if let TaskStatus::Failed(error) = &task.status {
+            details.push_str(&format!(" Error       : {}\n", error));
+        }
+        if let Some(progress) = &task.progress {
+            details.push_str("\n Progress\n");
+            details.push_str(&format!("   {}\n", progress.message));
+            if progress.total > 0 {
+                let pct = (progress.current.min(progress.total) as f64
+                    / progress.total as f64
+                    * 100.0)
+                    .round();
+                details.push_str(&format!(
+                    "   [{}] {:.0}% ({}/{}) {}\n",
+                    crate::tui::ui::progress_bar(progress.current, progress.total, 12),
+                    pct,
+                    progress.current,
+                    progress.total,
+                    progress.phase
+                ));
+            }
+        }
+        details.push_str("\n Result\n");
+        if let Some(message) = &task.result_message {
+            details.push_str(&format!("   {}\n", message));
+        } else {
+            details.push_str("   (no result message yet)\n");
+        }
+        details.push_str("\n Results Summary\n");
         if let Some(data) = &task.result {
             match data {
                 TaskData::Duplicates(groups) => {
-                    details.push_str(&format!("{} duplicate groups found.\n", groups.len()));
+                    details.push_str(&format!("   {} duplicate groups found.\n", groups.len()));
                     for (h, p) in groups.iter().take(5) {
                         details.push_str(&format!(
-                            "  - {}...: {} files\n",
+                            "   - {}...: {} files\n",
                             &h[..h.len().min(8)],
                             p.len()
                         ));
                     }
+                    if groups.len() > 5 {
+                        details.push_str(&format!(
+                            "   ... and {} more groups\n",
+                            groups.len() - 5
+                        ));
+                    }
                 }
                 TaskData::Search(matches) => {
-                    details.push_str(&format!("{} matches found.\n", matches.len()));
+                    details.push_str(&format!("   {} matches found.\n", matches.len()));
                     for p in matches.iter().take(10) {
-                        details.push_str(&format!("  - {}\n", p.display()));
+                        details.push_str(&format!("   - {}\n", p.display()));
+                    }
+                    if matches.len() > 10 {
+                        details.push_str(&format!(
+                            "   ... and {} more matches\n",
+                            matches.len() - 10
+                        ));
                     }
                 }
             }
+        } else {
+            details.push_str("   (pending)\n");
         }
         details
+    }
+
+    pub fn task_details_title(&self) -> String {
+        match self.selected_task() {
+            Some(task) => format!(" Task #{} - {} ", task.id, task.status.label()),
+            None => " Task Details ".to_string(),
+        }
+    }
+
+    pub fn select_task_row(&mut self, row: usize) {
+        let total = self.task_manager.tasks().len();
+        if total == 0 {
+            self.list_state.select(None);
+            self.selected_task_id = None;
+            self.task_details_scroll = 0;
+            return;
+        }
+        let row = row.min(total - 1);
+        let old_id = self.selected_task_id;
+        self.list_state.select(Some(row));
+        let id = self
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .nth(row)
+            .map(|t| t.id);
+        self.selected_task_id = id;
+        if old_id != id {
+            self.task_details_scroll = 0;
+        }
+    }
+
+    pub fn sync_task_selection(&mut self) -> bool {
+        if self.view_mode != ViewMode::Tasks {
+            return false;
+        }
+        let total = self.task_manager.tasks().len();
+        let old_selected = self.list_state.selected();
+        let old_id = self.selected_task_id;
+        if total == 0 {
+            self.list_state.select(None);
+            self.selected_task_id = None;
+            let changed = old_selected.is_some() || old_id.is_some() || self.task_details_scroll != 0;
+            self.task_details_scroll = 0;
+            return changed;
+        }
+        let found = self.selected_task_id.and_then(|id| {
+            self.task_manager
+                .tasks()
+                .iter()
+                .rev()
+                .position(|t| t.id == id)
+        });
+        let row = found.unwrap_or_else(|| old_selected.unwrap_or(0).min(total - 1));
+        let id = self
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .nth(row)
+            .map(|t| t.id);
+        let changed = old_selected != Some(row) || old_id != id;
+        if old_id != id {
+            self.task_details_scroll = 0;
+        }
+        self.list_state.select(Some(row));
+        self.selected_task_id = id;
+        changed
+    }
+
+    pub async fn enter_tasks_view(&mut self) {
+        self.view_mode = ViewMode::Tasks;
+        self.focus = Focus::Explorer;
+        self.slideshow_active = false;
+        if self
+            .selected_task_id
+            .and_then(|id| self.task_manager.get(id))
+            .is_none()
+        {
+            self.selected_task_id = self.task_manager.tasks().last().map(|t| t.id);
+        }
+        self.sync_task_selection();
+        let _ = self.update_preview().await;
+    }
+
+    pub async fn enter_search_view(&mut self, results: Vec<PathBuf>) {
+        self.view_mode = ViewMode::Search;
+        self.focus = Focus::Explorer;
+        self.slideshow_active = false;
+        self.search_results = results;
+        self.preview_last_click = None;
+        self.last_click = None;
+        if self.search_results.is_empty() {
+            self.list_state.select(None);
+        } else {
+            self.list_state.select(Some(0));
+        }
+        self.preview_scroll = 0;
+        let _ = self.update_preview().await;
+    }
+
+    pub async fn open_search_result_location(&mut self, path: PathBuf) -> Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        self.current_dir = parent.to_path_buf();
+        self.view_mode = ViewMode::Explorer;
+        self.focus = Focus::Explorer;
+        self.slideshow_active = false;
+        self.menu_position = None;
+        self.preview_last_click = None;
+        self.last_click = None;
+        self.refresh_entries().await?;
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+            self.table_state.select(Some(idx));
+        }
+        self.update_preview().await?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1674,14 +1904,18 @@ impl App {
 
         if self.view_mode == ViewMode::Tasks {
             self.active_terminal = None;
-            self.preview_content = self.task_details_text();
+            self.preview_content.clear();
             return Ok(());
         }
 
         let path = match self.current_preview_path() {
             Some(p) => p,
             None => {
-                self.preview_content = String::new();
+                self.preview_content = if self.view_mode == ViewMode::Search {
+                    "No matches.\n\nPress s in Explorer to start a search, or Esc to go back.".to_string()
+                } else {
+                    String::new()
+                };
                 self.active_terminal = None;
                 return Ok(());
             }
@@ -1840,6 +2074,17 @@ impl App {
             self.clamp_preview_pan();
             return self.preview_pan.1 != old;
         }
+        self.move_list_selection_raw(delta)
+    }
+
+    /// Move the list selection in the current view regardless of which pane
+    /// currently has keyboard focus (used for hover-wheel scrolling).
+    pub fn move_list_selection(&mut self, mut delta: i32) -> bool {
+        if self.config.reverse_scroll { delta = -delta; }
+        self.move_list_selection_raw(delta)
+    }
+
+    fn move_list_selection_raw(&mut self, delta: i32) -> bool {
         let (current, max): (usize, usize) = match self.view_mode {
             ViewMode::Explorer => {
                 if self.action_menu_open { (self.action_menu_state.selected().unwrap_or(0), self.config.actions.len()) }
@@ -1858,7 +2103,7 @@ impl App {
             ViewMode::Tasks => (self.list_state.selected().unwrap_or(0), self.task_manager.tasks().len()),
         };
         if max == 0 { return false; }
-        let next = if delta > 0 { (current + delta as usize).min(max.saturating_sub(1)) } 
+        let next = if delta > 0 { (current + delta as usize).min(max.saturating_sub(1)) }
                    else { current.saturating_sub(delta.unsigned_abs() as usize) };
         if next == current { return false; }
         match self.view_mode {
@@ -1870,7 +2115,22 @@ impl App {
                 if self.focus == Focus::DuplicateGroups { self.list_state.select(Some(next)); self.path_list_state.select(Some(0)); }
                 else if self.focus == Focus::DuplicatePaths { self.path_list_state.select(Some(next)); }
             },
-            ViewMode::Search | ViewMode::Tasks => self.list_state.select(Some(next)),
+            ViewMode::Search => self.list_state.select(Some(next)),
+            ViewMode::Tasks => {
+                let old_id = self.selected_task_id;
+                self.list_state.select(Some(next));
+                let id = self
+                    .task_manager
+                    .tasks()
+                    .iter()
+                    .rev()
+                    .nth(next)
+                    .map(|t| t.id);
+                self.selected_task_id = id;
+                if old_id != id {
+                    self.task_details_scroll = 0;
+                }
+            }
         }
         true
     }
@@ -2171,6 +2431,8 @@ impl App {
                 }
             }
             (ViewMode::Explorer, Focus::Preview) | (ViewMode::Explorer, Focus::Terminal) => Focus::Explorer,
+            (ViewMode::Search | ViewMode::Tasks, Focus::Explorer) => Focus::Preview,
+            (ViewMode::Search | ViewMode::Tasks, Focus::Preview) => Focus::Explorer,
             (ViewMode::Duplicates, Focus::DuplicateGroups) => Focus::DuplicatePaths,
             (ViewMode::Duplicates, Focus::DuplicatePaths) => Focus::Preview,
             (ViewMode::Duplicates, Focus::Preview) => Focus::DuplicateGroups,
@@ -2191,10 +2453,29 @@ impl App {
     }
 
     pub async fn next_image(&mut self) -> Result<()> {
+        if self.view_mode == ViewMode::Search {
+            if self.search_results.is_empty() { self.slideshow_active = false; return Ok(()); }
+            let current = self.list_state.selected().unwrap_or(0).min(self.search_results.len() - 1);
+            let len = self.search_results.len();
+            for i in 1..len {
+                let idx = (current + i) % len;
+                if self.is_image_file(&self.search_results[idx]) {
+                    self.list_state.select(Some(idx));
+                    self.update_preview().await?;
+                    self.last_slideshow_tick = Instant::now();
+                    return Ok(());
+                }
+            }
+            let is_current_image = self.search_results.get(current)
+                .map(|p| self.is_image_file(p)).unwrap_or(false);
+            if is_current_image { self.last_slideshow_tick = Instant::now(); }
+            else { self.slideshow_active = false; }
+            return Ok(());
+        }
         if self.entries.is_empty() { self.slideshow_active = false; return Ok(()); }
         let current = self.table_state.selected().unwrap_or(0);
         let len = self.entries.len();
-        
+
         for i in 1..len {
             let idx = (current + i) % len;
             if let Some(entry) = self.entries.get(idx) {
@@ -2219,10 +2500,29 @@ impl App {
     }
 
     pub async fn prev_image(&mut self) -> Result<()> {
+        if self.view_mode == ViewMode::Search {
+            if self.search_results.is_empty() { self.slideshow_active = false; return Ok(()); }
+            let current = self.list_state.selected().unwrap_or(0).min(self.search_results.len() - 1);
+            let len = self.search_results.len();
+            for i in 1..len {
+                let idx = (current + len - i) % len;
+                if self.is_image_file(&self.search_results[idx]) {
+                    self.list_state.select(Some(idx));
+                    self.update_preview().await?;
+                    self.last_slideshow_tick = Instant::now();
+                    return Ok(());
+                }
+            }
+            let is_current_image = self.search_results.get(current)
+                .map(|p| self.is_image_file(p)).unwrap_or(false);
+            if is_current_image { self.last_slideshow_tick = Instant::now(); }
+            else { self.slideshow_active = false; }
+            return Ok(());
+        }
         if self.entries.is_empty() { self.slideshow_active = false; return Ok(()); }
         let current = self.table_state.selected().unwrap_or(0);
         let len = self.entries.len();
-        
+
         for i in 1..len {
             let idx = (current + len - i) % len;
             if let Some(entry) = self.entries.get(idx) {
@@ -2622,16 +2922,15 @@ impl App {
                     self.duplicates = d;
                     self.view_mode = ViewMode::Duplicates;
                     self.focus = Focus::DuplicateGroups;
+                    self.list_state.select(Some(0));
+                    self.path_list_state.select(Some(0));
+                    let _ = self.update_preview().await;
                 }
                 (TaskKind::KeywordSearch { .. }, TaskData::Search(s)) => {
-                    self.search_results = s;
-                    self.view_mode = ViewMode::Search;
-                    self.focus = Focus::Explorer;
+                    self.enter_search_view(s).await;
                 }
                 _ => return,
             }
-            self.list_state.select(Some(0));
-            let _ = self.update_preview().await;
         }
     }
 
@@ -2661,11 +2960,7 @@ impl App {
             TaskKind::KeywordSearch { .. } => {
                 if status == TaskStatus::Finished {
                     if let Some(TaskData::Search(s)) = result {
-                        self.search_results = s;
-                        self.view_mode = ViewMode::Search;
-                        self.focus = Focus::Explorer;
-                        self.list_state.select(Some(0));
-                        let _ = self.update_preview().await;
+                        self.enter_search_view(s).await;
                     }
                 } else {
                     self.notify(NotificationLevel::Error, "Task is still running");
@@ -2984,6 +3279,9 @@ impl App {
             changed = true;
         }
         if self.process_task_events() {
+            changed = true;
+        }
+        if self.view_mode == ViewMode::Tasks && self.sync_task_selection() {
             changed = true;
         }
         changed

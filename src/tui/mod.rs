@@ -31,6 +31,7 @@ use components::input_box::InputBoxComponent;
 use components::action_form::ActionFormComponent;
 use components::duplicate::DuplicateComponent;
 use components::search::SearchComponent;
+use components::task::TaskComponent;
 use components::quit_confirm::QuitConfirmComponent;
 use crate::tui::ui::{rect_contains, InputLayer};
 use crate::tui::events::{TuiEvent, BackendEvent};
@@ -89,6 +90,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
     let mut action_form = ActionFormComponent::new();
     let mut duplicate = DuplicateComponent::new();
     let mut search = SearchComponent::new();
+    let mut task = TaskComponent::new();
     let mut quit_confirm = QuitConfirmComponent::new();
 
     let mut should_redraw = true;
@@ -134,8 +136,11 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     ViewMode::Duplicates => {
                         duplicate.draw(f, main_chunks[0], &mut app);
                     }
-                    ViewMode::Search | ViewMode::Tasks => {
+                    ViewMode::Search => {
                         search.draw(f, main_chunks[0], &mut app);
+                    }
+                    ViewMode::Tasks => {
+                        task.draw(f, main_chunks[0], &mut app);
                     }
                 }
 
@@ -267,8 +272,11 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                                 }
                                 Message::Consume
                             }
-                            ViewMode::Search | ViewMode::Tasks => {
+                            ViewMode::Search => {
                                 search.handle_event(&event, &mut app).await?
+                            }
+                            ViewMode::Tasks => {
+                                task.handle_event(&event, &mut app).await?
                             }
                             ViewMode::Duplicates => {
                                 duplicate.handle_event(&event, &mut app).await?
@@ -283,11 +291,14 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                     // Focused component key dispatch (view mode takes precedence over
                     // Focus::Explorer for Search/Tasks and Duplicates).
                     let msg = match (app.view_mode, app.focus) {
-                        (ViewMode::Search | ViewMode::Tasks, Focus::Preview) => {
+                        (ViewMode::Search, Focus::Preview) => {
                             preview.handle_event(&event, &mut app).await?
                         }
-                        (ViewMode::Search | ViewMode::Tasks, _) => {
+                        (ViewMode::Search, _) => {
                             search.handle_event(&event, &mut app).await?
+                        }
+                        (ViewMode::Tasks, _) => {
+                            task.handle_event(&event, &mut app).await?
                         }
                         (ViewMode::Duplicates, Focus::Preview) => {
                             preview.handle_event(&event, &mut app).await?
@@ -3055,4 +3066,526 @@ mod tests {
         assert_eq!(App::parse_terminal_version_response(b"noise"), None);
         assert!(App::query_terminal_version(10).is_none());
     }
+
+    #[tokio::test]
+    async fn test_search_pane_focus_navigation_wheel_and_esc() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::search::SearchComponent;
+        use crate::tui::components::Component;
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            let p = dir.path().join(format!("f{:02}.txt", i));
+            std::fs::write(&p, format!("file {}", i))?;
+            paths.push(p);
+        }
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        let table_before = app.table_state.selected();
+        app.enter_search_view(paths.clone()).await;
+        assert_eq!(app.view_mode, ViewMode::Search);
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.list_state.selected(), Some(0));
+
+        let mut search = SearchComponent::new();
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
+
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        // Boundary movement must not reload the preview.
+        let request_id = app.preview_request_id;
+        search.handle_event(&key(KeyCode::Up), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(0));
+        assert_eq!(app.preview_request_id, request_id);
+
+        search.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(1));
+        assert_eq!(app.preview_request_id, request_id + 1);
+
+        // reverse_scroll applies to keyboard and wheel list navigation.
+        app.config.reverse_scroll = true;
+        app.list_state.select(Some(2));
+        search.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(1));
+        app.config.reverse_scroll = false;
+
+        search
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.list_state.selected(), Some(11));
+        search.handle_event(&key(KeyCode::PageUp), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(0));
+        search.handle_event(&key(KeyCode::PageDown), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(11));
+
+        // Tab switches panes; Esc in Preview returns to list without leaving Search.
+        search.handle_event(&key(KeyCode::Tab), &mut app).await?;
+        assert_eq!(app.focus, Focus::Preview);
+        preview.handle_event(&key(KeyCode::Esc), &mut app).await?;
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.view_mode, ViewMode::Search);
+        search.handle_event(&key(KeyCode::Tab), &mut app).await?;
+        assert_eq!(app.focus, Focus::Preview);
+        preview.handle_event(&key(KeyCode::Tab), &mut app).await?;
+        assert_eq!(app.focus, Focus::Explorer);
+
+        // Hover-wheel on the list moves selection without stealing focus.
+        app.list_state.select(Some(2));
+        app.focus = Focus::Preview;
+        terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
+        let list_rect = app.ui_layout.list;
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: list_rect.x + 2,
+            row: list_rect.y + 2,
+            modifiers: KeyModifiers::empty(),
+        };
+        search.handle_event(&Event::Mouse(wheel), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(3));
+        assert_eq!(app.focus, Focus::Preview);
+        assert_eq!(app.table_state.selected(), table_before);
+
+        // Esc on the list leaves Search for Explorer.
+        app.focus = Focus::Explorer;
+        search.handle_event(&key(KeyCode::Esc), &mut app).await?;
+        assert_eq!(app.view_mode, ViewMode::Explorer);
+        assert_eq!(app.focus, Focus::Explorer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_search_preview_shared_render_image_nav_and_edit_terminal() -> Result<()> {
+        use crate::core::terminal::TerminalSession;
+        use crate::tui::app::PreviewLoading;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::search::SearchComponent;
+        use crate::tui::components::Component;
+        use crate::tui::events::PreviewData;
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let text_path = dir.path().join("a.txt");
+        let img1 = dir.path().join("one.png");
+        let img2 = dir.path().join("two.png");
+        std::fs::write(&text_path, "hello")?;
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(&img1)?;
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([4, 5, 6, 255])).save(&img2)?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        let table_before = app.table_state.selected();
+        app.enter_search_view(vec![text_path.clone(), img1.clone(), img2.clone()])
+            .await;
+        app.list_state.select(Some(1));
+        app.update_preview().await?;
+        app.apply_preview_data(
+            img1.clone(),
+            PreviewData::Image(image::open(&img1)?),
+        );
+
+        let mut preview = PreviewComponent::new();
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        preview.handle_event(&key(KeyCode::Char('n')), &mut app).await?;
+        assert_eq!(app.list_state.selected(), Some(2));
+        assert_eq!(app.table_state.selected(), table_before);
+
+        // Loading placeholder is shared with Explorer Preview.
+        app.preview_loading = Some(PreviewLoading {
+            path: text_path.clone(),
+            started_at: std::time::Instant::now(),
+        });
+        app.original_image = None;
+        app.preview_image = None;
+        app.preview_loading = Some(PreviewLoading {
+            path: text_path.clone(),
+            started_at: std::time::Instant::now(),
+        });
+        let mut search = SearchComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Loading"));
+        app.preview_loading = None;
+
+        // `e` on the Search list enters Edit using a shared terminal render path.
+        let session = TerminalSession::new("exec sleep 5", dir.path(), 5, 20)?;
+        app.terminals.insert(text_path.clone(), session);
+        app.list_state.select(Some(0));
+        app.focus = Focus::Explorer;
+        search.handle_event(&key(KeyCode::Char('e')), &mut app).await?;
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.active_terminal, Some(text_path.clone()));
+        assert_eq!(app.view_mode, ViewMode::Search);
+        terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
+        assert!(app.ui_layout.terminal_inner.is_some());
+        app.active_terminal = None;
+        app.focus = Focus::Explorer;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_search_preview_double_click_edit_requires_three_clicks_from_results() -> Result<()> {
+        use crate::tui::components::search::SearchComponent;
+        use crate::tui::components::Component;
+        use crossterm::event::Event;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        app.enter_search_view(vec![note.clone()]).await;
+        let mut search = SearchComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
+        let detail = app.ui_layout.detail;
+        let click = mouse_left_down(detail.x + 2, detail.y + 2);
+
+        search.handle_event(&Event::Mouse(click), &mut app).await?;
+        assert_eq!(app.focus, Focus::Preview);
+        assert!(app.task_manager.tasks().is_empty());
+        search.handle_event(&Event::Mouse(click), &mut app).await?;
+        assert!(app.task_manager.tasks().is_empty());
+        search.handle_event(&Event::Mouse(click), &mut app).await?;
+        assert_eq!(app.focus, Focus::Terminal);
+        assert!(app.active_terminal.is_some());
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        if let Some(task) = app.task_manager.tasks().last() {
+            app.cancel_task_by_id(task.id);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tasks_selection_identity_live_details_and_detail_keys() -> Result<()> {
+        use crate::tui::components::task::TaskComponent;
+        use crate::tui::components::Component;
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskProgress, TaskStatus, TaskUpdate};
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        let (id1, _) = app.task_manager.add_task(
+            TaskKind::KeywordSearch {
+                root: dir.path().to_path_buf(),
+                query: "needle".into(),
+            },
+            "Search 'needle' in a workspace with a deliberately long description for wrapping".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(id1);
+        let (id2, _) = app.task_manager.add_task(
+            TaskKind::DuplicateSearch {
+                root: dir.path().to_path_buf(),
+            },
+            "Duplicates".into(),
+            dir.path().to_path_buf(),
+        );
+        let (id3, _) = app.task_manager.add_task(
+            TaskKind::Terminal {
+                path: dir.path().join("term"),
+                command: "echo hello".into(),
+            },
+            "Terminal".into(),
+            dir.path().to_path_buf(),
+        );
+
+        app.enter_tasks_view().await;
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.selected_task_id, Some(id3));
+
+        let mut task = TaskComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|f| task.draw(f, f.area(), &mut app))?;
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        task.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.selected_task_id, Some(id2));
+        task.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.selected_task_id, Some(id1));
+        assert_eq!(app.list_state.selected(), Some(2));
+
+        // Adding a newer task preserves the selected task identity.
+        let (id4, _) = app.task_manager.add_task(
+            TaskKind::BulkAction {
+                name: "Bulk".into(),
+                commands: vec!["true".into()],
+            },
+            "Bulk".into(),
+            dir.path().to_path_buf(),
+        );
+        app.sync_task_selection();
+        assert_eq!(app.selected_task_id, Some(id1));
+        assert_eq!(app.list_state.selected(), Some(3));
+        assert!(id4 > id3);
+
+        // Progress events update the directly rendered details.
+        app.task_manager.apply_event(TaskEvent {
+            task_id: id1,
+            update: TaskUpdate::Progress(TaskProgress {
+                phase: "Searching".into(),
+                current: 5,
+                total: 10,
+                message: "Scanning files".into(),
+            }),
+        });
+        let details = app.task_details_text();
+        assert!(details.contains("Task #1"));
+        assert!(details.contains("Keyword Search"));
+        assert!(details.contains("50% (5/10)"));
+        assert!(details.contains("Scanning files"));
+        assert!(app.task_details_title().contains("Task #1"));
+        assert!(app.task_details_title().contains("RUNNING"));
+
+        task.handle_event(&key(KeyCode::Tab), &mut app).await?;
+        assert_eq!(app.focus, Focus::Preview);
+        let mut small = ratatui::Terminal::new(TestBackend::new(60, 8))?;
+        small.draw(|f| task.draw(f, f.area(), &mut app))?;
+        task.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.task_details_scroll, 1);
+        task.handle_event(&key(KeyCode::PageDown), &mut app).await?;
+        assert!(app.task_details_scroll > 1);
+        task.handle_event(&key(KeyCode::End), &mut app).await?;
+        let max_scroll = app.task_details_scroll;
+        assert!(max_scroll > 1);
+        task.handle_event(&key(KeyCode::Home), &mut app).await?;
+        assert_eq!(app.task_details_scroll, 0);
+
+        // Live updates keep the reader's scroll offset (clamped to max).
+        app.task_details_scroll = 2;
+        app.task_manager.apply_event(TaskEvent {
+            task_id: id1,
+            update: TaskUpdate::Progress(TaskProgress {
+                phase: "Searching".into(),
+                current: 7,
+                total: 10,
+                message: "Scanning more files".into(),
+            }),
+        });
+        small.draw(|f| task.draw(f, f.area(), &mut app))?;
+        assert_eq!(app.task_details_scroll, 2);
+        assert!(app.task_details_text().contains("70% (7/10)"));
+
+        // Preview-only keys must not leak into Tasks Details.
+        let table_before = app.table_state.selected();
+        let preview_request = app.preview_request_id;
+        app.original_image = None;
+        app.slideshow_active = false;
+        for ch in ['e', 'n', 'p', 's', '+'] {
+            task.handle_event(&key(KeyCode::Char(ch)), &mut app).await?;
+        }
+        assert_eq!(app.focus, Focus::Preview);
+        assert_eq!(app.table_state.selected(), table_before);
+        assert_eq!(app.preview_request_id, preview_request);
+        assert_eq!(app.active_terminal, None);
+        assert!(!app.slideshow_active);
+
+        // Esc in details returns to the list; Esc again leaves Tasks.
+        task.handle_event(&key(KeyCode::Esc), &mut app).await?;
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        task.handle_event(&key(KeyCode::Esc), &mut app).await?;
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.view_mode, ViewMode::Explorer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tasks_open_cancel_mouse_and_empty_state() -> Result<()> {
+        use crate::core::TaskData;
+        use crate::tui::components::task::TaskComponent;
+        use crate::tui::components::Component;
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskStatus, TaskUpdate};
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let note = dir.path().join("found.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        let mut task = TaskComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20))?;
+
+        app.enter_tasks_view().await;
+        terminal.draw(|f| task.draw(f, f.area(), &mut app))?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("No tasks yet"));
+        assert!(app.task_details_text().contains("No tasks yet"));
+
+        let (id1, _) = app.task_manager.add_task(
+            TaskKind::KeywordSearch {
+                root: dir.path().to_path_buf(),
+                query: "hello".into(),
+            },
+            "Search hello".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(id1);
+        app.task_manager.apply_event(TaskEvent {
+            task_id: id1,
+            update: TaskUpdate::Finished {
+                message: "Found 1 matches".into(),
+                data: Some(TaskData::Search(vec![note.clone()])),
+            },
+        });
+        app.enter_tasks_view().await;
+        terminal.draw(|f| task.draw(f, f.area(), &mut app))?;
+        let list_rect = app.ui_layout.list;
+        let click = mouse_left_down(list_rect.x + 2, list_rect.y + 1);
+        task.handle_event(&Event::Mouse(click), &mut app).await?;
+        assert_eq!(app.selected_task_id, Some(id1));
+        assert_eq!(app.focus, Focus::Explorer);
+        // Double click opens the Search result of a finished task.
+        task.handle_event(&Event::Mouse(click), &mut app).await?;
+        assert_eq!(app.view_mode, ViewMode::Search);
+        assert_eq!(app.focus, Focus::Explorer);
+        assert_eq!(app.search_results, vec![note]);
+
+        // Cancel selected task with x, and Ctrl+C from Details.
+        let (id2, _) = app.task_manager.add_task(
+            TaskKind::KeywordSearch {
+                root: dir.path().to_path_buf(),
+                query: "queued".into(),
+            },
+            "Queued task".into(),
+            dir.path().to_path_buf(),
+        );
+        app.enter_tasks_view().await;
+        app.select_task_row(0);
+        assert_eq!(app.selected_task_id, Some(id2));
+        task.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.task_manager.get(id2).unwrap().status, TaskStatus::Cancelled);
+
+        let (id3, _) = app.task_manager.add_task(
+            TaskKind::KeywordSearch {
+                root: dir.path().to_path_buf(),
+                query: "queued2".into(),
+            },
+            "Queued task 2".into(),
+            dir.path().to_path_buf(),
+        );
+        app.select_task_row(0);
+        assert_eq!(app.selected_task_id, Some(id3));
+        app.focus = Focus::Preview;
+        task.handle_event(
+            &Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.task_manager.get(id3).unwrap().status, TaskStatus::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_status_hints_and_guide_defaults_for_search_tasks() -> Result<()> {
+        use crate::tui::components::guide_overlay::{GuideOverlayComponent, GuideSection};
+        use crate::tui::components::status_bar::StatusBarComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.enter_search_view(vec![note]).await;
+        let mut bar = StatusBarComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 20))?;
+        let draw_bar = |bar: &mut StatusBarComponent,
+                        app: &mut App,
+                        terminal: &mut ratatui::Terminal<TestBackend>|
+         -> Result<String> {
+            terminal.draw(|f| {
+                bar.draw(f, Rect::new(0, 19, 120, 1), app);
+            })?;
+            Ok(terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect())
+        };
+        let text = draw_bar(&mut bar, &mut app, &mut terminal)?;
+        assert!(text.contains("[Enter] Jump"));
+        assert!(text.contains("[Tab] Preview"));
+        assert!(text.contains("Refresh"));
+
+        app.focus = Focus::Preview;
+        let text = draw_bar(&mut bar, &mut app, &mut terminal)?;
+        assert!(text.contains("[Tab] List"));
+        assert!(text.contains("[e] Edit"));
+
+        app.enter_tasks_view().await;
+        let text = draw_bar(&mut bar, &mut app, &mut terminal)?;
+        assert!(text.contains("[x/c] Cancel"));
+        assert!(text.contains("[Tab] Details"));
+        assert!(text.contains("[Enter] Open"));
+
+        app.focus = Focus::Preview;
+        let text = draw_bar(&mut bar, &mut app, &mut terminal)?;
+        assert!(text.contains("[Arrows] Scroll"));
+        assert!(text.contains("[Tab] List"));
+        assert!(!text.contains("[e] Edit"));
+
+        let mut guide = GuideOverlayComponent::new();
+        let mut guide_terminal = ratatui::Terminal::new(TestBackend::new(100, 40))?;
+        app.show_guide_overlay = true;
+        guide_terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        assert_eq!(guide.current_section(), GuideSection::Files);
+        app.show_guide_overlay = false;
+        let _ = guide_terminal.draw(|f| guide.draw(f, f.area(), &mut app));
+
+        app.enter_search_view(vec![dir.path().join("note.txt")]).await;
+        app.focus = Focus::Preview;
+        app.show_guide_overlay = true;
+        guide_terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
+        Ok(())
+    }
+
 }

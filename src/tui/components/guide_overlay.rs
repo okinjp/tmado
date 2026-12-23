@@ -71,7 +71,9 @@ impl GuideOverlayComponent {
     }
 
     fn default_section(app: &App) -> GuideSection {
-        if matches!(app.focus, Focus::Preview | Focus::Terminal) {
+        if app.view_mode == ViewMode::Tasks {
+            GuideSection::Files
+        } else if matches!(app.focus, Focus::Preview | Focus::Terminal) {
             GuideSection::PreviewEdit
         } else {
             GuideSection::Files
@@ -111,11 +113,12 @@ impl GuideOverlayComponent {
                 refresh
             ),
             ViewMode::Search => format!(
-                "\n [ Files: Search Results ]\n\n Up / Down  : Move Selection\n Enter / Right : Open file location\n Tab        : Focus Preview\n Esc        : Back to Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click result    : Select\n Double click    : Open location\n Click details   : Focus Preview\n Wheel           : Scroll hovered pane\n",
+                "\n [ Files: Search Results ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Enter / Right : Open file location\n e          : Edit selected result\n Tab        : Focus Preview / Back to Results\n Esc        : Preview -> Results -> Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click result    : Select\n Double click    : Open location\n Click preview   : Focus Preview (double-click edits text)\n Wheel           : Scroll hovered pane (list 1 row / preview 3 lines)\n Right click     : Ignored\n",
                 refresh
             ),
             ViewMode::Tasks => format!(
-                "\n [ Files: Task History ]\n\n Up / Down  : Move Selection\n Enter      : Jump to Result / Open Terminal\n x / c      : Cancel selected task\n Esc        : Back to Explorer\n h / ?      : Close this guide\n\n [ Mouse ]\n Click task      : Select\n Double click    : Open / jump\n Wheel           : Scroll hovered pane\n"
+                "\n [ Files: Task History ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Enter / Right : Jump to Result / Open Terminal\n x / c      : Cancel selected task\n Tab        : Focus Details / Back to Tasks\n Esc        : Details -> Tasks -> Explorer\n {}         : Refresh task details\n h / ?      : Close this guide\n\n [ Mouse ]\n Click task      : Select\n Double click    : Open / jump\n Click details   : Focus Details\n Wheel           : Scroll hovered pane (list 1 row / details 3 lines)\n Right click     : Ignored\n\n [ Details ]\n Up/Down : Scroll 1 line\n PageUp/PageDown : Scroll page\n Home/End : Top / Bottom\n Ctrl+C   : Cancel selected task\n",
+                refresh
             ),
         }
     }
@@ -134,15 +137,20 @@ impl GuideOverlayComponent {
         if app.preview_pane_mode() == PreviewPaneMode::Edit {
             return "\n [ Preview/Edit: Edit (Terminal/Editor) ]\n\n Esc              : Forward Esc to editor/terminal\n Esc Esc (500ms)  : Detach to Explorer\n Ctrl+]           : Detach to Explorer\n Ctrl+A etc.      : Forwarded to child process\n R / F5           : Forwarded to child process\n Mouse            : Forwarded when child enables mouse reporting\n Tab              : Forwarded to child process\n\n Note: Esc does not clear status banners in Edit mode.\n       Use Ctrl+] or detach first.\n".to_string();
         }
+        let back = if app.view_mode == ViewMode::Search {
+            "Back to Results"
+        } else {
+            "Back to Explorer"
+        };
         if app.is_image_preview_active() {
             return format!(
-                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n {}               : Refresh preview\n Tab / Esc         : Back to Explorer\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n",
-                refresh
+                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n {}               : Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n",
+                refresh, back
             );
         }
         format!(
-            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n {}       : Refresh preview\n Tab / Esc    : Back to Explorer\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n",
-            refresh
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n",
+            refresh, back
         )
     }
 

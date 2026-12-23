@@ -9,7 +9,7 @@ use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
 use unicode_width::UnicodeWidthStr;
 use crate::core::ActionRunner;
-use crate::tui::app::{App, Focus, InputMode, ViewMode};
+use crate::tui::app::{App, Focus, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{
     centered_rect_in, clamp_popup_rect, page_step, popup_bounds, rect_contains,
@@ -322,9 +322,7 @@ impl ActionMenuComponent {
                 Message::Consume
             }
             ContextMenuAction::TaskHistory => {
-                app.view_mode = ViewMode::Tasks;
-                app.list_state.select(Some(0));
-                let _ = app.update_preview().await;
+                app.enter_tasks_view().await;
                 Message::Consume
             }
             ContextMenuAction::ConfiguredAction(idx) => {

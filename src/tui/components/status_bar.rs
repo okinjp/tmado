@@ -71,7 +71,18 @@ impl Component for StatusBarComponent {
                 line.push_str(&format!(" | {}", task.description));
                 if let Some(progress) = &task.progress {
                     if progress.total > 0 {
-                        line.push_str(&format!(" [{}/{}] {}", progress.current, progress.total, progress.message));
+                        let pct = (progress.current.min(progress.total) as f64
+                            / progress.total as f64
+                            * 100.0)
+                            .round();
+                        line.push_str(&format!(
+                            " [{}] {:.0}% ({}/{}) {}",
+                            crate::tui::ui::progress_bar(progress.current, progress.total, 8),
+                            pct,
+                            progress.current,
+                            progress.total,
+                            progress.message
+                        ));
                     } else {
                         line.push_str(&format!(" {}", progress.message));
                     }
@@ -106,25 +117,42 @@ impl Component for StatusBarComponent {
         };
         let refresh_hint = refresh_text.clone().unwrap_or_default();
 
-        let hints = match app.focus {
-            Focus::Preview if app.has_image_preview() => {
+        let hints = match (app.view_mode, app.focus) {
+            (ViewMode::Tasks, Focus::Preview) => format!(
+                "[Arrows] Scroll [Tab] List {}[h] Guide ",
+                refresh_hint
+            ),
+            (ViewMode::Search, Focus::Preview) if app.has_image_preview() => {
+                let ss = if app.slideshow_active { "Stop SS" } else { "Start SS" };
+                format!(
+                    "[n/p] Next/Prev [s] {} [Tab] List {}[h] Guide ",
+                    ss, refresh_hint
+                )
+            }
+            (ViewMode::Search, Focus::Preview) => format!(
+                "[Arrows] Scroll [e] Edit [Tab] List {}[h] Guide ",
+                refresh_hint
+            ),
+            (ViewMode::Search, Focus::Explorer) => format!(
+                "[Arrows] Nav [Enter] Jump [Tab] Preview {}[h] Guide ",
+                refresh_hint
+            ),
+            (ViewMode::Tasks, Focus::Explorer) => format!(
+                "[Arrows] Nav [Enter] Open [x/c] Cancel [Tab] Details {}[h] Guide ",
+                refresh_hint
+            ),
+            (_, Focus::Preview) if app.has_image_preview() => {
                 let ss = if app.slideshow_active { "Stop SS" } else { "Start SS" };
                 format!("[n/p] Next/Prev [s] {} {}[h] Guide ", ss, refresh_hint)
             }
-            Focus::Preview => format!("[Arrows] Scroll [e] Edit {}[h] Guide ", refresh_hint),
-            Focus::Explorer if app.view_mode == ViewMode::Explorer => {
+            (_, Focus::Preview) => format!("[Arrows] Scroll [e] Edit {}[h] Guide ", refresh_hint),
+            (_, Focus::Explorer) if app.view_mode == ViewMode::Explorer => {
                 format!("[Arrows] Nav [Enter] Open {}[h] Guide ", refresh_hint)
             }
-            Focus::Explorer if app.view_mode == ViewMode::Search => {
-                format!("[Arrows] Nav [Right] Jump {}[h] Guide ", refresh_hint)
-            }
-            Focus::Explorer if app.view_mode == ViewMode::Tasks => {
-                format!("[Arrows] Nav [x/c] Cancel [Enter] Open {}[h] Guide ", refresh_hint)
-            }
-            Focus::DuplicateGroups | Focus::DuplicatePaths => {
+            (_, Focus::DuplicateGroups) | (_, Focus::DuplicatePaths) => {
                 format!("[Arrows] Nav [Space] Mark {}[h] Guide ", refresh_hint)
             }
-            Focus::Terminal => "[Ctrl+]] Detach [Esc,Esc] Detach [h] Guide ".to_string(),
+            (_, Focus::Terminal) => "[Ctrl+]] Detach [Esc,Esc] Detach [h] Guide ".to_string(),
             _ => format!("{}[h] Guide ", refresh_hint),
         };
 

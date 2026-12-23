@@ -203,7 +203,7 @@ impl Component for ExplorerComponent {
                 KeyCode::Char('a') => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); app.menu_position = None; return Ok(Message::Consume); }
                 KeyCode::Char('s') => { app.notify_clear(); app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
                 KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); return Ok(Message::Consume); }
-                KeyCode::Char('t') => { app.view_mode = ViewMode::Tasks; app.list_state.select(Some(0)); let _ = app.update_preview().await; return Ok(Message::Consume); }
+                KeyCode::Char('t') => { app.enter_tasks_view().await; return Ok(Message::Consume); }
                 KeyCode::Char('d') => { app.notify_clear(); if let Err(e) = app.run_duplicate_search().await { return Ok(Message::Error(format!("Search failed: {}", e))); } return Ok(Message::Consume); }
                 KeyCode::Char('r') => { app.jump_to_last_result().await; return Ok(Message::Consume); }
                 KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
