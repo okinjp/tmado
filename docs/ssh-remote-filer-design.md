@@ -171,6 +171,31 @@ TUI 内での対話プロンプトや任意コマンド実行が起こり得る�
 `ssh` の destination は常に最後の位置引数として固定し、`--ssh-arg` に
 destination を追加できないよう検証する。
 
+#### ControlMaster / 接続共有
+
+**dd4x は ControlMaster を必須とせず、MVP では自動管理しない。**
+
+- ファイル操作は永続 SFTP セッションを使い回すため、1 操作ごとに `ssh` を
+  起動し直すことはない（主な接続は SFTP プールと任意の監視ヘルパーのみ）。
+- 端末/エディタ/アクションはユーザーが開いたときだけ接続を追加する。
+  公開鍵 + ssh-agent の通常環境では、ControlMaster なしでも実用的に動く。
+- ユーザーが `~/.ssh/config` や `--ssh-option` / `--ssh-arg` で
+  `ControlMaster=auto`, `ControlPath=...`, `ControlPersist=...` を設定した場合は、
+  その設定をそのまま利用する（dd4x 側で打ち消さない）。
+- dd4x が独自に ControlMaster を起動・管理すると、ソケットの配置/権限/掃除、
+  異常終了時の残骸、`ControlPersist` で dd4x 終了後も master が残る問題、
+  複数 dd4x インスタンスとの衝突、プラットフォーム差への対応が必要になるため、
+  MVP では行わない。
+- ControlMaster が特に有効なのは、次のような環境:
+  - 高遅延の踏み台/ProxyJump 越しで、認証や TCP/SSH ハンドシェイクの往復を減らしたい
+  - セキュリティキー（FIDO等）のタッチ認証を複数接続で繰り返したくない
+  - サーバー側の `MaxStartups` 等が厳しく、複数同時接続を抑えたい
+- 逆に、`BatchMode=yes` ではパスワード入力や対話的 OTP は前提にできないため、
+  OTP 必須環境ではユーザーが ControlMaster を事前確立しておく運用を案内する。
+- 将来の最適化として、ユーザー設定に応じて SFTP/監視/端末間で認証を共有する
+  dd4x 管理の任意モード（`connection_sharing = "managed"` 等）を検討できるが、
+  MVP は `ssh_config` 尊重・自動管理なしとする。
+
 ### 3.3 設定
 
 `~/.ssh/config` を主な接続設定とし、dd4x 固有の挙動だけを `[storage.ssh]` に置く。
@@ -312,6 +337,11 @@ fn open_location(spec: &LocationSpec, config: &Config) -> Result<OpenedLocation>
   - 冪等操作は 1 回だけ再接続して再試行。
   - 再接続後も `current_dir`・選択中パスは維持し、`refresh()` で一覧を再取得する。
   - 回復不能ならセッションを閉じてエラーを返し、アプリは落とさない。
+- 接続数は最小限に抑える:
+  - 起動時の事前確認は独立した `ssh -- true` をできるだけ増やさず、
+    最初の SFTP 接続（`realpath`/一覧）で検証する。
+  - SFTP プールは既定 2 セッション。`watch_mode = "off"` では監視用接続を追加しない。
+  - ControlMaster を使うかどうかはユーザーの `ssh_config` / SSH オプションに委ねる。
 - 終了時（`q` やエラー終了）は SFTP セッションの子 `ssh` プロセスを kill/close し、
   端末/アクションの子プロセスは既存 `TerminalSession` の Drop/kill に従う。
 
@@ -567,5 +597,5 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
   再帰削除、mkdir/rename/chmod/chown。
 - 再帰的なリモート監視、ローカル `notify` と同等のきめ細かなイベント、
   inotify を利用できない環境向けの専用バイナリアップロード。
-- ControlMaster の自動管理、ポートフォワーディング UI、SFTP 以外の転送方式。
+- ControlMaster の dd4x 自動管理、ポートフォワーディング UI、SFTP 以外の転送方式。
 - プロファイル管理 UI、TUI 内パスワード入力。
