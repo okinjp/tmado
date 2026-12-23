@@ -148,6 +148,11 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                             continue;
                         }
                     }
+                    // Esc clears the status/error banner except while a child
+                    // terminal/editor owns keyboard input.
+                    if clear_error_on_escape(&mut app, &event) {
+                        should_redraw = true;
+                    }
                     // Priority 1: Waiting to quit
                     if app.waiting_to_quit {
                         if let Event::Key(key) = &event {
@@ -329,8 +334,18 @@ fn detach_terminal(app: &mut App) {
     app.esc_timer = None;
 }
 
+fn clear_error_on_escape(app: &mut App, event: &Event) -> bool {
+    if let Event::Key(key) = event {
+        if key.code == KeyCode::Esc && app.focus != Focus::Terminal {
+            return app.error_message.take().is_some();
+        }
+    }
+    false
+}
+
 fn handle_global_escape(app: &mut App) {
     app.waiting_to_quit = false;
+    app.error_message = None;
     let had_modal = app.show_guide_overlay
         || app.action_menu_open
         || app.input_mode != InputMode::Normal;
@@ -540,6 +555,33 @@ mod tests {
         assert_eq!(app.focus, Focus::Explorer);
         assert_eq!(app.active_terminal, None);
         assert!(app.terminals.contains_key(&target));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_esc_clears_error_banner_except_when_terminal_focused() -> Result<()> {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+        app.error_message = Some("Task 'x' cancelled".to_string());
+        assert!(clear_error_on_escape(&mut app, &esc));
+        assert!(app.error_message.is_none());
+
+        // Esc in terminal focus must be forwarded, not consumed to clear UI.
+        app.focus = Focus::Terminal;
+        app.error_message = Some("banner".to_string());
+        assert!(!clear_error_on_escape(&mut app, &esc));
+        assert!(app.error_message.is_some());
+
+        // Other keys do not clear it.
+        app.focus = Focus::Explorer;
+        let other = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(!clear_error_on_escape(&mut app, &other));
+        assert!(app.error_message.is_some());
         Ok(())
     }
 

@@ -140,6 +140,7 @@ impl Component for SearchComponent {
                     }
                     KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
                     KeyCode::Esc => { 
+                        app.error_message = None;
                         app.view_mode = ViewMode::Explorer; 
                         app.focus = Focus::Explorer; 
                         let _ = app.refresh().await; 

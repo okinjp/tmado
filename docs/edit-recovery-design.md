@@ -180,3 +180,4 @@ legacy_ctrl_a_detach = false
 - `Ctrl+]` をグローバル復旧キーとして優先処理し、Terminal/Preview/モーダル/各ビューからExplorerへ戻れるようにした。
 - `Ctrl+A` は子プロセスへ転送する（旧 `Ctrl+A d` デタッチは廃止）。
 - デタッチ時は `active_terminal` をクリアし、タスク/セッションは維持してTasks画面から再接続可能。
+- Terminalフォーカス以外での `Esc` はステータス/エラーバナー（タスクキャンセル通知を含む）をクリアし、Tasks/SearchビューではExplorerへ戻る。

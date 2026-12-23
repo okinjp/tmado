@@ -180,6 +180,7 @@ impl Component for ExplorerComponent {
                 KeyCode::Char('r') => { app.jump_to_last_result().await; return Ok(Message::Consume); }
                 KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
                 KeyCode::Char('q') => { if app.request_quit() { return Ok(Message::Quit); } return Ok(Message::Consume); }
+                KeyCode::Esc => { app.error_message = None; return Ok(Message::Consume); }
                 KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
                     
                     _ => {}

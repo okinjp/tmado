@@ -142,7 +142,7 @@ impl Component for PreviewComponent {
                     KeyCode::Right => { app.move_preview_horizontal(1); return Ok(Message::Consume); }
                     
                     KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
-                    KeyCode::Esc => { app.focus = Focus::Explorer; return Ok(Message::Consume); }
+                    KeyCode::Esc => { app.error_message = None; app.focus = Focus::Explorer; return Ok(Message::Consume); }
                     _ => {}
                 }
             }
