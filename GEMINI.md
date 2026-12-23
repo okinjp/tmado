@@ -8,7 +8,7 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 
 ### モジュール構成
 
-- `src/main.rs`: CLI (`clap`) 引数解析（`--ssh`, `--ssh-option`, `--ssh-arg`, `--ssh-config`, `--ssh-identity`, `--ssh-jump` を含む）、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動（SSHモードでは起動しない）、TUI 起動。
+- `src/main.rs`: CLI (`clap`) 引数解析（`--ssh`, `--ssh-option`, `--ssh-arg`, `--ssh-config`, `--ssh-identity`, `--ssh-jump`, `--rpc` を含む）、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動（`--rpc` 指定時のみ、SSHモードでは起動しない）、TUI 起動。
 - `src/core/mod.rs`: `StorageBackend` trait（`BackendCapabilities` / `BackendKind` / `BackendOperationKind`、高レベル操作 `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`、`OperationContext` / `CopyOptions` / `MoveOptions`）、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
 - `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（ネイティブの再帰コピー/移動/削除、chmod/chown、自己・子孫コピー拒否）。
 - `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ（単一 `cache.db`、起動時・定期の TTL/LRU 整理、障害時の無効化フォールバック）。
@@ -137,7 +137,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 - 編集/端末/アクション/BulkAction: SSHモードではローカル `sh` を直接使わず、`ssh -tt` または `ssh -T` で `cd -- '<remote_cwd>' && <cmd>` をリモート実行する。ローカルPTYのcwdにはリモートパスを設定しない。パス・引数は `shell_quote` でエスケープ。BulkActionはキャンセル時にローカル `ssh` 子プロセスを kill する。トップレベル `editor_command` は使わず `[storage.ssh].editor_command` またはリモート `$EDITOR` を使う。
 - 監視: ローカル `notify` は `supports_local_watch` が true のバックエンドのみ。SSHでは任意で `SshWatcher` が現在ディレクトリのみ監視する（`watch_mode=off|auto|inotify|python|poll`, 既定 off）。固定スクリプトを `ssh -T ... -- sh -s` の stdin で実行し、イベントをデバウンスして既存 `BackendEvent::FileChanged` に流す。
 - 検索: `SearchEngine` は `StorageBackend::max_search_file_bytes` を超えるファイルを読み飛ばす（SSH既定1MiB、0で無制限）。重複検索はスコープ付きキャッシュを使う。
-- RPC ローカルサーバーは SSH 開始時は起動しない。Guide Information の `Backend` に `SSH user@host:port` を表示。
+- RPC ローカルサーバーは `--rpc` 指定時のみ起動し、SSH 開始時は起動しない。Guide Information の `Backend` に `SSH user@host:port` を表示。
 
 ## Action / Backend Operation
 
@@ -207,7 +207,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 ## テスト・検証
 
 - TDD を基本とし、テストは各モジュール内 `#[cfg(test)] mod tests` に置く。
-- 実行: `cargo test`。
+- 実行: `cargo test`。`src/main.rs` の単体テストに加え、`tests/e2e.rs` が PTY 上の実バイナリ操作（起動・移動・preview・画像プロトコル・アーカイブ・検索・マウス・ホットリロード・XDG 隔離）を検証する。
 - ターゲットカバレッジは 80% 以上（`cargo-tarpaulin`）。新機能追加時はテストを追加する。
 - 外部 API（OneDrive）は `wiremock` でモックする。一時ファイルは `tempfile` を使う。
 - 並列タスクは `TaskManager` の単体テストに加え、`App` の並列実行・上限キュー・キャンセル・ターミナル終了を検証する。
@@ -228,7 +228,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 ## RPC
 
-`src/main.rs` から `127.0.0.1:5000` で改行区切り JSON の JSON-RPC 2.0 サーバーを起動する。1リクエスト1行、1レスポンス1行。
+`src/main.rs` から `--rpc` 指定時に `127.0.0.1:5000` で改行区切り JSON の JSON-RPC 2.0 サーバーを起動する（既定無効、SSH モード不可）。1リクエスト1行、1レスポンス1行。
 
 実装済みメソッド:
 

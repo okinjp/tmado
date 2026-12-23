@@ -28,6 +28,10 @@ struct Args {
     #[arg(long)]
     onedrive_auth: bool,
 
+    /// Start local JSON-RPC server on 127.0.0.1:5000 (opt-in)
+    #[arg(long, conflicts_with_all = ["ssh", "onedrive_auth"])]
+    rpc: bool,
+
     /// SSH remote filer mode: connect to [user@]host[:port]
     #[arg(long, conflicts_with = "onedrive_auth")]
     ssh: Option<String>,
@@ -98,8 +102,11 @@ async fn main() -> anyhow::Result<()> {
     let ssh_start = ssh_cli.destination.is_some()
         || args.path.to_string_lossy().starts_with("ssh://");
 
-    // The local RPC server is not exposed in SSH remote filer mode.
-    if !ssh_start {
+    // The local RPC server is opt-in and is never exposed in SSH remote filer mode.
+    if args.rpc {
+        if ssh_start {
+            anyhow::bail!("--rpc cannot be used with SSH remote filer mode");
+        }
         tokio::spawn(async {
             if let Err(e) = rpc::start_server("127.0.0.1", 5000).await {
                 log::error!("RPC server error: {:?}", e);
@@ -125,6 +132,16 @@ mod tests {
         let args = Args::try_parse_from(["tmado", "--onedrive-auth"]).unwrap();
         assert!(args.onedrive_auth);
         assert_eq!(args.path, PathBuf::from("."));
+    }
+
+    #[test]
+    fn test_parse_rpc_flag_is_opt_in_and_conflicts_with_ssh() {
+        let args = Args::try_parse_from(["tmado"]).unwrap();
+        assert!(!args.rpc);
+        let args = Args::try_parse_from(["tmado", "--rpc"]).unwrap();
+        assert!(args.rpc);
+        assert!(Args::try_parse_from(["tmado", "--rpc", "--ssh", "host"]).is_err());
+        assert!(Args::try_parse_from(["tmado", "--rpc", "--onedrive-auth"]).is_err());
     }
 
     #[test]

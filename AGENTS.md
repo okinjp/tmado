@@ -28,13 +28,13 @@ cargo build --release
 - SSH バックエンドの実機確認: OpenSSH (`ssh`)、SFTP サブシステム
 - rclone バックエンド: `rclone`
 - ヘッドレス描画検証: `Xvfb`, `xterm`, `kitty`, `WezTerm`, `imagemagick`, `xdotool`, `tmux`
-- PTY E2E テスト: `feature/e2e-tests` ブランチに試作あり（現行名・現行キャッシュ配置への移植待ち）
+- PTY E2E テスト: `tests/e2e.rs` に統合済み（隔離 HOME/XDG 上で実バイナリを起動し、`cargo test` で実行）
 
 ## リポジトリ構成
 
 ```text
 src/
-  main.rs            CLI 引数解析、OneDrive 認証 CLI、RPC 起動、TUI 起動
+  main.rs            CLI 引数解析、OneDrive 認証 CLI、RPC 起動（--rpc オプトイン）、TUI 起動
   core/
     mod.rs           StorageBackend trait、共通型、バックエンド間コピー
     local.rs         Local バックエンド
@@ -164,6 +164,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 ## テスト・検証
 
 - 基本は `cargo test`。テストは各モジュール内の `#[cfg(test)] mod tests` に置く。
+- `tests/e2e.rs` は PTY 上で実バイナリを起動する E2E テスト。一時 HOME / XDG_CONFIG_HOME / XDG_CACHE_HOME / XDG_STATE_HOME を隔離し、キャッシュ DB や初回設定サンプルが実環境を汚さないことも検証する。
 - 一時ファイル/DB は `tempfile` の一時ディレクトリを使い、実 HOME / XDG / CWD を汚さない。
 - 外部 API（OneDrive）は `wiremock` でモックする。
 - 画像プレビューは `tests/fixtures/visual/` のフィクスチャでデコード・サイズ上限・Halfblocks 描画を検証する。出典とライセンスは同ディレクトリの `README.md` に記載する。
@@ -214,10 +215,9 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 - `delete_marked` / `mark_smart` はまだ UI 上で直接 await しており、`TaskKind::DeleteFiles` / `TaskKind::SmartMark` への統合が未完了（`docs/loading-indicators-design.md` §4）
 - Terminal/Edit 開始時のプレースホルダ、パス補完の非同期化、起動時 SSH 接続メッセージは未実装
-- RPC はローカル読み取り系メソッドのみで、`127.0.0.1:5000` 固定・起動時常時起動。リリース前に既定挙動/設定/無効化方法を決定する
+- RPC は `--rpc` オプトイン（既定無効）で、`127.0.0.1:5000` 固定のローカル読み取り系メソッドのみ。SSH モードでは利用不可
 - 複数 SSH ホストの同時接続・ローカル↔SSH の同時切替、バックエンド間転送は対象外
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
-- PTY ベース E2E テストは `feature/e2e-tests` にあり、現行 `tmado`・現行 XDG 配置への移植待ち
 - Windows は未対応。macOS など Unix 系もリリース前にビルド確認が必要
 - 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）
 - 一部の設計ドキュメントに実装状況とズレた記述が残っている（リリース前に更新する）

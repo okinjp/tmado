@@ -36,7 +36,7 @@ SQLite は bundled 機能でビルドされるため、通常は SQLite 開発�
 ### ソースからビルド
 
 ```bash
-git clone <repository-url> tmado
+git clone https://github.com/okinjp/tmado.git
 cd tmado
 cargo build --release
 ```
@@ -74,6 +74,7 @@ tmado --yes --path /path/to/dir
 | `-y, --yes` | 終了確認をスキップする |
 | `-c, --config <PATH>` | 使用する設定ファイルを明示指定する |
 | `--onedrive-auth` | OneDrive のデバイスフロー認証を行いトークンを保存する |
+| `--rpc` | ローカル JSON-RPC サーバー（`127.0.0.1:5000`）を起動する。既定では無効 |
 | `--ssh <DEST>` | SSH リモートファイラーモードで接続する（`[user@]host[:port]`） |
 | `--ssh-option <KEY=VALUE>` | OpenSSH の `-o` オプションを追加する（複数指定可） |
 | `--ssh-arg <ARG>` | `ssh` に渡す追加の生引数（`-` 始まり、複数指定可） |
@@ -468,7 +469,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 
 ## ローカル JSON-RPC
 
-ローカル起動時は `127.0.0.1:5000` で改行区切り JSON の JSON-RPC 2.0 サーバーを起動します（SSH モードでは起動しません）。1リクエスト1行、1レスポンス1行です。
+`--rpc` を指定してローカル起動した場合のみ、`127.0.0.1:5000` で改行区切り JSON の JSON-RPC 2.0 サーバーを起動します（既定では無効。SSH モードでは利用できません）。1リクエスト1行、1レスポンス1行です。
 
 利用できるメソッド:
 
