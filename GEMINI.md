@@ -9,22 +9,22 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 ### モジュール構成
 
 - `src/main.rs`: CLI (`clap`) 引数解析（`--ssh`, `--ssh-option`, `--ssh-arg`, `--ssh-config`, `--ssh-identity`, `--ssh-jump` を含む）、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動（SSHモードでは起動しない）、TUI 起動。
-- `src/core/mod.rs`: `StorageBackend` trait、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
-- `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（`read_range` を含む）。
+- `src/core/mod.rs`: `StorageBackend` trait（`BackendCapabilities` / `BackendKind` / `BackendOperationKind`、高レベル操作 `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`、`OperationContext` / `CopyOptions` / `MoveOptions`）、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
+- `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（ネイティブの再帰コピー/移動/削除、chmod/chown、自己・子孫コピー拒否）。
 - `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ。
-- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`、OAuth2 デバイスフロー、トークン保存/読み込み。
-- `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`）。
-- `src/core/ssh.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SSHオプション解決・リモートコマンド組み立て・監視ヘルパー生成。
+- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（mkdir / move / rename / copy monitor polling / recursive delete）、OAuth2 デバイスフロー、トークン保存/読み込み。
+- `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。
+- `src/core/ssh.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と再帰コピー/削除、SSHオプション解決・リモートコマンド組み立て・監視ヘルパー生成。
 - `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
-- `src/core/action.rs`: `ActionRunner`（プレースホルダ置換、一括/個別コマンド生成）。
+- `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、一括/個別コマンド生成）。
 - `src/core/archive.rs`: zip / tar / tar.gz の内容一覧（`StorageBackend::read_range` を使用）。
-- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、画像スケール/背景設定、設定ファイル探索。
+- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`DD4X_NO_CONFIG_SAMPLE=1` で無効化)。
 - `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
 - `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
 - `src/tui/app.rs`: `App` 状態、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
 - `src/tui/components/`: Explorer / Preview / StatusBar / Duplicate / Search / ActionMenu / ActionForm / InputBox / GuideOverlay。
-- `src/tui/tasks.rs`: 並列タスク管理 (`TaskManager`、`TaskKind`、`TaskStatus`、`TaskEvent`、`spawn_core_task`)。
+- `src/tui/tasks.rs`: 並列タスク管理 (`TaskManager`、`TaskKind` (`FileOperation` を含む)、`TaskStatus`、`TaskEvent`、`spawn_core_task`)。
 - `src/tui/events.rs` / `src/tui/handler.rs`: TUI イベント定義、入力スレッド、`notify` によるディレクトリ監視（デバウンス付き）。
 - `src/tui/ssh_watch.rs`: SSHモードの任意リモート監視ヘルパー（`watch_mode`、現在ディレクトリのみ、デバウンスして `FileChanged` を発行）。
 - `src/rpc/mod.rs`: 改行区切り JSON の JSON-RPC 2.0 サーバー。
@@ -45,6 +45,8 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
    - `calculate_hash`: コンテンツの一意ハッシュを返す（ローカルは BLAKE3、クラウドはバックエンド提供ハッシュを利用可）。
    - `read_file` / `read_range`: 全内容読み込み・部分読み込み（アーカイブプレビュー等で使用）。
    - `write_file` / `delete_file`: 書き込み・削除。HTTP や CLI の失敗ステータスは必ずエラーにする。
+   - `kind` / `capabilities`: バックエンド種別と対応操作（shell / posix_metadata / create_dir / rename / copy / move_items / recursive_delete / chmod / chown / elevation）を返す。
+   - `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`: 高レベル操作。`OperationContext` で進捗・キャンセルを通知し、未対応は明示エラーにする。
 2. `src/core/config.rs` に必要な設定を追加する。
 3. TUI のパススキーム解析・ナビゲーション（例: `od://`, `rc://`）とバックエンド生成箇所を更新する。バックエンドは `Send + Sync` であること。
 4. クラウドバックエンドでは並列タスクから共有される前提で、認証トークン更新などの共有状態を競合しないよう保護する。
@@ -119,6 +121,17 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
 - 監視: ローカル `notify` は `supports_local_watch` が true のバックエンドのみ。SSHでは任意で `SshWatcher` が現在ディレクトリのみ監視する（`watch_mode=off|auto|inotify|python|poll`, 既定 off）。固定スクリプトを `ssh -T ... -- sh -s` の stdin で実行し、イベントをデバウンスして既存 `BackendEvent::FileChanged` に流す。
 - 検索: `SearchEngine` は `StorageBackend::max_search_file_bytes` を超えるファイルを読み飛ばす（SSH既定1MiB、0で無制限）。重複検索はスコープ付きキャッシュを使う。
 - RPC ローカルサーバーは SSH 開始時は起動しない。Guide Information の `Backend` に `SSH user@host:port` を表示。
+
+## Action / Backend Operation
+
+- Action は `operation` 指定の **Backend Operation** と、`command` 指定の **Shell Action** に分ける。Shell Action は Local/SSH のみ（`capabilities.shell=true`、`backends` で限定可能）。
+- 既定 Action: Copy (`operation="copy"`, recursive=true) / Move / Delete / Chmod / Chown (chmod/chown は `elevation="optional"`) + Shell Action 例 `Archive (tar.gz)` / `Create symlink`。旧 `command` 設定は互換のため Shell Action として読み込む。
+- `ActionConfig` は `operation` / `overwrite` / `recursive` / `backends` / `elevation` / `interactive` / `bulk` / `separator` を持つ。`[[actions]]` は従来どおり一覧を置換し、`[[extra_actions]]` は既定一覧へ追記する。
+- ActionMenu は `backend.kind()` / `capabilities()` / `backends` / 選択件数から `action_disabled_reason` を算出し、無効 Action を理由付きで表示する。`elevation="optional"` は `capabilities.elevation=true` のバックエンドのみトグル表示。
+- ActionForm は Backend Operation 用に `destination` / `new name` / `directory name` / `mode` / `owner+group` の固定フィールドを表示し、操作サマリーをプレビューする。入力はシェルへ渡さずバックエンド API / 引数へ渡す。
+- Backend Operation は `TaskKind::FileOperation` として実行し、進捗・キャンセル・`TaskData::FileOperation { operation, completed, errors }` を返す。完了後は選択/マーク/重複結果を整理し、`tick_tasks` で非同期 Refresh する。
+- `elevation="sudo"` または `optional` ON の Backend Operation は Local/SSH の `capabilities.elevation=true` の場合のみ、固定 POSIX コマンド（`cp -a [-n]` / `mv` / `mkdir -p` / `rm [-rf]` / `chmod [-R]` / `chown [-R]`）を `shell_quote` した引数で組み立て、既存の `sudo -- sh -c ...` PTY 経路で実行する。OneDrive/rclone は `elevation=false` で Sudo 無効、Optional は通常経路のみ。
+- 初回起動時は `run_tui` が `config_path` 未指定のとき `ensure_user_config_sample()` を呼び、ユーザー設定が無ければコメント化サンプルを原子的に作成する（既存ファイル不変）。
 
 ## 並列タスク
 

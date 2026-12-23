@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use super::PreviewPolicy;
+use super::{BackendKind, BackendOperationKind, PreviewPolicy};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 pub enum ImageScaleMode {
@@ -53,6 +53,8 @@ pub struct Config {
     pub storage: StorageConfig,
     #[serde(default = "default_actions")]
     pub actions: Vec<ActionConfig>,
+    #[serde(default)]
+    pub extra_actions: Vec<ActionConfig>,
     #[serde(default)]
     pub tasks: TaskConfig,
     #[serde(default)]
@@ -357,6 +359,7 @@ impl<'de> Deserialize<'de> for ElevationMode {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ActionConfig {
     pub name: String,
+    #[serde(default)]
     pub command: String,
     pub shortcut: Option<char>,
     #[serde(default = "default_action_confirm")]
@@ -369,6 +372,84 @@ pub struct ActionConfig {
     pub elevation: ElevationMode,
     #[serde(default)]
     pub interactive: bool,
+    /// Backend operation name ("copy", "move", "rename", "mkdir", "delete",
+    /// "chmod", "chown"). None means a legacy Shell Action.
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub recursive: bool,
+    /// Optional backend filter ("local", "onedrive", "rclone", "ssh").
+    #[serde(default)]
+    pub backends: Vec<String>,
+}
+
+impl ActionConfig {
+    pub fn is_backend_operation(&self) -> bool {
+        self.operation
+            .as_deref()
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn operation_kind(&self) -> std::result::Result<Option<BackendOperationKind>, String> {
+        let Some(raw) = self.operation.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        BackendOperationKind::parse(raw)
+            .map(Some)
+            .ok_or_else(|| format!("Unknown action operation '{}'", raw))
+    }
+
+    pub fn backends_allowed(&self, kind: BackendKind) -> bool {
+        self.backends.is_empty()
+            || self
+                .backends
+                .iter()
+                .filter_map(|value| BackendKind::parse(value))
+                .any(|allowed| allowed == kind)
+    }
+
+    pub fn operation_placeholders(&self) -> Vec<(usize, String)> {
+        let Ok(Some(operation)) = self.operation_kind() else {
+            return Vec::new();
+        };
+        let labels: Vec<&str> = match operation {
+            BackendOperationKind::Copy | BackendOperationKind::Move => vec!["destination"],
+            BackendOperationKind::Rename => vec!["new name"],
+            BackendOperationKind::Mkdir => vec!["directory name"],
+            BackendOperationKind::Delete => Vec::new(),
+            BackendOperationKind::Chmod => vec!["mode (octal, e.g. 0644)"],
+            BackendOperationKind::Chown => vec!["owner", "group"],
+        };
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(idx, label)| (idx + 1, label.to_string()))
+            .collect()
+    }
+
+    pub fn placeholders(&self) -> Vec<(usize, String)> {
+        if self.is_backend_operation() {
+            self.operation_placeholders()
+        } else {
+            crate::core::ActionRunner::get_placeholders(&self.command)
+        }
+    }
+
+    pub fn validation_error(&self) -> Option<String> {
+        if self.is_backend_operation() {
+            if let Err(error) = self.operation_kind() {
+                return Some(error);
+            }
+            None
+        } else if self.command.trim().is_empty() {
+            Some("Shell action has an empty command".to_string())
+        } else {
+            None
+        }
+    }
 }
 
 fn default_action_confirm() -> bool { false }
@@ -408,13 +489,48 @@ fn default_history_limit() -> usize { 100 }
 fn default_deduplicate() -> bool { true }
 
 fn default_actions() -> Vec<ActionConfig> {
-    vec![
-        ActionConfig { name: "Copy (cp)".to_string(), command: "cp -r {0} {1:destination}".to_string(), shortcut: Some('c'), confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
-        ActionConfig { name: "Move (mv)".to_string(), command: "mv {0} {1:destination}".to_string(), shortcut: Some('m'), confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
-        ActionConfig { name: "Remove (rm)".to_string(), command: "rm -rf {0}".to_string(), shortcut: Some('x'), confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
-        ActionConfig { name: "Chmod".to_string(), command: "chmod {1:mode} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
-        ActionConfig { name: "Chown".to_string(), command: "chown {1:owner} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
-    ]
+    let shell = |name: &str, command: &str| ActionConfig {
+        name: name.to_string(),
+        command: command.to_string(),
+        shortcut: None,
+        confirm: true,
+        bulk: false,
+        separator: " ".to_string(),
+        elevation: ElevationMode::None,
+        interactive: false,
+        operation: None,
+        overwrite: false,
+        recursive: false,
+        backends: vec!["local".to_string(), "ssh".to_string()],
+    };
+    let operation = |name: &str, operation: &str, shortcut: Option<char>, overwrite: bool, recursive: bool| ActionConfig {
+        name: name.to_string(),
+        command: String::new(),
+        shortcut,
+        confirm: true,
+        bulk: false,
+        separator: " ".to_string(),
+        elevation: ElevationMode::None,
+        interactive: false,
+        operation: Some(operation.to_string()),
+        overwrite,
+        recursive,
+        backends: Vec::new(),
+    };
+    let mut actions = vec![
+        operation("Copy", "copy", Some('c'), false, true),
+        operation("Move", "move", Some('m'), false, true),
+        operation("Delete", "delete", Some('x'), false, true),
+        operation("Chmod", "chmod", None, false, false),
+        operation("Chown", "chown", None, false, false),
+        shell("Archive (tar.gz)", "tar -czf {0}.tar.gz -- {0}"),
+        shell("Create symlink", "ln -s {0} {1:link path}"),
+    ];
+    // Common POSIX metadata operations can be retried with sudo from the same
+    // action definition; non-POSIX backends simply hide the toggle.
+    actions[3].elevation = ElevationMode::Optional;
+    actions[4].elevation = ElevationMode::Optional;
+    actions
 }
 
 impl Default for Config {
@@ -435,10 +551,76 @@ impl Default for Config {
             editor_command: None,
             storage: StorageConfig::default(),
             actions: default_actions(),
+            extra_actions: Vec::new(),
             tasks: TaskConfig::default(),
             input: InputConfig::default(),
         }
     }
+}
+
+pub const CONFIG_SAMPLE_TEMPLATE: &str = include_str!("config_template.toml");
+
+/// Create a commented user config sample on first launch when no explicit or
+/// project config and no existing user config are present.
+pub fn ensure_user_config_sample() -> Option<PathBuf> {
+    let disabled = std::env::var("DD4X_NO_CONFIG_SAMPLE")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let project_exists = std::path::Path::new("dd4x.toml").exists();
+    let user_path = Config::user_config_path();
+    match ensure_user_config_sample_with(false, project_exists, user_path.as_deref(), disabled) {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!("Failed to create user config sample: {}", error);
+            None
+        }
+    }
+}
+
+pub fn ensure_user_config_sample_with(
+    explicit_config: bool,
+    project_config_exists: bool,
+    user_path: Option<&std::path::Path>,
+    disabled: bool,
+) -> std::io::Result<Option<PathBuf>> {
+    if explicit_config || project_config_exists || disabled {
+        return Ok(None);
+    }
+    let Some(path) = user_path else {
+        return Ok(None);
+    };
+    if path.exists() {
+        return Ok(None);
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "config.toml".to_string()),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(CONFIG_SAMPLE_TEMPLATE.as_bytes())?;
+        file.flush()?;
+        let _ = file.sync_all();
+    }
+    let result = match std::fs::hard_link(&tmp, path) {
+        Ok(()) => Ok(Some(path.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(error),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 impl Config {
@@ -475,8 +657,11 @@ impl Config {
             Ok(content) => content,
             Err(_) => return None,
         };
-        match toml::from_str(&content) {
-            Ok(config) => Some(config),
+        match toml::from_str::<Config>(&content) {
+            Ok(mut config) => {
+                config.actions.extend(std::mem::take(&mut config.extra_actions));
+                Some(config)
+            }
             Err(error) => {
                 log::warn!("Failed to parse config {:?}: {}", path, error);
                 None
@@ -733,6 +918,143 @@ mod tests {
         assert_eq!(parsed.storage.ssh.editor_command.as_deref(), Some("nvim"));
         assert_eq!(parsed.storage.ssh.watch_mode, "auto");
         assert_eq!(parsed.storage.ssh.watch_interval_ms, 500);
+    }
+
+    #[test]
+    fn test_default_actions_include_backend_operations_and_shell_examples() {
+        let actions = default_actions();
+        let names: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Copy",
+                "Move",
+                "Delete",
+                "Chmod",
+                "Chown",
+                "Archive (tar.gz)",
+                "Create symlink",
+            ]
+        );
+        for name in ["Copy", "Move", "Delete", "Chmod", "Chown"] {
+            let action = actions.iter().find(|a| a.name == name).unwrap();
+            assert!(action.is_backend_operation());
+            assert!(action.operation_kind().unwrap().is_some());
+        }
+        let archive = actions.iter().find(|a| a.name == "Archive (tar.gz)").unwrap();
+        assert!(!archive.is_backend_operation());
+        assert_eq!(archive.command, "tar -czf {0}.tar.gz -- {0}");
+        assert_eq!(archive.backends, vec!["local", "ssh"]);
+        assert!(archive.confirm);
+        let symlink = actions.iter().find(|a| a.name == "Create symlink").unwrap();
+        assert_eq!(symlink.command, "ln -s {0} {1:link path}");
+        assert_eq!(symlink.placeholders().iter().map(|p| p.0).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn test_action_operation_config_validation_and_backends() {
+        let parsed: Config = toml::from_str(
+            r#"
+            [[actions]]
+            name = "Copy overwrite"
+            operation = "copy"
+            overwrite = true
+            recursive = false
+            backends = ["local", "ssh"]
+            confirm = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.actions.len(), 1);
+        let action = &parsed.actions[0];
+        assert!(action.is_backend_operation());
+        assert_eq!(action.operation_kind().unwrap(), Some(BackendOperationKind::Copy));
+        assert!(action.overwrite);
+        assert!(!action.recursive);
+        assert!(action.backends_allowed(BackendKind::Local));
+        assert!(action.backends_allowed(BackendKind::Ssh));
+        assert!(!action.backends_allowed(BackendKind::OneDrive));
+        assert_eq!(action.placeholders().len(), 1);
+        assert_eq!(action.placeholders()[0].1, "destination");
+        assert!(action.validation_error().is_none());
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [[actions]]
+            name = "Broken"
+            operation = "teleport"
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.actions[0].validation_error().unwrap().contains("Unknown"));
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [[actions]]
+            name = "Empty shell"
+            command = "   "
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.actions[0].validation_error().is_some());
+    }
+
+    #[test]
+    fn test_extra_actions_append_to_default_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [[extra_actions]]
+            name = "Convert to WebP"
+            command = "magick {0} {0}.webp"
+            confirm = false
+            bulk = false
+            backends = ["local", "ssh"]
+            "#,
+        )
+        .unwrap();
+        let config = Config::read_config_file(&path).unwrap();
+        assert_eq!(config.actions.len(), default_actions().len() + 1);
+        let last = config.actions.last().unwrap();
+        assert_eq!(last.name, "Convert to WebP");
+        assert!(!last.is_backend_operation());
+        assert_eq!(last.backends, vec!["local", "ssh"]);
+    }
+
+    #[test]
+    fn test_config_sample_generation_conditions_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config").join("config.toml");
+        let created = ensure_user_config_sample_with(false, false, Some(&target), false)
+            .unwrap()
+            .expect("sample path");
+        assert_eq!(created, target);
+        let content = std::fs::read_to_string(&target).unwrap();
+        assert!(content.contains("generated on first launch"));
+        assert!(content.contains("[[extra_actions]]"));
+        assert!(content.contains("Convert to WebP"));
+        assert!(content.contains("Archive (tar.gz)"));
+        // The generated sample is comment-only and parses as defaults.
+        let parsed: Config = toml::from_str(&content).unwrap();
+        assert_eq!(parsed.actions.len(), default_actions().len());
+        assert_eq!(parsed.tasks.max_concurrent, 2);
+        assert_eq!(parsed.storage.ssh.pool_size, 2);
+
+        // Existing files are never overwritten.
+        std::fs::write(&target, "theme_color = \"Blue\"\n").unwrap();
+        let second = ensure_user_config_sample_with(false, false, Some(&target), false).unwrap();
+        assert_eq!(second, None);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theme_color = \"Blue\"\n");
+
+        // Explicit config, project config, opt-out, and missing path do nothing.
+        let other = dir.path().join("other.toml");
+        assert_eq!(ensure_user_config_sample_with(true, false, Some(&other), false).unwrap(), None);
+        assert_eq!(ensure_user_config_sample_with(false, true, Some(&other), false).unwrap(), None);
+        assert_eq!(ensure_user_config_sample_with(false, false, Some(&other), true).unwrap(), None);
+        assert_eq!(ensure_user_config_sample_with(false, false, None, false).unwrap(), None);
+        assert!(!other.exists());
     }
 
     #[test]

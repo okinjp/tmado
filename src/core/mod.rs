@@ -13,7 +13,9 @@ pub mod file_info;
 
 use async_trait::async_trait;
 use std::path::PathBuf;
+use std::sync::Arc;
 use anyhow::Result;
+use tokio_util::sync::CancellationToken;
 
 // Re-exports for backward compatibility and ease of use
 pub use duplicate::DuplicateDetector;
@@ -28,10 +30,156 @@ pub enum PreviewPolicy {
     Remote,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    Local,
+    OneDrive,
+    Rclone,
+    Ssh,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Local => "local",
+            BackendKind::OneDrive => "onedrive",
+            BackendKind::Rclone => "rclone",
+            BackendKind::Ssh => "ssh",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(BackendKind::Local),
+            "onedrive" | "od" => Some(BackendKind::OneDrive),
+            "rclone" | "rc" => Some(BackendKind::Rclone),
+            "ssh" => Some(BackendKind::Ssh),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackendKind::Local => "Local",
+            BackendKind::OneDrive => "OneDrive",
+            BackendKind::Rclone => "rclone",
+            BackendKind::Ssh => "SSH",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackendOperationKind {
+    Copy,
+    Move,
+    Rename,
+    Mkdir,
+    Delete,
+    Chmod,
+    Chown,
+}
+
+impl BackendOperationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendOperationKind::Copy => "copy",
+            BackendOperationKind::Move => "move",
+            BackendOperationKind::Rename => "rename",
+            BackendOperationKind::Mkdir => "mkdir",
+            BackendOperationKind::Delete => "delete",
+            BackendOperationKind::Chmod => "chmod",
+            BackendOperationKind::Chown => "chown",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "copy" => Some(BackendOperationKind::Copy),
+            "move" => Some(BackendOperationKind::Move),
+            "rename" => Some(BackendOperationKind::Rename),
+            "mkdir" => Some(BackendOperationKind::Mkdir),
+            "delete" => Some(BackendOperationKind::Delete),
+            "chmod" => Some(BackendOperationKind::Chmod),
+            "chown" => Some(BackendOperationKind::Chown),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BackendCapabilities {
+    pub shell: bool,
+    pub posix_metadata: bool,
+    pub create_dir: bool,
+    pub rename: bool,
+    pub copy: bool,
+    pub move_items: bool,
+    pub recursive_delete: bool,
+    pub chmod: bool,
+    pub chown: bool,
+    pub elevation: bool,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(u64, u64, String) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct OperationContext {
+    pub cancel: CancellationToken,
+    pub progress: Option<ProgressCallback>,
+}
+
+impl OperationContext {
+    pub fn new(cancel: CancellationToken) -> Self {
+        Self { cancel, progress: None }
+    }
+
+    pub fn with_progress(cancel: CancellationToken, progress: ProgressCallback) -> Self {
+        Self { cancel, progress: Some(progress) }
+    }
+
+    pub fn report(&self, current: u64, total: u64, message: impl Into<String>) {
+        if let Some(callback) = &self.progress {
+            callback(current, total, message.into());
+        }
+    }
+
+    pub fn check_cancel(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyOptions {
+    pub overwrite: bool,
+    pub recursive: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoveOptions {
+    pub overwrite: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileOperationArgs {
+    pub mode: Option<u32>,
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    pub recursive: bool,
+    pub overwrite: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum TaskData {
     Duplicates(Vec<(String, Vec<PathBuf>)>),
     Search(Vec<PathBuf>),
+    FileOperation {
+        operation: BackendOperationKind,
+        completed: Vec<PathBuf>,
+        errors: Vec<(PathBuf, String)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +239,77 @@ pub trait StorageBackend: Send + Sync {
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>>;
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()>;
     async fn delete_file(&self, path: &PathBuf) -> Result<()>;
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Local
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
+    }
+
+    async fn create_dir(&self, _path: &PathBuf, _recursive: bool) -> Result<()> {
+        anyhow::bail!("create_dir is not supported by this backend")
+    }
+
+    async fn rename_entry(
+        &self,
+        _from: &PathBuf,
+        _to: &PathBuf,
+        _overwrite: bool,
+    ) -> Result<()> {
+        anyhow::bail!("rename is not supported by this backend")
+    }
+
+    async fn delete_entry(
+        &self,
+        _path: &PathBuf,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("delete_entry is not supported by this backend")
+    }
+
+    async fn copy_entry(
+        &self,
+        _src: &PathBuf,
+        _dest: &PathBuf,
+        _options: &CopyOptions,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("copy is not supported by this backend")
+    }
+
+    async fn move_entry(
+        &self,
+        _src: &PathBuf,
+        _dest: &PathBuf,
+        _options: &MoveOptions,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("move is not supported by this backend")
+    }
+
+    async fn set_mode(
+        &self,
+        _path: &PathBuf,
+        _mode: u32,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("chmod is not supported by this backend")
+    }
+
+    async fn set_owner(
+        &self,
+        _path: &PathBuf,
+        _owner: Option<&str>,
+        _group: Option<&str>,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("chown is not supported by this backend")
+    }
 }
 
 pub async fn copy_between_backends(

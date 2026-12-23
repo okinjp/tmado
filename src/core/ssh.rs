@@ -1,5 +1,8 @@
 use crate::core::config::SshConfig;
-use crate::core::{expand_path, FileInfo, FileKind, FileMetadata, PreviewPolicy, StorageBackend};
+use crate::core::{
+    expand_path, BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind,
+    FileMetadata, MoveOptions, OperationContext, PreviewPolicy, StorageBackend,
+};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -12,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const SFTP_VERSION: u32 = 3;
 const SFTP_READ_CHUNK: usize = 32 * 1024;
@@ -25,11 +29,15 @@ const FXP_CLOSE: u8 = 4;
 const FXP_READ: u8 = 5;
 const FXP_WRITE: u8 = 6;
 const FXP_LSTAT: u8 = 7;
+const FXP_SETSTAT: u8 = 9;
 const FXP_OPENDIR: u8 = 11;
 const FXP_READDIR: u8 = 12;
 const FXP_REMOVE: u8 = 13;
+const FXP_MKDIR: u8 = 14;
+const FXP_RMDIR: u8 = 15;
 const FXP_REALPATH: u8 = 16;
 const FXP_STAT: u8 = 17;
+const FXP_RENAME: u8 = 18;
 const FXP_READLINK: u8 = 19;
 const FXP_STATUS: u8 = 101;
 const FXP_HANDLE: u8 = 102;
@@ -527,6 +535,10 @@ enum SftpCommand {
     ReadLink(String),
     Write(String, Vec<u8>),
     Remove(String),
+    Mkdir(String),
+    Rmdir(String),
+    Rename(String, String),
+    SetStat(String, SftpAttrs),
     Hash(String),
 }
 
@@ -541,7 +553,12 @@ impl SftpCommand {
             SftpCommand::ReadRange(p, o, l) => Some(SftpCommand::ReadRange(p.clone(), *o, *l)),
             SftpCommand::ReadLink(p) => Some(SftpCommand::ReadLink(p.clone())),
             SftpCommand::Hash(p) => Some(SftpCommand::Hash(p.clone())),
-            SftpCommand::Write(_, _) | SftpCommand::Remove(_) => None,
+            SftpCommand::SetStat(p, attrs) => Some(SftpCommand::SetStat(p.clone(), attrs.clone())),
+            SftpCommand::Write(_, _)
+            | SftpCommand::Remove(_)
+            | SftpCommand::Mkdir(_)
+            | SftpCommand::Rmdir(_)
+            | SftpCommand::Rename(_, _) => None,
         }
     }
 }
@@ -561,6 +578,18 @@ pub trait RemoteSftp: Send + Sync {
     ) -> std::result::Result<Vec<u8>, SftpError>;
     async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError>;
     async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError>;
+    async fn mkdir(&self, _path: &str) -> std::result::Result<(), SftpError> {
+        Err(SftpError::Protocol("MKDIR is not supported by this SFTP transport".to_string()))
+    }
+    async fn rmdir(&self, _path: &str) -> std::result::Result<(), SftpError> {
+        Err(SftpError::Protocol("RMDIR is not supported by this SFTP transport".to_string()))
+    }
+    async fn rename(&self, _from: &str, _to: &str) -> std::result::Result<(), SftpError> {
+        Err(SftpError::Protocol("RENAME is not supported by this SFTP transport".to_string()))
+    }
+    async fn set_stat(&self, _path: &str, _attrs: &SftpAttrs) -> std::result::Result<(), SftpError> {
+        Err(SftpError::Protocol("SETSTAT is not supported by this SFTP transport".to_string()))
+    }
     async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError>;
     async fn read_link(&self, path: &str) -> std::result::Result<String, SftpError>;
 }
@@ -644,6 +673,37 @@ fn put_u64(buf: &mut Vec<u8>, value: u64) {
 fn put_string(buf: &mut Vec<u8>, value: &[u8]) {
     put_u32(buf, value.len() as u32);
     buf.extend_from_slice(value);
+}
+
+fn put_attrs(buf: &mut Vec<u8>, attrs: &SftpAttrs) {
+    let mut flags = 0u32;
+    if attrs.size.is_some() {
+        flags |= ATTR_SIZE;
+    }
+    if attrs.uid.is_some() || attrs.gid.is_some() {
+        flags |= ATTR_UIDGID;
+    }
+    if attrs.permissions.is_some() {
+        flags |= ATTR_PERMISSIONS;
+    }
+    if attrs.atime.is_some() || attrs.mtime.is_some() {
+        flags |= ATTR_ACMODTIME;
+    }
+    put_u32(buf, flags);
+    if let Some(size) = attrs.size {
+        put_u64(buf, size);
+    }
+    if flags & ATTR_UIDGID != 0 {
+        put_u32(buf, attrs.uid.unwrap_or(u32::MAX));
+        put_u32(buf, attrs.gid.unwrap_or(u32::MAX));
+    }
+    if let Some(permissions) = attrs.permissions {
+        put_u32(buf, permissions);
+    }
+    if flags & ATTR_ACMODTIME != 0 {
+        put_u32(buf, attrs.atime.unwrap_or(0));
+        put_u32(buf, attrs.mtime.unwrap_or(0));
+    }
 }
 
 fn parse_sftp_packet(packet: &[u8]) -> std::result::Result<SftpResult, SftpError> {
@@ -1082,6 +1142,53 @@ impl SftpClient {
                     ))),
                 }
             }
+            SftpCommand::Mkdir(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                put_u32(&mut body, 0);
+                match self.request_result(FXP_MKDIR, &body).await? {
+                    SftpResult::Status => Ok(SftpResult::Status),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected MKDIR response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::Rmdir(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                match self.request_result(FXP_RMDIR, &body).await? {
+                    SftpResult::Status => Ok(SftpResult::Status),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected RMDIR response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::Rename(from, to) => {
+                let mut body = Vec::new();
+                put_string(&mut body, from.as_bytes());
+                put_string(&mut body, to.as_bytes());
+                match self.request_result(FXP_RENAME, &body).await? {
+                    SftpResult::Status => Ok(SftpResult::Status),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected RENAME response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::SetStat(path, attrs) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                put_attrs(&mut body, &attrs);
+                match self.request_result(FXP_SETSTAT, &body).await? {
+                    SftpResult::Status => Ok(SftpResult::Status),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected SETSTAT response: {:?}",
+                        other
+                    ))),
+                }
+            }
             SftpCommand::Hash(path) => {
                 let handle = self.open_handle(&path, FXF_READ).await?;
                 let mut hasher = blake3::Hasher::new();
@@ -1273,6 +1380,52 @@ impl RemoteSftp for SftpPool {
         }
     }
 
+    async fn mkdir(&self, path: &str) -> std::result::Result<(), SftpError> {
+        match self.execute(SftpCommand::Mkdir(path.to_string())).await? {
+            SftpResult::Status => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected MKDIR result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn rmdir(&self, path: &str) -> std::result::Result<(), SftpError> {
+        match self.execute(SftpCommand::Rmdir(path.to_string())).await? {
+            SftpResult::Status => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected RMDIR result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> std::result::Result<(), SftpError> {
+        match self
+            .execute(SftpCommand::Rename(from.to_string(), to.to_string()))
+            .await?
+        {
+            SftpResult::Status => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected RENAME result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn set_stat(&self, path: &str, attrs: &SftpAttrs) -> std::result::Result<(), SftpError> {
+        match self
+            .execute(SftpCommand::SetStat(path.to_string(), attrs.clone()))
+            .await?
+        {
+            SftpResult::Status => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected SETSTAT result: {:?}",
+                other
+            ))),
+        }
+    }
+
     async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError> {
         match self.execute(SftpCommand::Hash(path.to_string())).await? {
             SftpResult::Text(text) => Ok(text),
@@ -1446,6 +1599,298 @@ impl SshBackend {
     }
 }
 
+impl SshBackend {
+    async fn resolve_remote_id(&self, name: &str, user: bool) -> Result<u32> {
+        if let Ok(id) = name.trim().parse::<u32>() {
+            return Ok(id);
+        }
+        if !self.resolve_remote_names {
+            anyhow::bail!("{} names require numeric ids in test mode: '{}'", if user { "user" } else { "group" }, name);
+        }
+        let lookup = if user {
+            format!("getent passwd {}", shell_quote(name))
+        } else {
+            format!("getent group {}", shell_quote(name))
+        };
+        let mut command = Command::new("ssh");
+        command
+            .args(self.spec.non_tty_args(&lookup))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_millis(2000), command.output())
+            .await
+            .map_err(|_| anyhow!("Timed out resolving remote {} '{}'", if user { "user" } else { "group" }, name))?
+            .map_err(|e| anyhow!("Failed to run ssh for id lookup: {}", e))?;
+        if !output.status.success() {
+            anyhow::bail!("Unknown remote {} '{}'", if user { "user" } else { "group" }, name);
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text.lines().next().unwrap_or("");
+        let raw = if user {
+            line.split(':').nth(2)
+        } else {
+            line.split(':').nth(2)
+        };
+        raw.and_then(|v| v.trim().parse::<u32>().ok())
+            .ok_or_else(|| anyhow!("Unknown remote {} '{}'", if user { "user" } else { "group" }, name))
+    }
+
+    fn is_dir_attrs(attrs: &SftpAttrs) -> bool {
+        (attrs.permissions.unwrap_or(0) & S_IFMT) == S_IFDIR
+    }
+
+    async fn create_dir_recursive(&self, path: &Path, recursive: bool) -> Result<()> {
+        let remote = path_for_remote(path);
+        if !recursive {
+            self.ops.mkdir(&remote).await.map_err(anyhow::Error::from)?;
+            return Ok(());
+        }
+        let mut current = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir => current.push("/"),
+                std::path::Component::Normal(part) => current.push(part),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => current.push(".."),
+                std::path::Component::Prefix(_) => {}
+            }
+            let candidate = current.to_string_lossy().to_string();
+            if candidate.is_empty() {
+                continue;
+            }
+            match self.ops.lstat(&candidate).await {
+                Ok(attrs) if Self::is_dir_attrs(&attrs) => continue,
+                Ok(_) => anyhow::bail!("Path exists and is not a directory: {}", candidate),
+                Err(_) => {
+                    match self.ops.mkdir(&candidate).await {
+                        Ok(()) => {}
+                        Err(SftpError::Status { .. }) => {
+                            // Another process may have created it, or this is a
+                            // server that rejects mkdir on an existing dir.
+                            let attrs = self.ops.lstat(&candidate).await.map_err(anyhow::Error::from)?;
+                            if !Self::is_dir_attrs(&attrs) {
+                                anyhow::bail!("Cannot create directory: {}", candidate);
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_recursive(
+        &self,
+        path: &Path,
+        recursive: bool,
+        ctx: &OperationContext,
+        current: &mut u64,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        let remote = path_for_remote(path);
+        let attrs = self.ops.lstat(&remote).await.map_err(anyhow::Error::from)?;
+        let is_dir = Self::is_dir_attrs(&attrs);
+        if is_dir && (attrs.permissions.unwrap_or(0) & S_IFMT) == S_IFLNK {
+            // lstat of a symlink never reports dir, kept for clarity.
+        }
+        if is_dir {
+            if !recursive {
+                let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+                let has_children = entries
+                    .iter()
+                    .any(|e| e.name != "." && e.name != ".." && !e.name.is_empty());
+                if has_children {
+                    anyhow::bail!("Directory is not empty (recursive=false): {}", path.display());
+                }
+            } else {
+                let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+                for entry in entries {
+                    if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
+                        continue;
+                    }
+                    let child = path.join(&entry.name);
+                    Box::pin(self.delete_recursive(&child, true, ctx, current)).await?;
+                }
+            }
+            self.ops.rmdir(&remote).await.map_err(anyhow::Error::from)?;
+        } else {
+            self.ops.remove_file(&remote).await.map_err(anyhow::Error::from)?;
+        }
+        *current = current.saturating_add(1);
+        ctx.report(*current, 0, format!("Removing {}", path.display()));
+        Ok(())
+    }
+
+    async fn copy_recursive(
+        &self,
+        src: &Path,
+        dest: &Path,
+        options: &CopyOptions,
+        ctx: &OperationContext,
+        current: &mut u64,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        let src_remote = path_for_remote(src);
+        let dest_remote = path_for_remote(dest);
+        let attrs = self.ops.lstat(&src_remote).await.map_err(anyhow::Error::from)?;
+        let is_dir = Self::is_dir_attrs(&attrs);
+        if is_dir {
+            if !options.recursive {
+                anyhow::bail!("Directory copy requires recursive mode: {}", src.display());
+            }
+            let dest_exists = self.ops.lstat(&dest_remote).await.ok();
+            if let Some(existing) = &dest_exists {
+                if !Self::is_dir_attrs(existing) {
+                    if !options.overwrite {
+                        anyhow::bail!("Destination already exists: {}", dest.display());
+                    }
+                    self.delete_recursive(dest, true, ctx, current).await?;
+                    self.ops.mkdir(&dest_remote).await.map_err(anyhow::Error::from)?;
+                } else if !options.overwrite {
+                    anyhow::bail!("Destination already exists: {}", dest.display());
+                }
+            } else {
+                self.ops.mkdir(&dest_remote).await.map_err(anyhow::Error::from)?;
+            }
+            let entries = self.ops.list_dir(&src_remote).await.map_err(anyhow::Error::from)?;
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
+                    continue;
+                }
+                Box::pin(self.copy_recursive(
+                    &src.join(&entry.name),
+                    &dest.join(&entry.name),
+                    options,
+                    ctx,
+                    current,
+                ))
+                .await?;
+            }
+            if let Some(permissions) = attrs.permissions {
+                let _ = self.ops.set_stat(&dest_remote, &SftpAttrs {
+                    permissions: Some(permissions),
+                    ..SftpAttrs::default()
+                }).await;
+            }
+        } else {
+            if self.ops.lstat(&dest_remote).await.is_ok() {
+                if !options.overwrite {
+                    anyhow::bail!("Destination already exists: {}", dest.display());
+                }
+                let existing = self.ops.lstat(&dest_remote).await.map_err(anyhow::Error::from)?;
+                if Self::is_dir_attrs(&existing) {
+                    Box::pin(self.delete_recursive(dest, true, ctx, current)).await?;
+                }
+            }
+            let data = self.ops.read_file(&src_remote).await.map_err(anyhow::Error::from)?;
+            ctx.check_cancel()?;
+            self.ops.write_file(&dest_remote, &data).await.map_err(anyhow::Error::from)?;
+            if let Some(permissions) = attrs.permissions {
+                let _ = self.ops.set_stat(&dest_remote, &SftpAttrs {
+                    permissions: Some(permissions),
+                    ..SftpAttrs::default()
+                }).await;
+            }
+        }
+        *current = current.saturating_add(1);
+        ctx.report(*current, 0, format!("Copying {}", src.display()));
+        Ok(())
+    }
+
+    async fn set_mode_recursive(
+        &self,
+        path: &Path,
+        mode: u32,
+        recursive: bool,
+        ctx: &OperationContext,
+        current: &mut u64,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        let remote = path_for_remote(path);
+        let attrs = self.ops.lstat(&remote).await.map_err(anyhow::Error::from)?;
+        let file_type = attrs.permissions.unwrap_or(0) & S_IFMT;
+        self.ops
+            .set_stat(
+                &remote,
+                &SftpAttrs {
+                    permissions: Some(file_type | (mode & 0o7777)),
+                    mtime: attrs.mtime,
+                    atime: attrs.atime,
+                    ..SftpAttrs::default()
+                },
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
+        *current = current.saturating_add(1);
+        ctx.report(*current, 0, format!("chmod {}", path.display()));
+        if recursive && Self::is_dir_attrs(&attrs) {
+            let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
+                    continue;
+                }
+                Box::pin(self.set_mode_recursive(
+                    &path.join(&entry.name),
+                    mode,
+                    true,
+                    ctx,
+                    current,
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_owner_recursive(
+        &self,
+        path: &Path,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        recursive: bool,
+        ctx: &OperationContext,
+        current: &mut u64,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        let remote = path_for_remote(path);
+        let attrs = self.ops.lstat(&remote).await.map_err(anyhow::Error::from)?;
+        self.ops
+            .set_stat(
+                &remote,
+                &SftpAttrs {
+                    uid: Some(uid.unwrap_or_else(|| attrs.uid.unwrap_or(u32::MAX))),
+                    gid: Some(gid.unwrap_or_else(|| attrs.gid.unwrap_or(u32::MAX))),
+                    ..SftpAttrs::default()
+                },
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
+        *current = current.saturating_add(1);
+        ctx.report(*current, 0, format!("chown {}", path.display()));
+        if recursive && Self::is_dir_attrs(&attrs) {
+            let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
+                    continue;
+                }
+                Box::pin(self.set_owner_recursive(
+                    &path.join(&entry.name),
+                    uid,
+                    gid,
+                    true,
+                    ctx,
+                    current,
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl StorageBackend for SshBackend {
     fn preview_policy(&self) -> PreviewPolicy {
@@ -1589,6 +2034,125 @@ impl StorageBackend for SshBackend {
             .remove_file(&path_for_remote(path))
             .await
             .map_err(anyhow::Error::from)
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Ssh
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            shell: true,
+            posix_metadata: true,
+            create_dir: true,
+            rename: true,
+            copy: true,
+            move_items: true,
+            recursive_delete: true,
+            chmod: true,
+            chown: true,
+            elevation: true,
+        }
+    }
+
+    async fn create_dir(&self, path: &PathBuf, recursive: bool) -> Result<()> {
+        self.create_dir_recursive(path, recursive).await
+    }
+
+    async fn rename_entry(&self, from: &PathBuf, to: &PathBuf, overwrite: bool) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        if self.ops.lstat(&path_for_remote(to)).await.is_ok() {
+            if !overwrite {
+                anyhow::bail!("Destination already exists: {}", to.display());
+            }
+            let ctx = OperationContext::new(CancellationToken::new());
+            let mut current = 0;
+            Box::pin(self.delete_recursive(to, true, &ctx, &mut current)).await?;
+        }
+        self.ops
+            .rename(&path_for_remote(from), &path_for_remote(to))
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn delete_entry(
+        &self,
+        path: &PathBuf,
+        recursive: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        let mut current = 0;
+        self.delete_recursive(path, recursive, ctx, &mut current).await
+    }
+
+    async fn copy_entry(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        options: &CopyOptions,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        let mut current = 0;
+        self.copy_recursive(src, dest, options, ctx, &mut current).await
+    }
+
+    async fn move_entry(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        options: &MoveOptions,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        if src == dest {
+            return Ok(());
+        }
+        if self.ops.lstat(&path_for_remote(dest)).await.is_ok() {
+            if !options.overwrite {
+                anyhow::bail!("Destination already exists: {}", dest.display());
+            }
+            let mut current = 0;
+            self.delete_recursive(dest, true, ctx, &mut current).await?;
+        }
+        self.ops
+            .rename(&path_for_remote(src), &path_for_remote(dest))
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn set_mode(
+        &self,
+        path: &PathBuf,
+        mode: u32,
+        recursive: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        let mut current = 0;
+        self.set_mode_recursive(path, mode, recursive, ctx, &mut current).await
+    }
+
+    async fn set_owner(
+        &self,
+        path: &PathBuf,
+        owner: Option<&str>,
+        group: Option<&str>,
+        recursive: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        let uid = match owner {
+            Some(value) if !value.trim().is_empty() => Some(self.resolve_remote_id(value, true).await?),
+            _ => None,
+        };
+        let gid = match group {
+            Some(value) if !value.trim().is_empty() => Some(self.resolve_remote_id(value, false).await?),
+            _ => None,
+        };
+        if uid.is_none() && gid.is_none() {
+            anyhow::bail!("chown requires an owner or group");
+        }
+        let mut current = 0;
+        self.set_owner_recursive(path, uid, gid, recursive, ctx, &mut current).await
     }
 }
 
@@ -1983,8 +2547,12 @@ mod tests {
             Ok(out)
         }
         async fn lstat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError> {
-            if let Some((data, _)) = self.files.lock().unwrap().get(path) {
-                return Ok(attrs_for_file(data.len()));
+            if let Some((data, permissions)) = self.files.lock().unwrap().get(path) {
+                let mut attrs = attrs_for_file(data.len());
+                if let Some(permissions) = permissions {
+                    attrs.permissions = Some(*permissions);
+                }
+                return Ok(attrs);
             }
             if self.dirs.lock().unwrap().contains_key(path) {
                 return Ok(attrs_for_dir());
@@ -2037,18 +2605,119 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(path.to_string(), (data.to_vec(), None));
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if let Some(children) = self.dirs.lock().unwrap().get_mut(parent) {
+                    if !children.iter().any(|n| n == name) {
+                        children.push(name.to_string());
+                    }
+                }
+            }
             Ok(())
         }
         async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError> {
-            self.files
-                .lock()
-                .unwrap()
-                .remove(path)
-                .map(|_| ())
-                .ok_or_else(|| SftpError::Status {
+            let removed = { self.files.lock().unwrap().remove(path) };
+            if removed.is_none() {
+                return Err(SftpError::Status {
                     code: 2,
                     message: "No such file".to_string(),
-                })
+                });
+            }
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if let Some(children) = self.dirs.lock().unwrap().get_mut(parent) {
+                    children.retain(|n| n != name);
+                }
+            }
+            Ok(())
+        }
+        async fn mkdir(&self, path: &str) -> std::result::Result<(), SftpError> {
+            let mut dirs = self.dirs.lock().unwrap();
+            if dirs.contains_key(path) || self.files.lock().unwrap().contains_key(path) {
+                return Err(SftpError::Status {
+                    code: 4,
+                    message: "Already exists".to_string(),
+                });
+            }
+            dirs.insert(path.to_string(), Vec::new());
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if let Some(children) = dirs.get_mut(parent) {
+                    children.push(name.to_string());
+                }
+            }
+            Ok(())
+        }
+        async fn rmdir(&self, path: &str) -> std::result::Result<(), SftpError> {
+            let mut dirs = self.dirs.lock().unwrap();
+            match dirs.get(path) {
+                Some(children) if children.is_empty() => {
+                    dirs.remove(path);
+                }
+                Some(_) => {
+                    return Err(SftpError::Status {
+                        code: 4,
+                        message: "Directory not empty".to_string(),
+                    })
+                }
+                None => {
+                    return Err(SftpError::Status {
+                        code: 2,
+                        message: "No such directory".to_string(),
+                    })
+                }
+            }
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if let Some(children) = dirs.get_mut(parent) {
+                    children.retain(|n| n != name);
+                }
+            }
+            Ok(())
+        }
+        async fn rename(&self, from: &str, to: &str) -> std::result::Result<(), SftpError> {
+            let removed_file = { self.files.lock().unwrap().remove(from) };
+            if let Some(entry) = removed_file {
+                self.files.lock().unwrap().insert(to.to_string(), entry);
+                if let (Some((from_parent, from_name)), Some((to_parent, to_name))) =
+                    (from.rsplit_once('/'), to.rsplit_once('/'))
+                {
+                    let mut dirs = self.dirs.lock().unwrap();
+                    if let Some(children) = dirs.get_mut(from_parent) {
+                        children.retain(|n| n != from_name);
+                    }
+                    if let Some(children) = dirs.get_mut(to_parent) {
+                        children.push(to_name.to_string());
+                    }
+                }
+                return Ok(());
+            }
+            let mut dirs = self.dirs.lock().unwrap();
+            if let Some(children) = dirs.remove(from) {
+                dirs.insert(to.to_string(), children);
+                return Ok(());
+            }
+            Err(SftpError::Status {
+                code: 2,
+                message: "No such file".to_string(),
+            })
+        }
+        async fn set_stat(&self, path: &str, attrs: &SftpAttrs) -> std::result::Result<(), SftpError> {
+            let files = self.files.lock().unwrap();
+            if let Some((data, _)) = files.get(path) {
+                let data = data.clone();
+                let existing = files.get(path).and_then(|(_, p)| *p);
+                drop(files);
+                let permissions = attrs.permissions.or(existing);
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_string(), (data, permissions));
+                return Ok(());
+            }
+            if self.dirs.lock().unwrap().contains_key(path) {
+                return Ok(());
+            }
+            Err(SftpError::Status {
+                code: 2,
+                message: "No such file".to_string(),
+            })
         }
         async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError> {
             let data = self.read_file(path).await?;
@@ -2230,4 +2899,118 @@ mod tests {
             _ => panic!("expected entries"),
         }
     }
+    #[tokio::test]
+    async fn test_ssh_backend_high_level_operations_with_mock_sftp() -> Result<()> {
+        let mock = Arc::new(MockSftp::new());
+        mock.dirs
+            .lock()
+            .unwrap()
+            .insert("/home/test".to_string(), vec!["a.txt".to_string(), "dir".to_string()]);
+        mock.dirs
+            .lock()
+            .unwrap()
+            .insert("/home/test/dir".to_string(), vec!["b.txt".to_string()]);
+        mock.files.lock().unwrap().insert(
+            "/home/test/a.txt".to_string(),
+            (b"hello".to_vec(), None),
+        );
+        mock.files.lock().unwrap().insert(
+            "/home/test/dir/b.txt".to_string(),
+            (b"world".to_vec(), None),
+        );
+        let config = SshConfig::default();
+        let dest = parse_ssh_destination("host").unwrap();
+        let spec =
+            SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
+        let backend = SshBackend::with_ops(spec, mock.clone(), 1024 * 1024);
+        let caps = backend.capabilities();
+        assert!(caps.shell && caps.create_dir && caps.copy && caps.move_items && caps.rename);
+        assert!(caps.chmod && caps.chown && caps.elevation);
+        assert_eq!(backend.kind(), BackendKind::Ssh);
+        let ctx = OperationContext::new(CancellationToken::new());
+
+        // mkdir recursive creates missing parents.
+        backend
+            .create_dir(&PathBuf::from("/home/test/new/child"), true)
+            .await?;
+        assert!(mock.dirs.lock().unwrap().contains_key("/home/test/new/child"));
+
+        // copy file and directory, reject overwrite when false.
+        backend
+            .copy_entry(
+                &PathBuf::from("/home/test/a.txt"),
+                &PathBuf::from("/home/test/copy.txt"),
+                &CopyOptions { overwrite: false, recursive: true },
+                &ctx,
+            )
+            .await?;
+        assert_eq!(
+            mock.files.lock().unwrap().get("/home/test/copy.txt").unwrap().0,
+            b"hello".to_vec()
+        );
+        assert!(backend
+            .copy_entry(
+                &PathBuf::from("/home/test/a.txt"),
+                &PathBuf::from("/home/test/copy.txt"),
+                &CopyOptions { overwrite: false, recursive: true },
+                &ctx,
+            )
+            .await
+            .is_err());
+        backend
+            .copy_entry(
+                &PathBuf::from("/home/test/dir"),
+                &PathBuf::from("/home/test/dir_copy"),
+                &CopyOptions { overwrite: false, recursive: true },
+                &ctx,
+            )
+            .await?;
+        assert!(mock.dirs.lock().unwrap().contains_key("/home/test/dir_copy"));
+        assert!(mock.files.lock().unwrap().contains_key("/home/test/dir_copy/b.txt"));
+
+        // rename and move.
+        backend
+            .rename_entry(
+                &PathBuf::from("/home/test/copy.txt"),
+                &PathBuf::from("/home/test/renamed.txt"),
+                false,
+            )
+            .await?;
+        assert!(mock.files.lock().unwrap().contains_key("/home/test/renamed.txt"));
+        backend
+            .move_entry(
+                &PathBuf::from("/home/test/renamed.txt"),
+                &PathBuf::from("/home/test/moved.txt"),
+                &MoveOptions { overwrite: false },
+                &ctx,
+            )
+            .await?;
+        assert!(mock.files.lock().unwrap().contains_key("/home/test/moved.txt"));
+
+        // chmod and chown update attributes.
+        backend.set_mode(&PathBuf::from("/home/test/moved.txt"), 0o600, false, &ctx).await?;
+        assert_eq!(
+            mock.lstat("/home/test/moved.txt").await.unwrap().permissions.unwrap() & 0o777,
+            0o600
+        );
+        backend
+            .set_owner(&PathBuf::from("/home/test/moved.txt"), Some("1000"), Some("1001"), false, &ctx)
+            .await?;
+
+        // delete file, non-recursive dir rejection, recursive dir delete.
+        backend
+            .delete_entry(&PathBuf::from("/home/test/moved.txt"), false, &ctx)
+            .await?;
+        assert!(!mock.files.lock().unwrap().contains_key("/home/test/moved.txt"));
+        assert!(backend
+            .delete_entry(&PathBuf::from("/home/test/dir_copy"), false, &ctx)
+            .await
+            .is_err());
+        backend
+            .delete_entry(&PathBuf::from("/home/test/dir_copy"), true, &ctx)
+            .await?;
+        assert!(!mock.dirs.lock().unwrap().contains_key("/home/test/dir_copy"));
+        Ok(())
+    }
+
 }

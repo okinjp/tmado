@@ -6,7 +6,6 @@ use ratatui::{
 };
 use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
-use std::path::PathBuf;
 use crate::tui::app::{App, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{centered_rect_in, popup_bounds, truncate_end_width};
@@ -37,8 +36,12 @@ impl ActionFormComponent {
         self.last_full_area
     }
 
-    fn focus_indices(action: &crate::core::config::ActionConfig, field_count: usize) -> (usize, usize, usize) {
-        let toggle_count = if action.elevation == ElevationMode::Optional { 1 } else { 0 };
+    fn has_optional_toggle(action: &crate::core::config::ActionConfig, app: &App) -> bool {
+        action.elevation == ElevationMode::Optional && app.backend.capabilities().elevation
+    }
+
+    fn focus_indices(optional: bool, field_count: usize) -> (usize, usize, usize) {
+        let toggle_count = if optional { 1 } else { 0 };
         let run = field_count + toggle_count;
         (run, run + 1, field_count + toggle_count + 2)
     }
@@ -64,7 +67,7 @@ impl Component for ActionFormComponent {
         }
 
         let action = app.pending_action.as_ref().unwrap().clone();
-        let optional = action.elevation == ElevationMode::Optional;
+        let optional = Self::has_optional_toggle(&action, app);
         let elevated = Self::elevated_now(&action, app);
         let bounds = popup_bounds(f.area());
         let width = ((bounds.width as u32 * 70 / 100) as u16).max(1).min(bounds.width);
@@ -77,7 +80,7 @@ impl Component for ActionFormComponent {
             " [sudo]"
         } else if optional {
             " [sudo optional]"
-        } else if action.interactive {
+        } else if action.interactive && !action.is_backend_operation() {
             " [interactive]"
         } else {
             ""
@@ -170,25 +173,28 @@ impl Component for ActionFormComponent {
                 preview_height.min(inner.bottom().saturating_sub(inner.y.saturating_add(fields_used))),
             );
             if preview_rect.height > 0 {
-                let selected_paths: Vec<PathBuf> = if app.selected_paths.is_empty() {
-                    app.entries.get(app.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
+                let (preview_body, preview_title) = if action.is_backend_operation() {
+                    let summary = app.backend_operation_preview(&action, &app.action_inputs, elevated);
+                    let title = if elevated { " Operation [sudo] " } else { " Operation " };
+                    (summary, title)
                 } else {
-                    app.selected_paths.iter().cloned().collect()
+                    let selected_paths = app.selected_action_paths();
+                    let commands = ActionRunner::format_command(&action.command, &selected_paths, &app.action_inputs, action.bulk, &action.separator);
+                    let display_commands: Vec<String> = if elevated {
+                        commands.iter().map(|cmd| ssh::sudo_wrap_command(cmd)).collect()
+                    } else {
+                        commands
+                    };
+                    let cmd_preview = if display_commands.len() > 5 {
+                        format!("{} commands generated (e.g. {})", display_commands.len(), display_commands[0])
+                    } else {
+                        display_commands.join("\n")
+                    };
+                    let title = if elevated { " Preview [sudo] " } else { " Preview " };
+                    (format!("Command:\n{}", cmd_preview), title)
                 };
-                let commands = ActionRunner::format_command(&action.command, &selected_paths, &app.action_inputs, action.bulk, &action.separator);
-                let display_commands: Vec<String> = if elevated {
-                    commands.iter().map(|cmd| ssh::sudo_wrap_command(cmd)).collect()
-                } else {
-                    commands
-                };
-                let cmd_preview = if display_commands.len() > 5 {
-                    format!("{} commands generated (e.g. {})", display_commands.len(), display_commands[0])
-                } else {
-                    display_commands.join("\n")
-                };
-                let preview_title = if elevated { " Preview [sudo] " } else { " Preview " };
                 f.render_widget(
-                    Paragraph::new(format!("Command:\n{}", cmd_preview))
+                    Paragraph::new(preview_body)
                         .block(Block::default().title(preview_title).borders(Borders::ALL).border_style(Style::default().dim()))
                         .wrap(ratatui::widgets::Wrap { trim: false }),
                     preview_rect
@@ -222,7 +228,7 @@ impl Component for ActionFormComponent {
             self.cancel_area = None;
             return;
         }
-        let (run_idx, cancel_idx, _) = Self::focus_indices(&action, field_count);
+        let (run_idx, cancel_idx, _) = Self::focus_indices(optional, field_count);
         let buttons_rect = Rect::new(
             inner.x,
             inner.bottom().saturating_sub(btn_h),
@@ -278,9 +284,9 @@ impl Component for ActionFormComponent {
                 let Some(action) = app.pending_action.clone() else {
                     return Ok(Message::Consume);
                 };
-                let optional = action.elevation == ElevationMode::Optional;
+                let optional = Self::has_optional_toggle(&action, app);
                 let field_count = app.action_placeholders.len();
-                let (run_idx, cancel_idx, total) = Self::focus_indices(&action, field_count);
+                let (run_idx, cancel_idx, total) = Self::focus_indices(optional, field_count);
                 let toggle_idx = if optional { Some(field_count) } else { None };
                 match key.code {
                     KeyCode::Tab | KeyCode::Down => {
@@ -333,9 +339,9 @@ impl Component for ActionFormComponent {
                 let Some(action) = app.pending_action.clone() else {
                     return Ok(Message::Consume);
                 };
-                let optional = action.elevation == ElevationMode::Optional;
+                let optional = Self::has_optional_toggle(&action, app);
                 let field_count = app.action_placeholders.len();
-                let (run_idx, _, _) = Self::focus_indices(&action, field_count);
+                let (run_idx, _, _) = Self::focus_indices(optional, field_count);
                 let toggle_idx = if optional { Some(field_count) } else { None };
 
                 for (i, area) in &self.input_areas {

@@ -273,9 +273,49 @@ deduplicate = true
 | `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
 | `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
 
-### Action の対話実行・特権昇格
+### Action: Backend Operation / Shell Action / 初回サンプル
 
-`[[actions]]` に以下のフィールドを追加できます。
+既定 Action はバックエンド非依存の **Backend Operation** と、Local/SSH 向けの
+**Shell Action** に分かれています。
+
+- Backend Operation（全バックエンド、capability に応じて有効化）:
+  `Copy` / `Move` / `Delete` / `Chmod` / `Chown`。`operation` で設定します。
+- Shell Action（Local / SSH のみ）: `command` テンプレートで任意コマンドを実行します。
+  既定例は `Archive (tar.gz)` と `Create symlink`。OneDrive/rclone では
+  無効理由付きで ActionMenu に表示されます。
+
+```toml
+# 既定 Action を残したまま追加する
+[[extra_actions]]
+name = "Convert to WebP"
+command = "magick {0} {0}.webp"
+confirm = false
+bulk = false
+backends = ["local", "ssh"]
+
+# 共通操作を同じ定義から通常実行/sudo実行できる
+[[extra_actions]]
+name = "Copy overwrite"
+operation = "copy"
+overwrite = true
+backends = ["local", "ssh", "rclone", "onedrive"]
+```
+
+- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"`
+  はバックエンド API を使い、`TaskKind::FileOperation` として進捗・キャンセル・
+  失敗詳細を管理します。`backends` で対象バックエンドを限定できます。
+- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で
+  共通です。`optional` は ActionForm に `Run with sudo` トグル（既定OFF）を表示し、
+  Local/SSH の通常実行ではネイティブ API、ON時は固定 POSIX コマンドを PTY 上の
+  `sudo` で実行します。パスワードは保存せず通常の端末プロンプトを使います。
+- `[[actions]]` は従来どおり Action 一覧を置き換えます。既定 Action を残して
+  追加する場合は `[[extra_actions]]` を使ってください。
+- 初回起動時（`--config` 未指定・プロジェクト `dd4x.toml` なし・ユーザー設定なし）に
+  `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）へ
+  コメント化された設定サンプルを自動生成します。既存ファイルは上書きしません。
+  `DD4X_NO_CONFIG_SAMPLE=1` で無効化できます。
+
+`[[actions]]` / `[[extra_actions]]` に指定できる Shell Action のフィールド:
 
 ```toml
 [[actions]]

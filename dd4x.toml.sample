@@ -99,13 +99,60 @@ history_limit = 100
 # Prevent starting the same duplicate/search scan while it is already active
 deduplicate = true
 
-# Actions (examples; omit to use the built-in defaults)
-# [[actions]]
-# name = "Copy (cp)"
-# command = "cp -r {0} {1:destination}"
-# shortcut = "c"
+# Actions
+#
+# Built-in actions (no configuration needed):
+#   Copy / Move / Delete / Chmod / Chown  (backend operations; all backends)
+#   Archive (tar.gz) / Create symlink     (POSIX shell actions; Local/SSH only)
+#
+# Append a custom action without replacing the built-ins:
+# [[extra_actions]]
+# name = "Convert to WebP"
+# command = "magick {0} {0}.webp"      # ImageMagick 7; use "convert" on older installs
+# confirm = false
+# bulk = false
+# backends = ["local", "ssh"]
+#
+# More Shell Action examples:
+# [[extra_actions]]
+# name = "Deploy (sudo)"
+# command = "systemctl restart myapp"
 # confirm = true
+# elevation = "optional"               # none | sudo | optional
+# interactive = true
+# backends = ["local", "ssh"]
+#
+# [[extra_actions]]
+# name = "Bulk convert"
+# command = "convert {0} {0}.webp"
 # bulk = true
+# separator = " "
+# backends = ["local", "ssh"]
+#
+# [[extra_actions]]
+# name = "ffmpeg scale"
+# command = "ffmpeg -i {0} -vf scale={1:width:-2} {2:output}"
+# bulk = false
+# backends = ["local", "ssh"]
+#
+# Custom backend operation action (example: copy with overwrite):
+# [[extra_actions]]
+# name = "Copy overwrite"
+# operation = "copy"
+# confirm = true
+# overwrite = true
+# backends = ["local", "ssh", "rclone", "onedrive"]
+#
+# Custom shell action (same fields as legacy [[actions]]):
+# [[actions]]
+# name = "Convert to WebP"
+# command = "convert {0} {0}.webp"
+# shortcut = "w"
+# confirm = false
+# bulk = false
 # separator = " "
 # elevation = "optional"   # none | sudo | optional (ask per run, default off)
 # interactive = true       # force a PTY for multi-command bulk actions
+#
+# NOTE: [[actions]] replaces the entire built-in action list.
+# To keep the built-ins, use [[extra_actions]] instead.

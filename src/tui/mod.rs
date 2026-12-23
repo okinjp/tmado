@@ -56,6 +56,9 @@ pub async fn run_tui(
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if config_path.is_none() {
+        let _ = crate::core::config::ensure_user_config_sample();
+    }
     // Construct the app (including SSH/SFTP connection validation) before
     // entering raw mode/alternate screen so connection errors are readable.
     let app = App::new_with_options(path, db_path, config_path, skip_confirm, ssh_cli).await?;
@@ -928,6 +931,7 @@ fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Resu
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use std::sync::Arc;
     use crate::tui::app::{App, Focus};
     use ratatui::layout::Rect;
     use crossterm::event::{MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
@@ -2777,6 +2781,10 @@ mod tests {
             separator: " ".to_string(),
             elevation: crate::core::config::ElevationMode::None,
             interactive: false,
+            operation: None,
+            overwrite: false,
+            recursive: false,
+            backends: Vec::new(),
         });
         app.action_inputs = vec![String::new()];
         app.action_placeholders = vec![(0, "arg".to_string())];
@@ -3110,6 +3118,10 @@ mod tests {
             separator: " ".to_string(),
             elevation: crate::core::config::ElevationMode::None,
             interactive: false,
+            operation: None,
+            overwrite: false,
+            recursive: false,
+            backends: Vec::new(),
         });
         app.action_placeholders = vec![(0, "first".to_string()), (1, "second".to_string())];
         app.action_inputs = vec!["a".to_string(), "b".to_string()];
@@ -4076,6 +4088,10 @@ mod tests {
             separator: " ".to_string(),
             elevation: ElevationMode::None,
             interactive: false,
+            operation: None,
+            overwrite: false,
+            recursive: false,
+            backends: Vec::new(),
         };
         app.execute_action_task(&action, &[])?;
         assert!(matches!(app.task_manager.tasks()[0].kind, crate::tui::tasks::TaskKind::BulkAction { .. }));
@@ -4128,6 +4144,10 @@ mod tests {
             separator: " ".to_string(),
             elevation: ElevationMode::Optional,
             interactive: false,
+            operation: None,
+            overwrite: false,
+            recursive: false,
+            backends: Vec::new(),
         };
         app.config.actions = vec![action.clone()];
         let items = ActionMenuComponent::build_items(&app);
@@ -4193,6 +4213,351 @@ mod tests {
         if let Some(task) = app.task_manager.tasks().last() {
             app.cancel_task_by_id(task.id);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_default_action_menu_capabilities_on_local_and_onedrive() -> Result<()> {
+        use crate::core::onedrive::{auth, OneDriveBackend, TokenData};
+        use crate::core::StorageBackend;
+        use crate::tui::components::action_menu::ActionMenuComponent;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        select_path(&mut app, &note);
+        let items = ActionMenuComponent::build_items(&app);
+        let archive = items
+            .iter()
+            .find(|i| i.label.starts_with("Archive"))
+            .expect("archive action");
+        assert!(archive.enabled, "reason: {:?}", archive.disabled_reason);
+        assert!(items.iter().any(|i| i.label.starts_with("Create symlink")));
+        assert!(items.iter().any(|i| i.label == "Copy" && i.enabled));
+        assert!(items
+            .iter()
+            .any(|i| i.label.starts_with("Chmod") && i.enabled));
+
+        // Simulate a cloud backend: shell actions and POSIX metadata actions
+        // are disabled with a reason; stock operations remain available.
+        let token = TokenData {
+            access_token: "token".to_string(),
+            refresh_token: None,
+            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        };
+        let backend: Arc<dyn StorageBackend> = Arc::new(OneDriveBackend::new(
+            token,
+            auth::create_client("id", "common", "http://localhost"),
+            None,
+        ));
+        app.backend = backend;
+        let items = ActionMenuComponent::build_items(&app);
+        let archive = items
+            .iter()
+            .find(|i| i.label.starts_with("Archive"))
+            .unwrap();
+        assert!(!archive.enabled);
+        assert!(archive
+            .disabled_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Shell action is not available on OneDrive"));
+        let chmod = items
+            .iter()
+            .find(|i| i.label.starts_with("Chmod"))
+            .unwrap();
+        assert!(!chmod.enabled);
+        assert!(chmod
+            .disabled_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("not supported on OneDrive"));
+        let chown = items
+            .iter()
+            .find(|i| i.label.starts_with("Chown"))
+            .unwrap();
+        assert!(!chown.enabled);
+        let copy = items.iter().find(|i| i.label == "Copy").unwrap();
+        assert!(copy.enabled, "reason: {:?}", copy.disabled_reason);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_backend_operation_tasks_copy_and_delete_on_local() -> Result<()> {
+        use crate::core::config::{ActionConfig, ElevationMode};
+        use crate::core::{BackendOperationKind, TaskData};
+        use crate::tui::tasks::TaskKind;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, "payload")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        select_path(&mut app, &source);
+        app.selected_paths.insert(source.clone());
+
+        let copy_action = ActionConfig {
+            name: "Copy".to_string(),
+            command: String::new(),
+            shortcut: Some('c'),
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: ElevationMode::None,
+            interactive: false,
+            operation: Some("copy".to_string()),
+            overwrite: false,
+            recursive: true,
+            backends: Vec::new(),
+        };
+        let copied = dir.path().join("copied.txt");
+        app.execute_action_task(&copy_action, &[copied.to_string_lossy().to_string()])?;
+        assert!(matches!(
+            app.task_manager.tasks()[0].kind,
+            TaskKind::FileOperation {
+                operation: BackendOperationKind::Copy,
+                privileged: false,
+                ..
+            }
+        ));
+        for _ in 0..300 {
+            app.tick_tasks().await;
+            if app.task_manager.tasks()[0].status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
+        assert_eq!(std::fs::read(&copied)?, b"payload");
+        match app.task_manager.tasks()[0].result.as_ref() {
+            Some(TaskData::FileOperation {
+                operation,
+                completed,
+                errors,
+            }) => {
+                assert_eq!(*operation, BackendOperationKind::Copy);
+                assert_eq!(completed.len(), 1);
+                assert!(errors.is_empty());
+            }
+            other => panic!("unexpected result: {:?}", other),
+        }
+        assert!(app.task_details_text().contains("copy: 1 completed"));
+
+        // Delete the copied file through a backend operation task and ensure
+        // marks/results are cleaned up and the view refreshes.
+        app.selected_paths.clear();
+        app.selected_paths.insert(copied.clone());
+        app.marked_paths.insert(copied.clone());
+        app.duplicates = vec![("h".to_string(), vec![copied.clone(), source.clone()])];
+        let delete_action = ActionConfig {
+            name: "Delete".to_string(),
+            command: String::new(),
+            shortcut: Some('x'),
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: ElevationMode::None,
+            interactive: false,
+            operation: Some("delete".to_string()),
+            overwrite: false,
+            recursive: false,
+            backends: Vec::new(),
+        };
+        app.execute_action_task(&delete_action, &[])?;
+        for _ in 0..300 {
+            app.tick_tasks().await;
+            if app.task_manager.tasks().last().unwrap().status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(app.task_manager.tasks().last().unwrap().status, TaskStatus::Finished);
+        assert!(!copied.exists());
+        assert!(!app.marked_paths.contains(&copied));
+        assert!(!app.selected_paths.contains(&copied));
+        assert!(app.duplicates.iter().all(|(_, paths)| !paths.contains(&copied)));
+        assert!(app.entries.iter().all(|e| e.path != copied));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_backend_operation_form_preview_and_optional_elevation_capability() -> Result<()> {
+        use crate::core::config::{ActionConfig, ElevationMode};
+        use crate::core::onedrive::{auth, OneDriveBackend, TokenData};
+        use crate::core::StorageBackend;
+        use crate::tui::components::action_form::ActionFormComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        let copy_action = ActionConfig {
+            name: "Copy".to_string(),
+            command: String::new(),
+            shortcut: Some('c'),
+            confirm: true,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: ElevationMode::Optional,
+            interactive: false,
+            operation: Some("copy".to_string()),
+            overwrite: false,
+            recursive: true,
+            backends: Vec::new(),
+        };
+        app.pending_action = Some(copy_action.clone());
+        app.action_placeholders = copy_action.placeholders();
+        app.action_inputs = vec!["backup".to_string()];
+        app.input_mode = InputMode::Action;
+        let mut form = ActionFormComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 34))?;
+        terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Copy 1 item(s)"), "text was: {}", text);
+        assert!(text.contains("Backend: Local"));
+        assert!(text.contains("Run with sudo"));
+        assert!(text.contains("[sudo optional]"));
+
+        // OneDrive has no elevation capability: no sudo toggle or badge.
+        let token = TokenData {
+            access_token: "token".to_string(),
+            refresh_token: None,
+            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        };
+        let backend: Arc<dyn StorageBackend> = Arc::new(OneDriveBackend::new(
+            token,
+            auth::create_client("id", "common", "http://localhost"),
+            None,
+        ));
+        app.backend = backend;
+        app.action_focus_idx = 0;
+        let mut form = ActionFormComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 34))?;
+        terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!text.contains("Run with sudo"), "text was: {}", text);
+        assert!(!text.contains("[sudo optional]"));
+        assert!(text.contains("Backend: OneDrive"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_privileged_operation_command_quoting() -> Result<()> {
+        use crate::core::{BackendOperationKind, FileOperationArgs};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let src = PathBuf::from("/tmp/a b");
+        let dest = PathBuf::from("/tmp/c'd");
+        let mut args = FileOperationArgs {
+            recursive: false,
+            overwrite: false,
+            ..FileOperationArgs::default()
+        };
+        assert_eq!(
+            app.build_privileged_operation_command(
+                BackendOperationKind::Copy,
+                &[src.clone()],
+                Some(&dest),
+                &args,
+            )?,
+            "cp -a -n -- '/tmp/a b' '/tmp/c'\\''d'"
+        );
+        args.overwrite = true;
+        assert_eq!(
+            app.build_privileged_operation_command(
+                BackendOperationKind::Move,
+                &[src.clone()],
+                Some(&dest),
+                &args,
+            )?,
+            "mv -- '/tmp/a b' '/tmp/c'\\''d'"
+        );
+        args.recursive = true;
+        assert_eq!(
+            app.build_privileged_operation_command(
+                BackendOperationKind::Delete,
+                &[src.clone()],
+                None,
+                &args,
+            )?,
+            "rm -rf -- '/tmp/a b'"
+        );
+        args.mode = Some(0o640);
+        assert_eq!(
+            app.build_privileged_operation_command(
+                BackendOperationKind::Chmod,
+                &[src.clone()],
+                None,
+                &args,
+            )?,
+            "chmod -R 0640 -- '/tmp/a b'"
+        );
+        args.owner = Some("root".to_string());
+        args.group = Some("wheel".to_string());
+        assert_eq!(
+            app.build_privileged_operation_command(
+                BackendOperationKind::Chown,
+                &[src.clone()],
+                None,
+                &args,
+            )?,
+            "chown -R 'root:wheel' -- '/tmp/a b'"
+        );
+        assert_eq!(
+            app.build_privileged_operation_command(
+                BackendOperationKind::Mkdir,
+                &[],
+                Some(&dest),
+                &args,
+            )?,
+            "mkdir -p -- '/tmp/c'\\''d'"
+        );
         Ok(())
     }
 

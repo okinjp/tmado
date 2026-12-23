@@ -1,4 +1,7 @@
-use super::{FileMetadata, StorageBackend};
+use super::{
+    BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions,
+    OperationContext, StorageBackend,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -87,6 +90,183 @@ impl OneDriveBackend {
             let text = response.text().await.unwrap_or_default();
             anyhow::bail!("OneDrive {} failed: {} - {}", action, status, text)
         }
+    }
+
+    fn item_url(&self, path: &std::path::Path) -> String {
+        let normalized = Self::normalize_remote_path(path);
+        if normalized.is_empty() {
+            format!("{}/drive/root", self.base_url)
+        } else {
+            format!("{}/drive/root:{}", self.base_url, normalized)
+        }
+    }
+
+    fn parent_and_name(path: &std::path::Path) -> Result<(std::path::PathBuf, String)> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("OneDrive path has no item name: {}", path.display()))?;
+        let parent = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        Ok((parent, name))
+    }
+
+    fn parent_reference(&self, parent: &std::path::Path) -> String {
+        let normalized = Self::normalize_remote_path(parent);
+        format!("/drive/root:{}", normalized)
+    }
+
+    async fn item_exists(&self, path: &std::path::Path) -> Result<bool> {
+        match self.get_metadata(&path.to_path_buf()).await {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                let text = format!("{:#}", error);
+                if text.contains("404") {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn create_dir_inner(&self, path: &std::path::Path, recursive: bool) -> Result<()> {
+        let (_, _) = Self::parent_and_name(path)?;
+        let mut targets: Vec<std::path::PathBuf> = Vec::new();
+        if recursive {
+            let mut current = std::path::PathBuf::new();
+            for component in path.components() {
+                match component {
+                    std::path::Component::RootDir => current.push("/"),
+                    std::path::Component::Normal(part) => {
+                        current.push(part);
+                        targets.push(current.clone());
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        current.push("..");
+                        targets.push(current.clone());
+                    }
+                    std::path::Component::Prefix(_) => {}
+                }
+            }
+        }
+        if targets.is_empty() {
+            targets.push(path.to_path_buf());
+        }
+        let token = self.get_valid_token().await?;
+        for target in targets {
+            if target != path && self.item_exists(&target).await? {
+                continue;
+            }
+            let (parent, name) = Self::parent_and_name(&target)?;
+            let parent_norm = Self::normalize_remote_path(&parent);
+            let url = if parent_norm.is_empty() {
+                format!("{}/drive/root/children", self.base_url)
+            } else {
+                format!("{}/drive/root:{}:/children", self.base_url, parent_norm)
+            };
+            let response = self.client
+                .post(url)
+                .bearer_auth(token.clone())
+                .json(&serde_json::json!({
+                    "name": name,
+                    "folder": {},
+                    "@microsoft.graph.conflictBehavior": "fail"
+                }))
+                .send()
+                .await?;
+            Self::ensure_success(response, "create directory").await?;
+        }
+        Ok(())
+    }
+
+    async fn copy_or_move(
+        &self,
+        src: &std::path::Path,
+        dest: &std::path::Path,
+        move_item: bool,
+        overwrite: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        if src == dest {
+            return Ok(());
+        }
+        if self.item_exists(dest).await? {
+            if !overwrite {
+                anyhow::bail!("Destination already exists: {}", dest.display());
+            }
+            let token = self.get_valid_token().await?;
+            let dest_url = self.item_url(dest);
+            let response = self.client
+                .delete(dest_url)
+                .bearer_auth(token)
+                .send()
+                .await?;
+            Self::ensure_success(response, "delete existing destination").await?;
+        }
+        let (parent, name) = Self::parent_and_name(dest)?;
+        let parent_ref = self.parent_reference(&parent);
+        let token = self.get_valid_token().await?;
+        let src_url = self.item_url(src);
+        if move_item {
+            let response = self.client
+                .patch(src_url)
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "name": name,
+                    "parentReference": { "path": parent_ref }
+                }))
+                .send()
+                .await?;
+            Self::ensure_success(response, "move item").await?;
+            ctx.report(1, 1, format!("Moving {}", src.display()));
+            return Ok(());
+        }
+        let response = self.client
+            .post(format!("{}/copy", src_url))
+            .bearer_auth(token.clone())
+            .json(&serde_json::json!({
+                "name": name,
+                "parentReference": { "path": parent_ref }
+            }))
+            .send()
+            .await?;
+        let monitor = response.headers().get("location").and_then(|v| v.to_str().ok()).map(|v| v.to_string());
+        let response = Self::ensure_success(response, "copy item").await?;
+        if let Some(monitor_url) = monitor {
+            for attempt in 0..600u32 {
+                ctx.check_cancel()?;
+                let status_resp = self.client
+                    .get(&monitor_url)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = status_resp.status();
+                let body = status_resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!("OneDrive copy monitor failed: {} - {}", status, body);
+                }
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                    match json.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                        "completed" => break,
+                        "failed" => anyhow::bail!("OneDrive copy failed: {}", body),
+                        _ => {}
+                    }
+                }
+                if attempt == 599 {
+                    anyhow::bail!("OneDrive copy did not complete in time");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        ctx.report(1, 1, format!("Copying {}", src.display()));
+        let _ = response;
+        Ok(())
     }
 
     async fn get_valid_token(&self) -> Result<String> {
@@ -274,6 +454,100 @@ impl StorageBackend for OneDriveBackend {
         Self::ensure_success(response, "delete file").await?;
         Ok(())
     }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::OneDrive
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            shell: false,
+            posix_metadata: false,
+            create_dir: true,
+            rename: true,
+            copy: true,
+            move_items: true,
+            recursive_delete: true,
+            chmod: false,
+            chown: false,
+            elevation: false,
+        }
+    }
+
+    async fn create_dir(&self, path: &PathBuf, recursive: bool) -> Result<()> {
+        self.create_dir_inner(path, recursive).await
+    }
+
+    async fn rename_entry(&self, from: &PathBuf, to: &PathBuf, overwrite: bool) -> Result<()> {
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+        self.copy_or_move(from, to, true, overwrite, &ctx).await
+    }
+
+    async fn delete_entry(
+        &self,
+        path: &PathBuf,
+        recursive: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        if !recursive {
+            if let Ok(meta) = self.get_metadata(path).await {
+                if meta.is_dir {
+                    anyhow::bail!("Directory delete requires recursive mode: {}", path.display());
+                }
+            }
+        }
+        let token = self.get_valid_token().await?;
+        let response = self.client
+            .delete(self.item_url(path))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        Self::ensure_success(response, "delete item").await?;
+        ctx.report(1, 1, format!("Removing {}", path.display()));
+        Ok(())
+    }
+
+    async fn copy_entry(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        options: &CopyOptions,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        self.copy_or_move(src, dest, false, options.overwrite, ctx).await
+    }
+
+    async fn move_entry(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        options: &MoveOptions,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        self.copy_or_move(src, dest, true, options.overwrite, ctx).await
+    }
+
+    async fn set_mode(
+        &self,
+        _path: &PathBuf,
+        _mode: u32,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("chmod is not supported by OneDrive")
+    }
+
+    async fn set_owner(
+        &self,
+        _path: &PathBuf,
+        _owner: Option<&str>,
+        _group: Option<&str>,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("chown is not supported by OneDrive")
+    }
 }
 
 #[derive(Deserialize)]
@@ -354,7 +628,7 @@ pub mod auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -539,4 +813,103 @@ mod tests {
         assert!(loaded.expiry.is_some());
         Ok(())
     }
+    #[tokio::test]
+    async fn test_onedrive_backend_operations() -> Result<()> {
+        let server = MockServer::start().await;
+        let token_data = TokenData {
+            access_token: "test_access".to_string(),
+            refresh_token: None,
+            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        };
+        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let backend = OneDriveBackend::new(token_data, auth_client, None).with_base_url(server.uri());
+        let caps = backend.capabilities();
+        assert!(!caps.shell && !caps.elevation && !caps.chmod && !caps.chown);
+        assert!(caps.create_dir && caps.copy && caps.move_items && caps.rename && caps.recursive_delete);
+        assert_eq!(backend.kind(), BackendKind::OneDrive);
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+
+        // mkdir (non-recursive).
+        Mock::given(method("POST"))
+            .and(path("/drive/root/children"))
+            .and(body_string_contains("newdir"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend
+            .create_dir(&PathBuf::from("/newdir"), false)
+            .await?;
+        server.verify().await;
+
+        // rename/move via PATCH.
+        Mock::given(method("GET"))
+            .and(path("/drive/root:/b.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/drive/root:/a.txt"))
+            .and(body_string_contains("b.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"2"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend
+            .rename_entry(&PathBuf::from("/a.txt"), &PathBuf::from("/b.txt"), false)
+            .await?;
+        server.verify().await;
+
+        // copy with async monitor polling.
+        Mock::given(method("POST"))
+            .and(path("/drive/root:/src.txt/copy"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", format!("{}/monitor", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/monitor"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"completed"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend
+            .copy_entry(
+                &PathBuf::from("/src.txt"),
+                &PathBuf::from("/dest.txt"),
+                &CopyOptions { overwrite: false, recursive: true },
+                &ctx,
+            )
+            .await?;
+        server.verify().await;
+
+        // recursive delete.
+        Mock::given(method("DELETE"))
+            .and(path("/drive/root:/dir"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend
+            .delete_entry(&PathBuf::from("/dir"), true, &ctx)
+            .await?;
+        server.verify().await;
+
+        // unsupported operations return an error.
+        assert!(backend
+            .set_mode(&PathBuf::from("/a.txt"), 0o600, false, &ctx)
+            .await
+            .is_err());
+        assert!(backend
+            .set_owner(&PathBuf::from("/a.txt"), Some("1000"), None, false, &ctx)
+            .await
+            .is_err());
+        Ok(())
+    }
+
 }

@@ -16,8 +16,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::core::ssh::{self, SshBackend, SshCliOptions, SshConnectionSpec, SshDestination};
 use crate::core::{
     StorageBackend, local::LocalBackend, FileMetadata,
-    DuplicateDetector, SearchEngine, TaskData, ActionRunner, 
-    config::{Config, ActionConfig, ImageScaleMode, ImageBackground, PreviewSettings}, 
+    DuplicateDetector, SearchEngine, TaskData, ActionRunner,
+    BackendKind, BackendOperationKind, CopyOptions,
+    FileOperationArgs, MoveOptions, OperationContext, ProgressUpdate,
+    config::{Config, ActionConfig, ElevationMode, ImageScaleMode, ImageBackground, PreviewSettings},
     terminal::TerminalSession
 };
 use crate::tui::tasks::{
@@ -154,6 +156,7 @@ pub struct App {
     pub show_guide_overlay: bool,
     pub esc_timer: Option<std::time::Instant>,
     pub pending_action: Option<ActionConfig>,
+    pub pending_refresh: bool,
     pub file_info: Option<crate::tui::components::file_info::FileInfoState>,
     pub file_info_request_id: u64,
     pub action_elevated_now: bool,
@@ -655,6 +658,7 @@ impl App {
             show_guide_overlay: false,
             esc_timer: None,
             pending_action: None,
+            pending_refresh: false,
             file_info: None,
             file_info_request_id: 0,
             action_elevated_now: false,
@@ -962,10 +966,14 @@ impl App {
                 TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
                     path == target_path
                 }
+                TaskKind::FileOperation { pty_path: Some(path), .. } => path == target_path,
                 _ => false,
             }) {
                 if let TaskKind::Action { name, .. } = &task.kind {
                     return name.clone();
+                }
+                if let TaskKind::FileOperation { operation, .. } = &task.kind {
+                    return format!("{} (sudo)", operation.as_str());
                 }
             }
             return "Terminal".to_string();
@@ -1628,6 +1636,29 @@ impl App {
             TaskKind::Terminal { .. } => "Terminal",
             TaskKind::Action { .. } => "Action",
             TaskKind::BulkAction { .. } => "Bulk Action",
+            TaskKind::FileOperation { operation, privileged, .. } => {
+                if *privileged {
+                    match operation {
+                        BackendOperationKind::Copy => "Copy (sudo)",
+                        BackendOperationKind::Move => "Move (sudo)",
+                        BackendOperationKind::Rename => "Rename (sudo)",
+                        BackendOperationKind::Mkdir => "Mkdir (sudo)",
+                        BackendOperationKind::Delete => "Delete (sudo)",
+                        BackendOperationKind::Chmod => "Chmod (sudo)",
+                        BackendOperationKind::Chown => "Chown (sudo)",
+                    }
+                } else {
+                    match operation {
+                        BackendOperationKind::Copy => "Copy",
+                        BackendOperationKind::Move => "Move",
+                        BackendOperationKind::Rename => "Rename",
+                        BackendOperationKind::Mkdir => "Mkdir",
+                        BackendOperationKind::Delete => "Delete",
+                        BackendOperationKind::Chmod => "Chmod",
+                        BackendOperationKind::Chown => "Chown",
+                    }
+                }
+            }
         };
         let mut details = format!(
             " Task #{}\n Type        : {}\n Description : {}\n Status      : {}\n Started     : {}\n",
@@ -1747,6 +1778,32 @@ impl App {
                         details.push_str(&format!(
                             "   ... and {} more matches\n",
                             matches.len() - 10
+                        ));
+                    }
+                }
+                TaskData::FileOperation { operation, completed, errors } => {
+                    details.push_str(&format!(
+                        "   {}: {} completed, {} failed.\n",
+                        operation.as_str(),
+                        completed.len(),
+                        errors.len()
+                    ));
+                    for p in completed.iter().take(10) {
+                        details.push_str(&format!("   - ok: {}\n", p.display()));
+                    }
+                    if completed.len() > 10 {
+                        details.push_str(&format!(
+                            "   ... and {} more completed\n",
+                            completed.len() - 10
+                        ));
+                    }
+                    for (p, error) in errors.iter().take(10) {
+                        details.push_str(&format!("   - failed: {}: {}\n", p.display(), error));
+                    }
+                    if errors.len() > 10 {
+                        details.push_str(&format!(
+                            "   ... and {} more failed\n",
+                            errors.len() - 10
                         ));
                     }
                 }
@@ -2973,11 +3030,14 @@ impl App {
             TaskStatus::Running => match kind {
                 TaskKind::DuplicateSearch { .. }
                 | TaskKind::KeywordSearch { .. }
-                | TaskKind::BulkAction { .. } => {
+                | TaskKind::BulkAction { .. }
+                | TaskKind::FileOperation { privileged: false, .. } => {
                     self.task_manager.mark_cancelling(id);
                     self.notify(NotificationLevel::Info, format!("Cancelling task '{}'", description));
                 }
-                TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+                TaskKind::Terminal { path, .. }
+                | TaskKind::Action { path, .. }
+                | TaskKind::FileOperation { privileged: true, pty_path: Some(path), .. } => {
                     if let Some(mut session) = self.terminals.remove(&path) {
                         let _ = session.kill();
                     }
@@ -2991,6 +3051,7 @@ impl App {
                     self.notify(NotificationLevel::Info, format!("Task '{}' cancelled", description));
                     self.pump_tasks();
                 }
+                TaskKind::FileOperation { .. } => {}
             },
             _ => {}
         }
@@ -3112,6 +3173,194 @@ impl App {
                         )
                         .await?;
                         Ok(TaskData::Search(results))
+                    },
+                );
+            }
+            TaskKind::FileOperation {
+                operation,
+                sources,
+                destination,
+                args,
+                privileged: false,
+                ..
+            } => {
+                spawn_core_task(
+                    id,
+                    token,
+                    event_tx,
+                    move |progress_tx, work_token| async move {
+                        let progress_tx_clone = progress_tx.clone();
+                        let total_items = if operation == BackendOperationKind::Mkdir {
+                            1u64
+                        } else {
+                            sources.len().max(1) as u64
+                        };
+                        let ctx = OperationContext::with_progress(
+                            work_token.clone(),
+                            Arc::new(move |current, total, message| {
+                                let _ = progress_tx_clone.send(ProgressUpdate::Running {
+                                    current,
+                                    total: total.max(total_items),
+                                    message,
+                                });
+                            }),
+                        );
+                        let _ = progress_tx.send(ProgressUpdate::Started(format!(
+                            "Running {} on {} item(s)...",
+                            operation.as_str(),
+                            sources.len()
+                        )));
+                        let mut completed = Vec::new();
+                        let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                        if operation == BackendOperationKind::Mkdir {
+                            let dest = destination
+                                .ok_or_else(|| anyhow::anyhow!("mkdir requires a directory path"))?;
+                            match backend.create_dir(&dest, args.recursive).await {
+                                Ok(()) => completed.push(dest),
+                                Err(error) => errors.push((dest, format!("{:#}", error))),
+                            }
+                        } else {
+                            let dest = destination.clone();
+                            let multi_copy = matches!(
+                                operation,
+                                BackendOperationKind::Copy | BackendOperationKind::Move
+                            ) && sources.len() > 1;
+                            if multi_copy {
+                                let dest = dest
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("operation requires a destination"))?;
+                                let meta = backend.get_metadata(dest).await.map_err(|error| {
+                                    anyhow::anyhow!(
+                                        "Destination must be an existing directory for multiple items ({}): {:#}",
+                                        dest.display(),
+                                        error
+                                    )
+                                })?;
+                                if !meta.is_dir {
+                                    anyhow::bail!(
+                                        "Destination must be an existing directory for multiple items: {}",
+                                        dest.display()
+                                    );
+                                }
+                            }
+                            for src in &sources {
+                                if work_token.is_cancelled() {
+                                    anyhow::bail!("Operation cancelled");
+                                }
+                                let result: Result<()> = match operation {
+                                    BackendOperationKind::Copy => async {
+                                        let dest = dest
+                                            .as_ref()
+                                            .ok_or_else(|| anyhow::anyhow!("copy requires a destination"))?;
+                                        let target = if sources.len() > 1
+                                            || backend
+                                                .get_metadata(dest)
+                                                .await
+                                                .map(|m| m.is_dir)
+                                                .unwrap_or(false)
+                                        {
+                                            let name = src
+                                                .file_name()
+                                                .ok_or_else(|| anyhow::anyhow!("Source has no file name: {}", src.display()))?;
+                                            dest.join(name)
+                                        } else {
+                                            dest.clone()
+                                        };
+                                        backend
+                                            .copy_entry(
+                                                src,
+                                                &target,
+                                                &CopyOptions {
+                                                    overwrite: args.overwrite,
+                                                    recursive: args.recursive,
+                                                },
+                                                &ctx,
+                                            )
+                                            .await
+                                    }
+                                    .await,
+                                    BackendOperationKind::Move => async {
+                                        let dest = dest
+                                            .as_ref()
+                                            .ok_or_else(|| anyhow::anyhow!("move requires a destination"))?;
+                                        let target = if sources.len() > 1
+                                            || backend
+                                                .get_metadata(dest)
+                                                .await
+                                                .map(|m| m.is_dir)
+                                                .unwrap_or(false)
+                                        {
+                                            let name = src
+                                                .file_name()
+                                                .ok_or_else(|| anyhow::anyhow!("Source has no file name: {}", src.display()))?;
+                                            dest.join(name)
+                                        } else {
+                                            dest.clone()
+                                        };
+                                        backend
+                                            .move_entry(
+                                                src,
+                                                &target,
+                                                &MoveOptions { overwrite: args.overwrite },
+                                                &ctx,
+                                            )
+                                            .await
+                                    }
+                                    .await,
+                                    BackendOperationKind::Rename => async {
+                                        let dest = dest
+                                            .as_ref()
+                                            .ok_or_else(|| anyhow::anyhow!("rename requires a destination"))?;
+                                        backend
+                                            .rename_entry(src, dest, args.overwrite)
+                                            .await
+                                    }
+                                    .await,
+                                    BackendOperationKind::Delete => {
+                                        backend
+                                            .delete_entry(src, args.recursive, &ctx)
+                                            .await
+                                    }
+                                    BackendOperationKind::Chmod => {
+                                        let mode = args
+                                            .mode
+                                            .ok_or_else(|| anyhow::anyhow!("chmod requires a mode"))?;
+                                        backend
+                                            .set_mode(src, mode, args.recursive, &ctx)
+                                            .await
+                                    }
+                                    BackendOperationKind::Chown => {
+                                        backend
+                                            .set_owner(
+                                                src,
+                                                args.owner.as_deref(),
+                                                args.group.as_deref(),
+                                                args.recursive,
+                                                &ctx,
+                                            )
+                                            .await
+                                    }
+                                    BackendOperationKind::Mkdir => unreachable!(),
+                                };
+                                match result {
+                                    Ok(()) => completed.push(src.clone()),
+                                    Err(error) => errors.push((src.clone(), format!("{:#}", error))),
+                                }
+                            }
+                        }
+                        if completed.is_empty() && !errors.is_empty() {
+                            let detail = errors
+                                .iter()
+                                .map(|(path, error)| format!("{}: {}", path.display(), error))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            anyhow::bail!("{}", detail);
+                        }
+                        Ok(TaskData::FileOperation {
+                            operation,
+                            completed,
+                            errors,
+                        })
                     },
                 );
             }
@@ -3284,7 +3533,9 @@ impl App {
                     self.notify(NotificationLevel::Error, "Task is still running");
                 }
             }
-            TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+            TaskKind::Terminal { path, .. }
+            | TaskKind::Action { path, .. }
+            | TaskKind::FileOperation { privileged: true, pty_path: Some(path), .. } => {
                 if self.terminals.contains_key(&path) {
                     self.current_dir = cwd;
                     self.view_mode = ViewMode::Explorer;
@@ -3295,8 +3546,8 @@ impl App {
                     self.notify(NotificationLevel::Error, "Terminal is no longer running");
                 }
             }
-            TaskKind::BulkAction { .. } => {
-                self.notify(NotificationLevel::Error, "Bulk action has no interactive terminal");
+            TaskKind::BulkAction { .. } | TaskKind::FileOperation { .. } => {
+                self.notify(NotificationLevel::Error, "Task has no interactive terminal");
             }
         }
     }
@@ -3570,6 +3821,427 @@ impl App {
         };
     }
 
+    pub fn selected_action_paths(&self) -> Vec<PathBuf> {
+        if !self.selected_paths.is_empty() {
+            let mut paths: Vec<PathBuf> = self.selected_paths.iter().cloned().collect();
+            paths.sort();
+            return paths;
+        }
+        if self.view_mode == ViewMode::Duplicates && !self.marked_paths.is_empty() {
+            let mut paths: Vec<PathBuf> = self.marked_paths.iter().cloned().collect();
+            paths.sort();
+            return paths;
+        }
+        self.current_preview_path().into_iter().collect()
+    }
+
+    pub fn action_disabled_reason(&self, action: &ActionConfig) -> Option<String> {
+        if let Some(error) = action.validation_error() {
+            return Some(error);
+        }
+        let kind = self.backend.kind();
+        let caps = self.backend.capabilities();
+        if action.is_backend_operation() {
+            let Ok(Some(operation)) = action.operation_kind() else {
+                return Some("Unknown backend operation".to_string());
+            };
+            if !action.backends_allowed(kind) {
+                return Some(format!(
+                    "{} is not enabled for {}",
+                    action.name,
+                    kind.label()
+                ));
+            }
+            let supported = match operation {
+                BackendOperationKind::Copy => caps.copy,
+                BackendOperationKind::Move => caps.move_items,
+                BackendOperationKind::Rename => caps.rename,
+                BackendOperationKind::Mkdir => caps.create_dir,
+                BackendOperationKind::Delete => caps.recursive_delete,
+                BackendOperationKind::Chmod => caps.chmod,
+                BackendOperationKind::Chown => caps.chown,
+            };
+            if !supported {
+                return Some(format!(
+                    "{} is not supported on {}",
+                    operation.as_str(),
+                    kind.label()
+                ));
+            }
+            if action.elevation == ElevationMode::Sudo && !caps.elevation {
+                return Some(format!(
+                    "Elevation is not supported on {}",
+                    kind.label()
+                ));
+            }
+            let count = self.selected_action_paths().len();
+            match operation {
+                BackendOperationKind::Mkdir => {}
+                BackendOperationKind::Rename if count != 1 => {
+                    return Some("Rename requires exactly one selected item".to_string());
+                }
+                _ if count == 0 => {
+                    return Some("No selection".to_string());
+                }
+                _ => {}
+            }
+            None
+        } else {
+            if !caps.shell || !matches!(kind, BackendKind::Local | BackendKind::Ssh) {
+                return Some(format!(
+                    "Shell action is not available on {}",
+                    kind.label()
+                ));
+            }
+            if !action.backends_allowed(kind) {
+                return Some(format!(
+                    "{} is not enabled for {}",
+                    action.name,
+                    kind.label()
+                ));
+            }
+            if action.elevation == ElevationMode::Sudo && !caps.elevation {
+                return Some(format!(
+                    "Elevation is not supported on {}",
+                    kind.label()
+                ));
+            }
+            if self.selected_action_paths().is_empty() {
+                return Some("No selection".to_string());
+            }
+            None
+        }
+    }
+
+    pub fn backend_operation_preview(
+        &self,
+        action: &ActionConfig,
+        inputs: &[String],
+        elevated: bool,
+    ) -> String {
+        let Ok(Some(operation)) = action.operation_kind() else {
+            return "Unknown backend operation".to_string();
+        };
+        let sources = self.selected_action_paths();
+        let first = inputs.first().map(|s| s.trim()).unwrap_or("");
+        let destination = if first.is_empty() {
+            self.current_dir.display().to_string()
+        } else {
+            first.to_string()
+        };
+        let mut summary = match operation {
+            BackendOperationKind::Copy => {
+                format!("Copy {} item(s) -> {}", sources.len(), destination)
+            }
+            BackendOperationKind::Move => {
+                format!("Move {} item(s) -> {}", sources.len(), destination)
+            }
+            BackendOperationKind::Rename => {
+                let src = sources
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(none)".to_string());
+                format!("Rename \"{}\" -> \"{}\"", src, first)
+            }
+            BackendOperationKind::Mkdir => format!("Create directory {}", destination),
+            BackendOperationKind::Delete => format!(
+                "Delete {} item(s){}",
+                sources.len(),
+                if action.recursive { " (recursive)" } else { "" }
+            ),
+            BackendOperationKind::Chmod => format!(
+                "Change mode {} on {} item(s){}",
+                if first.is_empty() { "(mode)" } else { first },
+                sources.len(),
+                if action.recursive { " (recursive)" } else { "" }
+            ),
+            BackendOperationKind::Chown => {
+                let owner = inputs.first().map(|s| s.trim()).unwrap_or("");
+                let group = inputs.get(1).map(|s| s.trim()).unwrap_or("");
+                let spec = match (owner.is_empty(), group.is_empty()) {
+                    (false, false) => format!("{}:{}", owner, group),
+                    (false, true) => owner.to_string(),
+                    (true, false) => format!(":{}", group),
+                    (true, true) => "(owner/group)".to_string(),
+                };
+                format!(
+                    "Change owner {} on {} item(s){}",
+                    spec,
+                    sources.len(),
+                    if action.recursive { " (recursive)" } else { "" }
+                )
+            }
+        };
+        summary.push_str(&format!(
+            "\nBackend: {}",
+            self.backend.kind().label()
+        ));
+        if elevated {
+            summary.push_str("\nExecution: sudo (PTY)");
+        }
+        summary
+    }
+
+    fn resolve_action_path(&self, raw: &str) -> Result<PathBuf> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(self.current_dir.clone());
+        }
+        if raw == "~" {
+            if let Some(home) = &self.ssh_home {
+                return Ok(home.clone());
+            }
+            return Ok(crate::core::expand_path(std::path::Path::new(raw)));
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            if let Some(home) = &self.ssh_home {
+                return Ok(home.join(rest));
+            }
+            return Ok(crate::core::expand_path(std::path::Path::new(raw)));
+        }
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Ok(self.current_dir.join(path))
+        }
+    }
+
+    fn parse_backend_operation_inputs(
+        &self,
+        action: &ActionConfig,
+        inputs: &[String],
+    ) -> Result<(BackendOperationKind, Vec<PathBuf>, Option<PathBuf>, FileOperationArgs)> {
+        let operation = action
+            .operation_kind()
+            .map_err(|e| anyhow::anyhow!(e))?
+            .ok_or_else(|| anyhow::anyhow!("Action is not a backend operation"))?;
+        let sources = self.selected_action_paths();
+        let first = inputs.first().map(|s| s.trim().to_string()).unwrap_or_default();
+        let second = inputs.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+        let mut args = FileOperationArgs {
+            mode: None,
+            owner: None,
+            group: None,
+            recursive: action.recursive,
+            overwrite: action.overwrite,
+        };
+        let destination = match operation {
+            BackendOperationKind::Copy | BackendOperationKind::Move => {
+                if sources.is_empty() {
+                    anyhow::bail!("No items selected");
+                }
+                Some(self.resolve_action_path(&first)?)
+            }
+            BackendOperationKind::Rename => {
+                if sources.len() != 1 {
+                    anyhow::bail!("Rename requires exactly one selected item");
+                }
+                if first.is_empty() {
+                    anyhow::bail!("Rename requires a new name");
+                }
+                if first == "." || first == ".." || first.contains('/') || first.contains('\\') {
+                    anyhow::bail!("New name must not contain path separators");
+                }
+                let parent = sources[0]
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| self.current_dir.clone());
+                Some(parent.join(&first))
+            }
+            BackendOperationKind::Mkdir => {
+                if first.is_empty() {
+                    anyhow::bail!("Create directory requires a directory name");
+                }
+                Some(self.resolve_action_path(&first)?)
+            }
+            BackendOperationKind::Delete => {
+                if sources.is_empty() {
+                    anyhow::bail!("No items selected");
+                }
+                None
+            }
+            BackendOperationKind::Chmod => {
+                if sources.is_empty() {
+                    anyhow::bail!("No items selected");
+                }
+                let raw = first.trim_start_matches("0o").trim_start_matches("0O");
+                if raw.len() < 3 || raw.len() > 4 || !raw.chars().all(|c| matches!(c, '0'..='7')) {
+                    anyhow::bail!("Mode must be 3 or 4 octal digits (e.g. 0644)");
+                }
+                let mode = u32::from_str_radix(raw, 8)
+                    .map_err(|_| anyhow::anyhow!("Invalid octal mode"))?;
+                args.mode = Some(mode & 0o7777);
+                None
+            }
+            BackendOperationKind::Chown => {
+                if sources.is_empty() {
+                    anyhow::bail!("No items selected");
+                }
+                if !first.is_empty() {
+                    args.owner = Some(first);
+                }
+                if !second.is_empty() {
+                    args.group = Some(second);
+                }
+                if args.owner.is_none() && args.group.is_none() {
+                    anyhow::bail!("Chown requires an owner or group");
+                }
+                None
+            }
+        };
+        Ok((operation, sources, destination, args))
+    }
+
+    pub(crate) fn build_privileged_operation_command(
+        &self,
+        operation: BackendOperationKind,
+        sources: &[PathBuf],
+        destination: Option<&PathBuf>,
+        args: &FileOperationArgs,
+    ) -> Result<String> {
+        let quote = |p: &PathBuf| ssh::shell_quote(&p.to_string_lossy());
+        let quoted_sources = sources
+            .iter()
+            .map(|p| quote(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = match operation {
+            BackendOperationKind::Copy => {
+                let dest = destination.ok_or_else(|| anyhow::anyhow!("copy requires a destination"))?;
+                let flags = if args.overwrite { "-a" } else { "-a -n" };
+                format!("cp {} -- {} {}", flags, quoted_sources, quote(dest))
+            }
+            BackendOperationKind::Move => {
+                let dest = destination.ok_or_else(|| anyhow::anyhow!("move requires a destination"))?;
+                format!("mv -- {} {}", quoted_sources, quote(dest))
+            }
+            BackendOperationKind::Rename => {
+                let dest = destination.ok_or_else(|| anyhow::anyhow!("rename requires a destination"))?;
+                let src = sources
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("rename requires a source"))?;
+                format!("mv -- {} {}", quote(src), quote(dest))
+            }
+            BackendOperationKind::Mkdir => {
+                let dest = destination.ok_or_else(|| anyhow::anyhow!("mkdir requires a destination"))?;
+                format!("mkdir -p -- {}", quote(dest))
+            }
+            BackendOperationKind::Delete => {
+                let flags = if args.recursive { "-rf" } else { "-f" };
+                format!("rm {} -- {}", flags, quoted_sources)
+            }
+            BackendOperationKind::Chmod => {
+                let mode = args.mode.ok_or_else(|| anyhow::anyhow!("chmod requires a mode"))?;
+                let recursive = if args.recursive { "-R " } else { "" };
+                format!("chmod {}{:04o} -- {}", recursive, mode, quoted_sources)
+            }
+            BackendOperationKind::Chown => {
+                let owner = args.owner.as_deref().unwrap_or("");
+                let group = args.group.as_deref().unwrap_or("");
+                let spec = match (owner.is_empty(), group.is_empty()) {
+                    (false, false) => format!("{}:{}", owner, group),
+                    (false, true) => owner.to_string(),
+                    (true, false) => format!(":{}", group),
+                    (true, true) => anyhow::bail!("chown requires an owner or group"),
+                };
+                let recursive = if args.recursive { "-R " } else { "" };
+                format!(
+                    "chown {}{} -- {}",
+                    recursive,
+                    ssh::shell_quote(&spec),
+                    quoted_sources
+                )
+            }
+        };
+        Ok(command)
+    }
+
+    fn execute_backend_operation(
+        &mut self,
+        action: &ActionConfig,
+        args: &[String],
+        elevated: bool,
+    ) -> Result<()> {
+        let (operation, sources, destination, op_args) =
+            self.parse_backend_operation_inputs(action, args)?;
+        if elevated && !self.backend.capabilities().elevation {
+            anyhow::bail!(
+                "Elevation is not supported on {}",
+                self.backend.kind().label()
+            );
+        }
+        if elevated {
+            let fixed = self.build_privileged_operation_command(
+                operation,
+                &sources,
+                destination.as_ref(),
+                &op_args,
+            )?;
+            let effective = ssh::sudo_wrap_command(&fixed);
+            let target = self
+                .current_dir
+                .join(format!("__op_{}", chrono::Local::now().timestamp_micros()));
+            let cwd = self.current_dir.clone();
+            let (rows, cols) = self.terminal_dimensions();
+            let (pty_command, description) = if let Some(spec) = self.ssh_connection.clone() {
+                let remote = ssh::remote_command_in_dir(&cwd, &effective);
+                let pty = spec.local_pty_command(&remote);
+                (
+                    pty,
+                    format!(
+                        "Action [sudo] [SSH {}]: {}",
+                        spec.display_destination(),
+                        action.name
+                    ),
+                )
+            } else {
+                (
+                    effective.clone(),
+                    format!("Action [sudo]: {}", action.name),
+                )
+            };
+            let kind = TaskKind::FileOperation {
+                operation,
+                sources,
+                destination,
+                args: op_args,
+                privileged: true,
+                pty_path: Some(target.clone()),
+            };
+            self.start_terminal_task(
+                kind,
+                description,
+                target,
+                pty_command,
+                cwd,
+                rows,
+                cols,
+                true,
+            )?;
+        } else {
+            let count = if operation == BackendOperationKind::Mkdir {
+                1
+            } else {
+                sources.len()
+            };
+            let kind = TaskKind::FileOperation {
+                operation,
+                sources,
+                destination,
+                args: op_args,
+                privileged: false,
+                pty_path: None,
+            };
+            let description = format!("{}: {} item(s)", action.name, count);
+            let cwd = self.current_dir.clone();
+            let (id, _) = self.task_manager.add_task(kind, description, cwd);
+            self.task_manager.scan_queue.push_back(id);
+            self.pump_tasks();
+        }
+        Ok(())
+    }
+
     fn action_is_elevated(&self, action: &ActionConfig) -> bool {
         match action.elevation {
             crate::core::config::ElevationMode::Sudo => true,
@@ -3594,11 +4266,15 @@ impl App {
     }
 
     pub fn execute_action_task(&mut self, action: &ActionConfig, args: &[String]) -> Result<()> {
+        if let Some(reason) = self.action_disabled_reason(action) {
+            anyhow::bail!(reason);
+        }
         let elevated = self.action_is_elevated(action);
         self.action_elevated_now = false;
-        let selected: Vec<PathBuf> = if self.selected_paths.is_empty() {
-            self.entries.get(self.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
-        } else { self.selected_paths.iter().cloned().collect() };
+        if action.is_backend_operation() {
+            return self.execute_backend_operation(action, args, elevated);
+        }
+        let selected = self.selected_action_paths();
         let commands = ActionRunner::format_command(&action.command, &selected, args, action.bulk, &action.separator);
         if commands.is_empty() { return Ok(()); }
 
@@ -3720,8 +4396,56 @@ impl App {
         let events = self.task_manager.process_events();
         let changed = !events.is_empty();
         for event in events {
-            if let TaskUpdate::Failed(failure) = event.update {
-                self.notify_task_failure(event.task_id, &failure);
+            match event.update.clone() {
+                TaskUpdate::Failed(failure) => {
+                    self.notify_task_failure(event.task_id, &failure);
+                }
+                TaskUpdate::Finished {
+                    data: Some(TaskData::FileOperation {
+                        operation,
+                        completed,
+                        errors,
+                    }),
+                    ..
+                } => {
+                    let completed_set: HashSet<PathBuf> = completed.into_iter().collect();
+                    if operation == BackendOperationKind::Delete {
+                        self.marked_paths.retain(|p| !completed_set.contains(p));
+                        self.selected_paths.retain(|p| !completed_set.contains(p));
+                        for (_, paths) in &mut self.duplicates {
+                            paths.retain(|p| !completed_set.contains(p));
+                        }
+                        self.duplicates.retain(|(_, paths)| paths.len() > 1);
+                        self.search_results.retain(|p| !completed_set.contains(p));
+                    } else if matches!(
+                        operation,
+                        BackendOperationKind::Move | BackendOperationKind::Rename
+                    ) {
+                        self.marked_paths.retain(|p| !completed_set.contains(p));
+                        self.selected_paths.retain(|p| !completed_set.contains(p));
+                    }
+                    if !errors.is_empty() {
+                        let summary = errors
+                            .iter()
+                            .take(3)
+                            .map(|(path, error)| format!("{}: {}", path.display(), error))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let suffix = if errors.len() > 3 { " ..." } else { "" };
+                        self.notify(
+                            NotificationLevel::Warning,
+                            format!(
+                                "{} partially failed: {} failed ({}{})",
+                                operation.as_str(),
+                                errors.len(),
+                                summary,
+                                suffix
+                            ),
+                        );
+                    }
+                    self.pending_refresh = true;
+                }
+                _ => {}
             }
         }
         changed
@@ -3820,9 +4544,24 @@ impl App {
                     self.focus = Focus::Explorer;
                 }
             }
+            let task_kind = self.task_manager.get(id).map(|task| task.kind.clone());
+            let privileged_operation = match task_kind {
+                Some(TaskKind::FileOperation {
+                    operation,
+                    privileged: true,
+                    ..
+                }) => Some(operation),
+                _ => None,
+            };
+            if privileged_operation.is_some() {
+                self.pending_refresh = true;
+            }
             let update = if success {
                 TaskUpdate::Finished {
-                    message: "Terminal exited".to_string(),
+                    message: match privileged_operation {
+                        Some(operation) => format!("{} completed", operation.as_str()),
+                        None => "Terminal exited".to_string(),
+                    },
                     data: None,
                 }
             } else {
@@ -3848,6 +4587,12 @@ impl App {
         let mut changed = self.notifications.expire();
         if self.process_task_events() {
             changed = true;
+        }
+        if self.pending_refresh {
+            self.pending_refresh = false;
+            if self.refresh_current_view().await.is_ok() {
+                changed = true;
+            }
         }
         if self.poll_terminal_tasks().await {
             changed = true;

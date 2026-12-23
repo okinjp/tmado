@@ -1,0 +1,119 @@
+# dd4x user configuration sample (generated on first launch)
+# Uncomment a line to override the built-in default.
+# Existing files are never overwritten by dd4x.
+# Lines beginning with # are inactive; values shown are the current defaults.
+
+# --- General ---
+# theme_color = "Yellow"
+# confirm_quit = true
+# reverse_scroll = false
+# show_hidden = false
+# show_dotdot = true
+# show_current = true
+# duplicate_preview = true
+# image_scale_mode = "FitAll"          # FitAll | FitWidth | FitHeight | ActualSize
+# image_background = "Checkerboard"    # None | Gray | Checkerboard
+# editor_command = "vim"
+
+# --- Preview ---
+# [preview]
+# max_size = 1048576
+# protocol = "auto"                    # auto | halfblocks | sixel | kitty | iterm2
+# delay_ms = 100
+# loading_animation = true
+# loading_animation_ms = 120
+# prefetch_neighbors = 1
+# prefetch_idle_delay_ms = 100
+# max_pixels = 67108864
+# max_dimension = 4096
+# cache_bytes = 67108864
+# encode_cache_entries = 4
+# encode_delay_ms = 20
+# double_click_to_edit = true
+#
+# [preview.remote]                     # OneDrive / rclone / SSH defaults
+# delay_ms = 350
+# prefetch_neighbors = 0
+# max_pixels = 16777216
+# max_dimension = 2560
+# cache_bytes = 33554432
+# encode_cache_entries = 2
+
+# --- Input / Tasks ---
+# [input]
+# refresh_alt_key = "F5"               # "none" disables the alternate key
+#
+# [tasks]
+# max_concurrent = 2
+# max_terminals = 4
+# history_limit = 100
+# deduplicate = true
+
+# --- Storage ---
+# [storage.local]
+# default_path = "."
+#
+# [storage.onedrive]
+# client_id = "common"
+# tenant_id = "common"
+# redirect_uri = "http://localhost:8080"
+#
+# [storage.ssh]
+# default_path = "."
+# connect_timeout_ms = 10000
+# keepalive_interval_sec = 15
+# keepalive_count_max = 3
+# pool_size = 2
+# max_preview_download_bytes = 33554432
+# max_search_file_bytes = 1048576
+# options = ["ProxyJump=bastion"]
+# editor_command = "vim"
+# shell_command = "$SHELL"
+# watch_mode = "off"                   # off | auto | inotify | python | poll
+# watch_interval_ms = 1000
+
+# --- Actions ---
+# Built-in actions (no configuration needed):
+#   Copy / Move / Delete / Chmod / Chown  (backend operations; all backends)
+#   Archive (tar.gz) / Create symlink     (POSIX shell actions; Local/SSH only)
+#
+# Append a custom action without replacing built-ins:
+# [[extra_actions]]
+# name = "Convert to WebP"
+# command = "magick {0} {0}.webp"      # ImageMagick 7; use "convert" on older installs
+# confirm = false
+# bulk = false
+# backends = ["local", "ssh"]
+#
+# More Shell Action examples:
+# [[extra_actions]]
+# name = "Deploy (sudo)"
+# command = "systemctl restart myapp"
+# confirm = true
+# elevation = "optional"               # none | sudo | optional
+# interactive = true
+# backends = ["local", "ssh"]
+#
+# [[extra_actions]]
+# name = "Bulk convert"
+# command = "convert {0} {0}.webp"
+# bulk = true
+# separator = " "
+# backends = ["local", "ssh"]
+#
+# [[extra_actions]]
+# name = "ffmpeg scale"
+# command = "ffmpeg -i {0} -vf scale={1:width:-2} {2:output}"
+# bulk = false
+# backends = ["local", "ssh"]
+#
+# Custom backend operation action (example: copy with overwrite):
+# [[extra_actions]]
+# name = "Copy overwrite"
+# operation = "copy"
+# confirm = true
+# overwrite = true
+# backends = ["local", "ssh", "rclone", "onedrive"]
+#
+# NOTE: [[actions]] replaces the entire built-in action list.
+# To keep the built-ins, use [[extra_actions]] instead.

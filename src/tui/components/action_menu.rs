@@ -8,7 +8,6 @@ use ratatui::{
 use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
 use unicode_width::UnicodeWidthStr;
-use crate::core::ActionRunner;
 use crate::core::config::ElevationMode;
 use crate::tui::app::{App, Focus, InputMode};
 use crate::tui::components::{Component, Message};
@@ -74,6 +73,16 @@ impl ActionMenuComponent {
     #[cfg(test)]
     pub fn last_area(&self) -> Option<Rect> {
         self.last_area
+    }
+
+    fn display_label(item: &ContextMenuItem) -> String {
+        if item.enabled {
+            item.label.clone()
+        } else if let Some(reason) = &item.disabled_reason {
+            format!("{} ({})", item.label, reason)
+        } else {
+            item.label.clone()
+        }
     }
 
     pub fn build_items(app: &App) -> Vec<ContextMenuItem> {
@@ -195,14 +204,15 @@ impl ActionMenuComponent {
                 action: ContextMenuAction::TaskHistory,
             },
         ];
+        let elevation_supported = app.backend.capabilities().elevation;
         for (idx, action) in app.config.actions.iter().enumerate() {
             let mut flags = Vec::new();
             match action.elevation {
                 ElevationMode::Sudo => flags.push("sudo"),
-                ElevationMode::Optional => flags.push("sudo optional"),
-                ElevationMode::None => {}
+                ElevationMode::Optional if elevation_supported => flags.push("sudo optional"),
+                ElevationMode::Optional | ElevationMode::None => {}
             }
-            if action.interactive {
+            if action.interactive && !action.is_backend_operation() {
                 flags.push("interactive");
             }
             let label = if flags.is_empty() {
@@ -210,12 +220,13 @@ impl ActionMenuComponent {
             } else {
                 format!("{} [{}]", action.name, flags.join(","))
             };
+            let disabled_reason = app.action_disabled_reason(action);
             items.push(ContextMenuItem {
                 group: "Actions",
                 label,
                 shortcut: action.shortcut.map(|c| c.to_string()),
-                enabled: true,
-                disabled_reason: None,
+                enabled: disabled_reason.is_none(),
+                disabled_reason,
                 action: ContextMenuAction::ConfiguredAction(idx),
             });
         }
@@ -274,10 +285,15 @@ impl ActionMenuComponent {
         let Some(action) = app.config.actions.get(idx).cloned() else {
             return Message::Consume;
         };
-        let placeholders = ActionRunner::get_placeholders(&action.command);
+        if let Some(reason) = app.action_disabled_reason(&action) {
+            return Message::Error(reason);
+        }
+        let placeholders = action.placeholders();
+        let optional_elevation = action.elevation == ElevationMode::Optional
+            && app.backend.capabilities().elevation;
         let needs_form = action.confirm
             || !placeholders.is_empty()
-            || action.elevation == ElevationMode::Optional;
+            || optional_elevation;
         if !needs_form {
             if let Err(e) = app.execute_action_task(&action, &[]) {
                 return Message::Error(e.to_string());
@@ -386,7 +402,7 @@ impl Component for ActionMenuComponent {
         let max_label_width = self
             .items
             .iter()
-            .map(|item| item.label.width())
+            .map(|item| Self::display_label(item).width())
             .max()
             .unwrap_or(1);
         let max_shortcut_width = self
@@ -471,12 +487,8 @@ impl Component for ActionMenuComponent {
                     } else {
                         Style::default().fg(Color::DarkGray)
                     };
-                    let label = if show_shortcuts {
-                        item.label.as_str()
-                    } else {
-                        // Labels are truncated at render time if needed.
-                        item.label.as_str()
-                    };
+                    let display_label = Self::display_label(item);
+                    let label = display_label.as_str();
                     if show_shortcuts {
                         let shortcut = item.shortcut.as_deref().unwrap_or("");
                         let used = label.width() + shortcut.width();

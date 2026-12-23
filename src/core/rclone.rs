@@ -1,4 +1,7 @@
-use super::{FileMetadata, StorageBackend};
+use super::{
+    BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions,
+    OperationContext, StorageBackend,
+};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -51,6 +54,47 @@ impl RcloneBackend {
             let err = String::from_utf8_lossy(&output.stderr);
             Err(anyhow!("rclone failed: {}", err))
         }
+    }
+
+    async fn run_rclone_cancellable(
+        &self,
+        args: &[String],
+        ctx: &OperationContext,
+    ) -> Result<String> {
+        ctx.check_cancel()?;
+        let mut child = Command::new("rclone")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let status = tokio::select! {
+            status = child.wait() => status?,
+            _ = ctx.cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!("Operation cancelled");
+            }
+        };
+        if status.success() {
+            Ok(String::new())
+        } else {
+            anyhow::bail!("rclone failed with status {}", status)
+        }
+    }
+
+    async fn destination_exists(&self, path: &std::path::Path) -> bool {
+        let full = self.full_path(path);
+        Command::new("rclone")
+            .args(["lsjson", "--stat", &full])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 }
 
@@ -140,7 +184,7 @@ impl StorageBackend for RcloneBackend {
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
         let status = Command::new("rclone")
-            .args(["delete", &full_path])
+            .args(["deletefile", &full_path])
             .status()
             .await?;
         
@@ -149,6 +193,146 @@ impl StorageBackend for RcloneBackend {
         } else {
             Err(anyhow!("rclone delete failed (status: {})", status))
         }
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Rclone
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            shell: false,
+            posix_metadata: false,
+            create_dir: true,
+            rename: true,
+            copy: true,
+            move_items: true,
+            recursive_delete: true,
+            chmod: false,
+            chown: false,
+            elevation: false,
+        }
+    }
+
+    async fn create_dir(&self, path: &PathBuf, _recursive: bool) -> Result<()> {
+        let full = self.full_path(path);
+        self.run_rclone(&["mkdir", &full]).await.map(|_| ())
+    }
+
+    async fn rename_entry(&self, from: &PathBuf, to: &PathBuf, overwrite: bool) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        if self.destination_exists(to).await {
+            if !overwrite {
+                anyhow::bail!("Destination already exists: {}", to.display());
+            }
+            let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+            let meta = self.get_metadata(to).await.ok();
+            let op = if meta.map(|m| m.is_dir).unwrap_or(false) {
+                "purge"
+            } else {
+                "deletefile"
+            };
+            let args = vec![op.to_string(), self.full_path(to)];
+            self.run_rclone_cancellable(&args, &ctx).await?;
+        }
+        let full_from = self.full_path(from);
+        let full_to = self.full_path(to);
+        self.run_rclone(&["moveto", &full_from, &full_to]).await.map(|_| ())
+    }
+
+    async fn delete_entry(
+        &self,
+        path: &PathBuf,
+        recursive: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        let meta = self.get_metadata(path).await.ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir).unwrap_or(false);
+        let op = match (is_dir, recursive) {
+            (true, true) => "purge",
+            (true, false) => "rmdir",
+            (false, _) => "deletefile",
+        };
+        let args = vec![op.to_string(), self.full_path(path)];
+        self.run_rclone_cancellable(&args, ctx).await?;
+        ctx.report(1, 1, format!("Removing {}", path.display()));
+        Ok(())
+    }
+
+    async fn copy_entry(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        options: &CopyOptions,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        if src == dest {
+            anyhow::bail!("Source and destination are the same: {}", src.display());
+        }
+        let meta = self.get_metadata(src).await?;
+        if meta.is_dir && !options.recursive {
+            anyhow::bail!("Directory copy requires recursive mode: {}", src.display());
+        }
+        if self.destination_exists(dest).await && !options.overwrite {
+            anyhow::bail!("Destination already exists: {}", dest.display());
+        }
+        let args = vec![
+            "copyto".to_string(),
+            self.full_path(src),
+            self.full_path(dest),
+        ];
+        self.run_rclone_cancellable(&args, ctx).await?;
+        ctx.report(1, 1, format!("Copying {}", src.display()));
+        Ok(())
+    }
+
+    async fn move_entry(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        options: &MoveOptions,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        if src == dest {
+            return Ok(());
+        }
+        if self.destination_exists(dest).await && !options.overwrite {
+            anyhow::bail!("Destination already exists: {}", dest.display());
+        }
+        let args = vec![
+            "moveto".to_string(),
+            self.full_path(src),
+            self.full_path(dest),
+        ];
+        self.run_rclone_cancellable(&args, ctx).await?;
+        ctx.report(1, 1, format!("Moving {}", src.display()));
+        Ok(())
+    }
+
+    async fn set_mode(
+        &self,
+        _path: &PathBuf,
+        _mode: u32,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("chmod is not supported by rclone")
+    }
+
+    async fn set_owner(
+        &self,
+        _path: &PathBuf,
+        _owner: Option<&str>,
+        _group: Option<&str>,
+        _recursive: bool,
+        _ctx: &OperationContext,
+    ) -> Result<()> {
+        anyhow::bail!("chown is not supported by rclone")
     }
 }
 
@@ -204,5 +388,15 @@ mod tests {
         assert_eq!(backend.full_path(std::path::Path::new("/")), "myremote:");
         assert_eq!(backend.full_path(std::path::Path::new("")), "myremote:");
         assert_eq!(backend.full_path(std::path::Path::new("foo/bar")), "myremote:foo/bar");
+    }
+
+    #[test]
+    fn test_rclone_capabilities_and_kind() {
+        let backend = RcloneBackend::new("myremote".to_string());
+        assert_eq!(backend.kind(), BackendKind::Rclone);
+        let caps = backend.capabilities();
+        assert!(!caps.shell && !caps.elevation && !caps.chmod && !caps.chown);
+        assert!(caps.create_dir && caps.copy && caps.move_items && caps.rename);
+        assert!(caps.recursive_delete);
     }
 }

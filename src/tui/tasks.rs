@@ -1,4 +1,6 @@
-use crate::core::{config::TaskConfig, ProgressUpdate, TaskData};
+use crate::core::{
+    config::TaskConfig, BackendOperationKind, FileOperationArgs, ProgressUpdate, TaskData,
+};
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -15,6 +17,14 @@ pub enum TaskKind {
     Terminal { path: PathBuf, command: String },
     Action { path: PathBuf, name: String, command: String },
     BulkAction { name: String, commands: Vec<String> },
+    FileOperation {
+        operation: BackendOperationKind,
+        sources: Vec<PathBuf>,
+        destination: Option<PathBuf>,
+        args: FileOperationArgs,
+        privileged: bool,
+        pty_path: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,18 +39,30 @@ impl TaskKind {
             TaskKind::DuplicateSearch { .. } | TaskKind::KeywordSearch { .. } => TaskClass::Scan,
             TaskKind::Terminal { .. } | TaskKind::Action { .. } => TaskClass::Terminal,
             TaskKind::BulkAction { .. } => TaskClass::Scan,
+            TaskKind::FileOperation { privileged, .. } => {
+                if *privileged {
+                    TaskClass::Terminal
+                } else {
+                    TaskClass::Scan
+                }
+            }
         }
     }
 
     pub fn terminal_path(&self) -> Option<&PathBuf> {
         match self {
             TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => Some(path),
+            TaskKind::FileOperation { pty_path, .. } => pty_path.as_ref(),
             _ => None,
         }
     }
 
     pub fn is_interactive_terminal(&self) -> bool {
-        matches!(self, TaskKind::Terminal { .. } | TaskKind::Action { .. })
+        matches!(
+            self,
+            TaskKind::Terminal { .. } | TaskKind::Action { .. }
+                | TaskKind::FileOperation { privileged: true, .. }
+        )
     }
 
     pub fn dedupe_key(&self) -> Option<String> {
@@ -445,6 +467,18 @@ pub fn spawn_core_task<F, Fut>(
                         format!("Found {} duplicate groups", groups.len())
                     }
                     TaskData::Search(matches) => format!("Found {} matches", matches.len()),
+                    TaskData::FileOperation { operation, completed, errors } => {
+                        if errors.is_empty() {
+                            format!("{} completed ({} item(s))", operation.as_str(), completed.len())
+                        } else {
+                            format!(
+                                "{} completed: {} ok, {} failed",
+                                operation.as_str(),
+                                completed.len(),
+                                errors.len()
+                            )
+                        }
+                    }
                 };
                 TaskUpdate::Finished {
                     message,
