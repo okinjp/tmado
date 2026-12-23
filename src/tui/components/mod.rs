@@ -28,4 +28,5 @@ pub mod guide_overlay;
 pub mod input_box;
 pub mod action_form;
 pub mod duplicate;
+pub mod quit_confirm;
 pub mod search;

@@ -1,8 +1,6 @@
 use ratatui::{
-    widgets::{Block, Borders, Paragraph, Clear},
     layout::{Layout, Constraint, Direction},
     Terminal,
-    style::{Color, Style},
 };
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
@@ -19,6 +17,8 @@ mod events;
 mod handler;
 mod tasks;
 mod preview_service;
+mod notifications;
+mod ui;
 
 pub use app::{App, Focus, ViewMode, InputMode};
 use components::{Component, Message};
@@ -31,10 +31,12 @@ use components::input_box::InputBoxComponent;
 use components::action_form::ActionFormComponent;
 use components::duplicate::DuplicateComponent;
 use components::search::SearchComponent;
-use crate::tui::utils::{centered_rect};
+use components::quit_confirm::QuitConfirmComponent;
+use crate::tui::ui::{rect_contains, InputLayer};
 use crate::tui::events::{TuiEvent, BackendEvent};
 use crate::tui::handler::EventHandler;
 use std::time::Duration;
+use std::io::Write;
 
 pub async fn run_tui(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>) -> Result<()> {
     setup_terminal()?;
@@ -87,17 +89,40 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
     let mut action_form = ActionFormComponent::new();
     let mut duplicate = DuplicateComponent::new();
     let mut search = SearchComponent::new();
+    let mut quit_confirm = QuitConfirmComponent::new();
 
     let mut should_redraw = true;
+    let mut motion_capture_enabled = true;
 
     loop {
+        let wants_motion_capture = app.terminal_wants_any_motion();
+        if wants_motion_capture != motion_capture_enabled {
+            let mut stdout = io::stdout();
+            if wants_motion_capture {
+                let _ = stdout.write_all(b"\x1b[?1003h");
+            } else {
+                let _ = stdout.write_all(b"\x1b[?1003l");
+            }
+            let _ = stdout.flush();
+            motion_capture_enabled = wants_motion_capture;
+        }
+
         if should_redraw {
             terminal.draw(|f| {
+                app.ui_layout.reset_frame(f.area());
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
                 let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
-                
+
                 app.explorer_area = chunks[0];
                 app.preview_area = chunks[1];
+                app.ui_layout.content = main_chunks[0];
+                app.ui_layout.status = main_chunks[1];
+                app.ui_layout.list = chunks[0];
+                app.ui_layout.detail = chunks[1];
+                app.ui_layout.preview = match app.view_mode {
+                    ViewMode::Explorer | ViewMode::Search => Some(chunks[1]),
+                    _ => None,
+                };
 
                 status_bar.draw(f, main_chunks[1], &mut app);
 
@@ -118,12 +143,7 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                 action_form.draw(f, f.area(), &mut app);
                 input_box.draw(f, f.area(), &mut app);
                 guide_overlay.draw(f, f.area(), &mut app);
-
-                if app.waiting_to_quit {
-                    let confirm_area = centered_rect(40, 20, f.area());
-                    f.render_widget(Clear, confirm_area);
-                    f.render_widget(Paragraph::new("\n Are you sure you want to quit? \n\n (y)es / (n)o ").block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Red))).alignment(ratatui::layout::Alignment::Center), confirm_area);
-                }
+                quit_confirm.draw(f, f.area(), &mut app);
             })?;
             should_redraw = false;
         }
@@ -139,58 +159,114 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
         if let Some(tui_event) = next_event {
             match tui_event {
                 TuiEvent::Input(event) => {
-                    should_redraw = true;
-                    // Priority 0: Global recovery key (Ctrl+]) works in every
-                    // state, including terminal/editor focus and modal overlays.
+                    log::trace!("input layer: {:?}", active_input_layer(&app));
+                    let passive_mouse_move = matches!(
+                        &event,
+                        Event::Mouse(mouse) if matches!(mouse.kind, event::MouseEventKind::Moved | event::MouseEventKind::Drag(_))
+                    );
+                    if !passive_mouse_move {
+                        should_redraw = true;
+                    }
+                    // Priority 0: Global recovery key (Ctrl+]).
                     if let Event::Key(key) = &event {
                         if is_global_escape(key) {
                             handle_global_escape(&mut app);
                             continue;
                         }
                     }
-                    // Esc clears the status/error banner except while a child
-                    // terminal/editor owns keyboard input.
                     if clear_error_on_escape(&mut app, &event) {
                         should_redraw = true;
                     }
-                    // Priority 1: Waiting to quit
+                    // Exclusive modal/input layers: all events are consumed by
+                    // the active layer and never fall through to underlying views.
                     if app.waiting_to_quit {
-                        if let Event::Key(key) = &event {
-                            match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') => break,
-                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.waiting_to_quit = false,
-                                _ => {}
+                        let msg = quit_confirm.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.show_guide_overlay {
+                        let msg = guide_overlay.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.action_menu_open {
+                        let msg = action_menu.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.input_mode == InputMode::Action {
+                        let msg = action_form.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.input_mode != InputMode::Normal {
+                        let msg = input_box.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.focus == Focus::Terminal {
+                        let msg = match &event {
+                            Event::Mouse(mouse) => {
+                                handle_terminal_mouse_event(&mut app, mouse)?
                             }
+                            _ => handle_terminal_event(&mut app, &event).await?,
+                        };
+                        if handle_message(&mut app, msg) {
+                            break;
                         }
                         continue;
                     }
 
-                    // Priority 2: Guide Overlay
-                    if app.show_guide_overlay {
-                        if let Message::Consume = guide_overlay.handle_event(&event, &mut app).await? {
-                            continue;
+                    // View layer: refresh shortcuts before component dispatch.
+                    if is_refresh_shortcut(&app, &event) {
+                        if let Err(error) = app.refresh_current_view().await {
+                            app.notify(
+                                crate::tui::notifications::NotificationLevel::Error,
+                                format!("Refresh failed: {}", error),
+                            );
                         }
+                        continue;
                     }
 
-                    // Priority 3: Action Menu
-                    if app.action_menu_open {
-                        if let Message::Consume = action_menu.handle_event(&event, &mut app).await? {
+                    // Mouse routing is pointer/view based, not focus based.
+                    if let Event::Mouse(mouse) = &event {
+                        if StatusBarComponent::handle_mouse(&mut app, mouse) {
                             continue;
                         }
+                        let msg = match app.view_mode {
+                            ViewMode::Explorer => {
+                                if let Err(error) = app.handle_mouse_event(*mouse).await {
+                                    app.notify(
+                                        crate::tui::notifications::NotificationLevel::Error,
+                                        error.to_string(),
+                                    );
+                                }
+                                Message::Consume
+                            }
+                            ViewMode::Search | ViewMode::Tasks => {
+                                search.handle_event(&event, &mut app).await?
+                            }
+                            ViewMode::Duplicates => {
+                                duplicate.handle_event(&event, &mut app).await?
+                            }
+                        };
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
                     }
 
-                    // Priority 4: Input Overlays
-                    if app.input_mode == InputMode::Action {
-                        if let Message::Consume = action_form.handle_event(&event, &mut app).await? {
-                            continue;
-                        }
-                    } else if app.input_mode != InputMode::Normal {
-                        if let Message::Consume = input_box.handle_event(&event, &mut app).await? {
-                            continue;
-                        }
-                    }
-
-                    // Priority 5: Focused Component (view mode takes precedence over
+                    // Focused component key dispatch (view mode takes precedence over
                     // Focus::Explorer for Search/Tasks and Duplicates).
                     let msg = match (app.view_mode, app.focus) {
                         (ViewMode::Search | ViewMode::Tasks, Focus::Preview) => {
@@ -211,21 +287,20 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
                         (_, _) => Message::None,
                     };
 
-                    match msg {
-                        Message::Quit => break,
-                        Message::Consume => {}
-                        Message::Error(e) => app.error_message = Some(e),
-                        _ => {
-                            if let Event::Key(key) = &event {
-                                if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
-                                    if app.view_mode == ViewMode::Tasks {
-                                        let selected = app.list_state.selected().unwrap_or(0);
-                                        app.cancel_task_at(selected);
-                                    } else {
-                                        app.cancel_task();
-                                    }
-                                    should_redraw = true;
+                    let was_consumed = matches!(&msg, Message::Consume | Message::Quit);
+                    if handle_message(&mut app, msg) {
+                        break;
+                    }
+                    if !was_consumed {
+                        if let Event::Key(key) = &event {
+                            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+                                if app.view_mode == ViewMode::Tasks {
+                                    let selected = app.list_state.selected().unwrap_or(0);
+                                    app.cancel_task_at(selected);
+                                } else {
+                                    app.cancel_task();
                                 }
+                                should_redraw = true;
                             }
                         }
                     }
@@ -334,10 +409,55 @@ fn detach_terminal(app: &mut App) {
     app.esc_timer = None;
 }
 
+fn active_input_layer(app: &App) -> InputLayer {
+    if app.waiting_to_quit {
+        InputLayer::QuitConfirm
+    } else if app.show_guide_overlay {
+        InputLayer::Guide
+    } else if app.action_menu_open {
+        InputLayer::ActionMenu
+    } else if app.input_mode == InputMode::Action {
+        InputLayer::ActionForm
+    } else if app.input_mode != InputMode::Normal {
+        InputLayer::InputBox
+    } else if app.focus == Focus::Terminal {
+        InputLayer::Terminal
+    } else {
+        InputLayer::View
+    }
+}
+
+fn handle_message(app: &mut App, msg: Message) -> bool {
+    match msg {
+        Message::Quit => true,
+        Message::Error(error) => {
+            app.notify(crate::tui::notifications::NotificationLevel::Error, error);
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_refresh_shortcut(app: &App, event: &Event) -> bool {
+    let Event::Key(key) = event else {
+        return false;
+    };
+    if key.code == KeyCode::Char('R')
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+    {
+        return true;
+    }
+    app.refresh_alt_key
+        .as_ref()
+        .map(|spec| spec.matches(key))
+        .unwrap_or(false)
+}
+
 fn clear_error_on_escape(app: &mut App, event: &Event) -> bool {
     if let Event::Key(key) = event {
         if key.code == KeyCode::Esc && app.focus != Focus::Terminal {
-            return app.error_message.take().is_some();
+            return app.notifications.dismiss_all();
         }
     }
     false
@@ -345,7 +465,7 @@ fn clear_error_on_escape(app: &mut App, event: &Event) -> bool {
 
 fn handle_global_escape(app: &mut App) {
     app.waiting_to_quit = false;
-    app.error_message = None;
+    app.notifications.dismiss_all();
     let had_modal = app.show_guide_overlay
         || app.action_menu_open
         || app.input_mode != InputMode::Normal;
@@ -408,24 +528,190 @@ async fn handle_terminal_event(app: &mut App, event: &Event) -> Result<Message> 
 }
 
 fn key_to_bytes(key: event::KeyEvent) -> Option<Vec<u8>> {
-    match key.code {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let mut bytes = match key.code {
         KeyCode::Char(c) => {
-            if key.modifiers == KeyModifiers::CONTROL {
+            if ctrl {
                 let mut b = c as u8;
-                if b >= b'a' && b <= b'z' { b -= b'a' - 1; Some(vec![b]) }
-                else { Some(vec![b]) }
-            } else { Some(c.to_string().into_bytes()) }
+                if b >= b'a' && b <= b'z' {
+                    b -= b'a' - 1;
+                } else if b >= b'A' && b <= b'Z' {
+                    b -= b'A' - 1;
+                } else if c == '[' {
+                    b = 27;
+                } else if c == '\\' {
+                    b = 28;
+                } else if c == ']' {
+                    b = 29;
+                } else if c == '^' {
+                    b = 30;
+                } else if c == '_' {
+                    b = 31;
+                }
+                vec![b]
+            } else {
+                c.to_string().into_bytes()
+            }
         }
-        KeyCode::Enter => Some(vec![b'\r']),
-        KeyCode::Backspace => Some(vec![127]),
-        KeyCode::Tab => Some(vec![b'\t']),
-        KeyCode::Esc => Some(vec![27]),
-        KeyCode::Up => Some(vec![27, b'[', b'A']),
-        KeyCode::Down => Some(vec![27, b'[', b'B']),
-        KeyCode::Right => Some(vec![27, b'[', b'C']),
-        KeyCode::Left => Some(vec![27, b'[', b'D']),
-        _ => None,
+        KeyCode::Enter => vec![b'\r'],
+        KeyCode::Backspace => vec![127],
+        KeyCode::Tab => vec![b'\t'],
+        KeyCode::BackTab => vec![27, b'[', b'Z'],
+        KeyCode::Esc => vec![27],
+        KeyCode::Up => vec![27, b'[', b'A'],
+        KeyCode::Down => vec![27, b'[', b'B'],
+        KeyCode::Right => vec![27, b'[', b'C'],
+        KeyCode::Left => vec![27, b'[', b'D'],
+        KeyCode::Home => vec![27, b'[', b'H'],
+        KeyCode::End => vec![27, b'[', b'F'],
+        KeyCode::PageUp => vec![27, b'[', b'5', b'~'],
+        KeyCode::PageDown => vec![27, b'[', b'6', b'~'],
+        KeyCode::Insert => vec![27, b'[', b'2', b'~'],
+        KeyCode::Delete => vec![27, b'[', b'3', b'~'],
+        KeyCode::F(1) => vec![27, b'O', b'P'],
+        KeyCode::F(2) => vec![27, b'O', b'Q'],
+        KeyCode::F(3) => vec![27, b'O', b'R'],
+        KeyCode::F(4) => vec![27, b'O', b'S'],
+        KeyCode::F(5) => vec![27, b'[', b'1', b'5', b'~'],
+        KeyCode::F(6) => vec![27, b'[', b'1', b'7', b'~'],
+        KeyCode::F(7) => vec![27, b'[', b'1', b'8', b'~'],
+        KeyCode::F(8) => vec![27, b'[', b'1', b'9', b'~'],
+        KeyCode::F(9) => vec![27, b'[', b'2', b'0', b'~'],
+        KeyCode::F(10) => vec![27, b'[', b'2', b'1', b'~'],
+        KeyCode::F(11) => vec![27, b'[', b'2', b'3', b'~'],
+        KeyCode::F(12) => vec![27, b'[', b'2', b'4', b'~'],
+        _ => return None,
+    };
+    if alt && !key.code.eq(&KeyCode::Esc) {
+        bytes.insert(0, 27);
     }
+    Some(bytes)
+}
+
+fn mouse_button_code(button: event::MouseButton) -> u8 {
+    match button {
+        event::MouseButton::Left => 0,
+        event::MouseButton::Middle => 1,
+        event::MouseButton::Right => 2,
+    }
+}
+
+fn mouse_modifier_bits(modifiers: KeyModifiers) -> u8 {
+    let mut bits = 0;
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        bits += 4;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        bits += 8;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        bits += 16;
+    }
+    bits
+}
+
+fn encode_mouse_event(
+    mouse: &event::MouseEvent,
+    inner: ratatui::layout::Rect,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    if mode == vt100::MouseProtocolMode::None {
+        return None;
+    }
+    if !rect_contains(inner, mouse.column, mouse.row) {
+        return None;
+    }
+    let x = (mouse.column - inner.x + 1) as u32;
+    let y = (mouse.row - inner.y + 1) as u32;
+    let bits = mouse_modifier_bits(mouse.modifiers);
+    let (code, release) = match mouse.kind {
+        event::MouseEventKind::Down(button) => match mode {
+            vt100::MouseProtocolMode::None => return None,
+            _ => (mouse_button_code(button), false),
+        },
+        event::MouseEventKind::Up(button) => match mode {
+            vt100::MouseProtocolMode::PressRelease
+            | vt100::MouseProtocolMode::ButtonMotion
+            | vt100::MouseProtocolMode::AnyMotion => (mouse_button_code(button), true),
+            _ => return None,
+        },
+        event::MouseEventKind::Drag(button) => match mode {
+            vt100::MouseProtocolMode::ButtonMotion | vt100::MouseProtocolMode::AnyMotion => {
+                (mouse_button_code(button) + 32, false)
+            }
+            _ => return None,
+        },
+        event::MouseEventKind::Moved => match mode {
+            vt100::MouseProtocolMode::AnyMotion => (35, false),
+            _ => return None,
+        },
+        event::MouseEventKind::ScrollUp => (64, false),
+        event::MouseEventKind::ScrollDown => (65, false),
+        event::MouseEventKind::ScrollLeft => (66, false),
+        event::MouseEventKind::ScrollRight => (67, false),
+    };
+    let code = code + bits;
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            let suffix = if release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{};{};{}{}", code, x, y, suffix).into_bytes())
+        }
+        vt100::MouseProtocolEncoding::Default | vt100::MouseProtocolEncoding::Utf8 => {
+            let release_code = if release { 3u32 } else { code as u32 };
+            let mut out = vec![27, b'[', b'M'];
+            let values = [release_code + 32, x + 32, y + 32];
+            if encoding == vt100::MouseProtocolEncoding::Default {
+                if values.iter().any(|v| *v > 255) {
+                    return None;
+                }
+                for v in values {
+                    out.push(v as u8);
+                }
+            } else {
+                for v in values {
+                    let ch = char::from_u32(v)?;
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Result<Message> {
+    let Some(path) = app.active_terminal.clone() else {
+        return Ok(Message::Consume);
+    };
+    let Some(session) = app.terminals.get(&path) else {
+        return Ok(Message::Consume);
+    };
+    let (mode, encoding) = {
+        let parser = session.parser.lock().unwrap();
+        let screen = parser.screen();
+        (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
+    };
+    let inner = app
+        .ui_layout
+        .terminal_inner
+        .or_else(|| app.ui_layout.preview)
+        .map(|r| {
+            ratatui::layout::Rect::new(
+                r.x.saturating_add(1),
+                r.y.saturating_add(1),
+                r.width.saturating_sub(2),
+                r.height.saturating_sub(2),
+            )
+        })
+        .unwrap_or_default();
+    if let Some(bytes) = encode_mouse_event(mouse, inner, mode, encoding) {
+        if let Some(session) = app.terminals.get_mut(&path) {
+            let _ = session.send_input(&bytes);
+        }
+    }
+    Ok(Message::Consume)
 }
 
 #[cfg(test)]
@@ -567,21 +853,21 @@ mod tests {
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
 
-        app.error_message = Some("Task 'x' cancelled".to_string());
+        app.notify(crate::tui::notifications::NotificationLevel::Error, "Task 'x' cancelled");
         assert!(clear_error_on_escape(&mut app, &esc));
-        assert!(app.error_message.is_none());
+        assert!(app.notifications.current().is_none());
 
         // Esc in terminal focus must be forwarded, not consumed to clear UI.
         app.focus = Focus::Terminal;
-        app.error_message = Some("banner".to_string());
+        app.notify(crate::tui::notifications::NotificationLevel::Error, "banner");
         assert!(!clear_error_on_escape(&mut app, &esc));
-        assert!(app.error_message.is_some());
+        assert!(app.notifications.current().is_some());
 
         // Other keys do not clear it.
         app.focus = Focus::Explorer;
         let other = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(!clear_error_on_escape(&mut app, &other));
-        assert!(app.error_message.is_some());
+        assert!(app.notifications.current().is_some());
         Ok(())
     }
 
@@ -659,9 +945,9 @@ mod tests {
 
         app.run_keyword_search().await?;
         assert_eq!(app.task_manager.tasks().len(), 1);
-        assert!(app.error_message.as_deref().unwrap_or("").contains("already"));
+        assert!(app.notifications.current_message().unwrap_or("").contains("already"));
 
-        app.error_message = None;
+        app.notifications.dismiss_all();
         app.input_value = "needle two".to_string();
         app.run_keyword_search().await?;
         assert_eq!(app.task_manager.tasks().len(), 2);
@@ -766,7 +1052,7 @@ mod tests {
 
         assert!(!file_path.exists());
         assert!(app.selected_paths.is_empty());
-        assert!(app.error_message.as_deref().unwrap_or("").contains("Deleted 1"));
+        assert!(app.notifications.current_message().unwrap_or("").contains("Deleted 1"));
         Ok(())
     }
 
@@ -1777,6 +2063,692 @@ mod tests {
         Ok(())
     }
 
+
+    fn mouse_left_down(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_preview_edit_titles_and_image_edit_suppression() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::events::PreviewData;
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let long_name = "very_long_file_name_that_needs_truncation.txt";
+        let text_path = dir.path().join(long_name);
+        std::fs::write(&text_path, "hello")?;
+        let image_name = "very_long_image_file_name_for_title.png";
+        let image_path = dir.path().join(image_name);
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])).save(&image_path)?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &text_path);
+        app.apply_preview_data(text_path.clone(), PreviewData::Text("hello".to_string()));
+        let title = app.preview_title();
+        assert!(title.contains("Preview: "));
+        assert!(title.contains(long_name));
+        assert!(!title.contains("Halfblocks"));
+        assert!(!title.contains('['));
+        let narrow = app.preview_title_for_width(24);
+        assert!(narrow.contains('…'));
+        assert!(narrow.ends_with(".txt ") || narrow.contains(".txt"));
+
+        select_path(&mut app, &image_path);
+        app.apply_preview_data(
+            image_path.clone(),
+            PreviewData::Image(image::open(&image_path)?),
+        );
+        assert!(app.is_image_preview_active());
+        let image_title = app.preview_title();
+        assert!(image_title.starts_with(" Preview: "));
+        assert!(image_title.contains(image_name));
+        assert!(image_title.contains("100%"));
+        assert!(!image_title.contains("Halfblocks"));
+        let narrow_image = app.preview_title_for_width(26);
+        assert!(narrow_image.contains("100%"));
+        assert!(narrow_image.contains('…'));
+
+        // Edit title includes the filename and drops image zoom.
+        app.active_terminal = Some(image_path.clone());
+        let edit_title = app.preview_title();
+        assert!(edit_title.starts_with(" Edit: "));
+        assert!(edit_title.contains(image_name));
+        assert!(!edit_title.contains('%'));
+        app.active_terminal = None;
+
+        // Image view forbids e/double-click Edit entry and emits Info on e.
+        let task_count = app.task_manager.tasks().len();
+        app.open_in_editor_for_path(&image_path)?;
+        assert_eq!(app.task_manager.tasks().len(), task_count);
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("disabled while viewing an image"));
+        app.notifications.dismiss_all();
+        let mut preview = PreviewComponent::new();
+        let e_key = Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::empty(),
+        ));
+        preview.handle_event(&e_key, &mut app).await?;
+        assert_eq!(app.task_manager.tasks().len(), task_count);
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("disabled while viewing an image"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_double_click_edit_requires_triple_click_from_files() -> Result<()> {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let file_path = dir.path().join("note.txt");
+        std::fs::write(&file_path, "hello")?;
+
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file_path);
+        app.refresh().await?;
+        app.explorer_area = Rect::new(0, 0, 40, 20);
+        app.preview_area = Rect::new(40, 0, 60, 20);
+        app.ui_layout.list = app.explorer_area;
+        app.ui_layout.preview = Some(app.preview_area);
+        app.focus = Focus::Explorer;
+
+        let click = mouse_left_down(50, 4);
+        // 1st click from Files only focuses Preview and must not arm double-click.
+        app.handle_mouse_event(click).await?;
+        assert_eq!(app.focus, Focus::Preview);
+        assert!(app.preview_last_click.is_none());
+        assert!(app.task_manager.tasks().is_empty());
+        // 2nd click arms, still no Edit.
+        app.handle_mouse_event(click).await?;
+        assert!(app.preview_last_click.is_some());
+        assert!(app.task_manager.tasks().is_empty());
+        // 3rd click enters Edit and starts a terminal task.
+        app.handle_mouse_event(click).await?;
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        assert!(app.active_terminal.is_some());
+        assert_eq!(app.focus, Focus::Terminal);
+        assert!(app.preview_title().starts_with(" Edit: "));
+        if let Some(task) = app.task_manager.tasks().last() {
+            app.cancel_task_by_id(task.id);
+        }
+
+        // Disabled setting suppresses even double-click from Preview focus.
+        let db_dir2 = tempdir()?;
+        let mut app2 = App::new(
+            dir.path().to_path_buf(),
+            db_dir2.path().join("test2.db"),
+            None,
+            false,
+        )
+        .await?;
+        app2.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app2.config.preview.double_click_to_edit = false;
+        app2.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app2.refresh().await?;
+        select_path(&mut app2, &file_path);
+        app2.refresh().await?;
+        app2.focus = Focus::Preview;
+        app2.preview_area = Rect::new(40, 0, 60, 20);
+        app2.ui_layout.preview = Some(app2.preview_area);
+        app2.handle_mouse_event(click).await?;
+        app2.handle_mouse_event(click).await?;
+        assert!(app2.task_manager.tasks().is_empty());
+        let _ = (Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_refresh_keys_and_configurable_alt_key() -> Result<()> {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let a_path = dir.path().join("a.txt");
+        std::fs::write(&a_path, "a")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        select_path(&mut app, &a_path);
+        let selected_path = app.current_preview_path();
+        app.set_sort(crate::tui::app::SortBy::Size);
+        let direction = app.sort_direction;
+        let b_path = dir.path().join("b_new.txt");
+        std::fs::write(&b_path, "new file")?;
+
+        let r = Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+        let lower_r = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let f5 = Event::Key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+        assert!(is_refresh_shortcut(&app, &r));
+        assert!(!is_refresh_shortcut(&app, &lower_r));
+        assert!(is_refresh_shortcut(&app, &f5));
+
+        app.refresh_current_view().await?;
+        assert!(app.entries.iter().any(|e| e.path == b_path));
+        assert_eq!(app.current_preview_path(), selected_path);
+        assert_eq!(app.sort_by, crate::tui::app::SortBy::Size);
+        assert_eq!(app.sort_direction, direction);
+
+        // Alternate key override / none / invalid fallback.
+        let config_dir = tempdir()?;
+        let config_f6 = config_dir.path().join("f6.toml");
+        std::fs::write(&config_f6, "[input]\nrefresh_alt_key = \"F6\"\n")?;
+        let app_f6 = App::new(
+            dir.path().to_path_buf(),
+            config_dir.path().join("f6.db"),
+            Some(config_f6),
+            false,
+        )
+        .await?;
+        assert_eq!(app_f6.refresh_alt_key, Some(crate::tui::ui::KeySpec::F(6)));
+        let f6 = Event::Key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        assert!(is_refresh_shortcut(&app_f6, &f6));
+        assert!(!is_refresh_shortcut(&app_f6, &f5));
+
+        let config_none = config_dir.path().join("none.toml");
+        std::fs::write(&config_none, "[input]\nrefresh_alt_key = \"none\"\n")?;
+        let app_none = App::new(
+            dir.path().to_path_buf(),
+            config_dir.path().join("none.db"),
+            Some(config_none),
+            false,
+        )
+        .await?;
+        assert_eq!(app_none.refresh_alt_key, None);
+        assert!(!is_refresh_shortcut(&app_none, &f5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_guide_sections_protocol_switch_and_mouse() -> Result<()> {
+        use crate::tui::components::guide_overlay::{GuideOverlayComponent, GuideSection};
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("file.txt"), "hello")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        app.picker = Some(picker);
+        app.terminal_info.detected_protocol = Some(ratatui_image::picker::ProtocolType::Halfblocks);
+        app.terminal_info.current_protocol = Some(ratatui_image::picker::ProtocolType::Halfblocks);
+        app.focus = Focus::Explorer;
+        app.show_guide_overlay = true;
+        let mut guide = GuideOverlayComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 40))?;
+        let draw = |guide: &mut GuideOverlayComponent, app: &mut App, terminal: &mut ratatui::Terminal<TestBackend>| -> Result<String> {
+            terminal.draw(|f| guide.draw(f, f.area(), app))?;
+            Ok(terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect())
+        };
+        let text = draw(&mut guide, &mut app, &mut terminal)?;
+        assert_eq!(guide.current_section(), GuideSection::Files);
+        assert!(text.contains("Files: Explorer"));
+
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        guide.handle_event(&tab, &mut app).await?;
+        let text = draw(&mut guide, &mut app, &mut terminal)?;
+        assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
+        assert!(text.contains("Preview/Edit"));
+
+        let info = Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        guide.handle_event(&info, &mut app).await?;
+        let text = draw(&mut guide, &mut app, &mut terminal)?;
+        assert_eq!(guide.current_section(), GuideSection::Information);
+        assert!(text.contains("Information"));
+        assert!(text.contains("Image protocol"));
+        assert!(text.contains("Halfblocks"));
+        assert!(text.contains("dd4x"));
+
+        let cycle = Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        guide.handle_event(&cycle, &mut app).await?;
+        assert_eq!(
+            app.terminal_info.current_protocol,
+            Some(ratatui_image::picker::ProtocolType::Sixel)
+        );
+        let text = draw(&mut guide, &mut app, &mut terminal)?;
+        assert!(text.contains("temporary"));
+
+        let reset_rect = guide.reset_rect().expect("reset button");
+        guide
+            .handle_event(
+                &Event::Mouse(mouse_left_down(
+                    reset_rect.x + reset_rect.width / 2,
+                    reset_rect.y,
+                )),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(
+            app.terminal_info.current_protocol,
+            Some(ratatui_image::picker::ProtocolType::Halfblocks)
+        );
+        let _ = draw(&mut guide, &mut app, &mut terminal)?;
+        let kitty_rect = guide
+            .chip_rects()
+            .iter()
+            .find(|(proto, _)| *proto == ratatui_image::picker::ProtocolType::Kitty)
+            .map(|(_, rect)| *rect)
+            .expect("kitty chip");
+        let chip_click = mouse_left_down(
+            kitty_rect.x + kitty_rect.width / 2,
+            kitty_rect.y,
+        );
+        guide
+            .handle_event(&Event::Mouse(chip_click), &mut app)
+            .await?;
+        assert_eq!(
+            app.terminal_info.current_protocol,
+            Some(ratatui_image::picker::ProtocolType::Kitty)
+        );
+
+        // Clicking a tab switches the section.
+        let files_tab = guide
+            .tab_rects()
+            .iter()
+            .find(|(section, _)| *section == GuideSection::Files)
+            .map(|(_, rect)| *rect)
+            .expect("files tab");
+        guide
+            .handle_event(
+                &Event::Mouse(mouse_left_down(
+                    files_tab.x + files_tab.width / 2,
+                    files_tab.y,
+                )),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(guide.current_section(), GuideSection::Files);
+
+        // Small terminal causes overflow; PageDown updates scroll offset.
+        let mut small_terminal = ratatui::Terminal::new(TestBackend::new(70, 16))?;
+        app.show_guide_overlay = true;
+        app.focus = Focus::Explorer;
+        small_terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let page_down = Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        guide.handle_event(&page_down, &mut app).await?;
+        assert!(guide.scroll_offset() > 0);
+
+        // Focus-based default section on reopen.
+        app.show_guide_overlay = false;
+        let _ = draw(&mut guide, &mut app, &mut terminal)?;
+        app.focus = Focus::Preview;
+        app.show_guide_overlay = true;
+        let _ = draw(&mut guide, &mut app, &mut terminal)?;
+        assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_explorer_header_click_sort_and_keyboard_toggle() -> Result<()> {
+        use crate::tui::components::explorer::ExplorerComponent;
+        use crate::tui::components::Component;
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("a_small.txt"), vec![b'a'; 2])?;
+        std::fs::write(dir.path().join("b_big.txt"), vec![b'b'; 20])?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        let area = Rect::new(0, 0, 60, 20);
+        let mut explorer = ExplorerComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        terminal.draw(|f| explorer.draw(f, area, &mut app))?;
+        let size_col = app.ui_layout.explorer_header_columns[1];
+        app.handle_mouse_event(mouse_left_down(
+            size_col.x + size_col.width / 2,
+            size_col.y,
+        ))
+        .await?;
+        assert_eq!(app.sort_by, crate::tui::app::SortBy::Size);
+        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Descending);
+        let names: Vec<String> = app
+            .entries
+            .iter()
+            .filter_map(|e| e.path.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|name| name.ends_with(".txt"))
+            .collect();
+        assert_eq!(names, vec!["b_big.txt".to_string(), "a_small.txt".to_string()]);
+        // Clicking the same header toggles direction.
+        terminal.draw(|f| explorer.draw(f, area, &mut app))?;
+        let size_col = app.ui_layout.explorer_header_columns[1];
+        app.handle_mouse_event(mouse_left_down(
+            size_col.x + size_col.width / 2,
+            size_col.y,
+        ))
+        .await?;
+        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Ascending);
+        // Keyboard sort uses the same state and toggles on repeated press.
+        let n_key = Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        explorer.handle_event(&n_key, &mut app).await?;
+        assert_eq!(app.sort_by, crate::tui::app::SortBy::Name);
+        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Ascending);
+        explorer.handle_event(&n_key, &mut app).await?;
+        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Descending);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicates_checkbox_mouse_and_popups_outside_noop() -> Result<()> {
+        use crate::tui::components::duplicate::DuplicateComponent;
+        use crate::tui::components::action_form::ActionFormComponent;
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::input_box::InputBoxComponent;
+        use crate::tui::components::quit_confirm::QuitConfirmComponent;
+        use crate::tui::components::Component;
+        use crate::core::config::ActionConfig;
+        use crossterm::event::Event;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let p1 = dir.path().join("one.txt");
+        let p2 = dir.path().join("two.txt");
+        std::fs::write(&p1, "one")?;
+        std::fs::write(&p2, "two")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.view_mode = ViewMode::Duplicates;
+        app.duplicates = vec![("hash1234".to_string(), vec![p1.clone(), p2.clone()])];
+        app.list_state.select(Some(0));
+        app.path_list_state.select(Some(0));
+        let mut duplicate = DuplicateComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| duplicate.draw(f, Rect::new(0, 0, 100, 30), &mut app))?;
+        let paths_rect = app.ui_layout.paths.expect("paths layout");
+        let marker_click = mouse_left_down(paths_rect.x + 2, paths_rect.y + 1);
+        duplicate
+            .handle_event(&Event::Mouse(marker_click), &mut app)
+            .await?;
+        assert!(app.marked_paths.contains(&p1));
+        assert_eq!(app.focus, Focus::DuplicatePaths);
+        let text_click = mouse_left_down(paths_rect.x + 12, paths_rect.y + 2);
+        duplicate
+            .handle_event(&Event::Mouse(text_click), &mut app)
+            .await?;
+        assert_eq!(app.path_list_state.selected(), Some(1));
+        assert!(!app.marked_paths.contains(&p2));
+
+        // Quit confirm: outside click does nothing; No cancels; Yes quits.
+        app.waiting_to_quit = true;
+        let mut quit = QuitConfirmComponent::new();
+        terminal.draw(|f| quit.draw(f, f.area(), &mut app))?;
+        quit.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert!(app.waiting_to_quit);
+        let no_rect = quit.no_rect().expect("no button");
+        quit.handle_event(
+            &Event::Mouse(mouse_left_down(
+                no_rect.x + no_rect.width / 2,
+                no_rect.y,
+            )),
+            &mut app,
+        )
+        .await?;
+        assert!(!app.waiting_to_quit);
+        app.waiting_to_quit = true;
+        terminal.draw(|f| quit.draw(f, f.area(), &mut app))?;
+        let yes_rect = quit.yes_rect().expect("yes button");
+        let msg = quit
+            .handle_event(
+                &Event::Mouse(mouse_left_down(
+                    yes_rect.x + yes_rect.width / 2,
+                    yes_rect.y,
+                )),
+                &mut app,
+            )
+            .await?;
+        assert!(matches!(msg, Message::Quit));
+
+        // Action menu: outside click is consumed and does nothing.
+        app.action_menu_open = true;
+        app.action_menu_state.select(Some(0));
+        app.menu_position = Some((0, 0));
+        let mut menu = ActionMenuComponent::new();
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        menu.handle_event(&Event::Mouse(mouse_left_down(80, 20)), &mut app)
+            .await?;
+        assert!(app.action_menu_open);
+        assert_eq!(app.action_menu_state.selected(), Some(0));
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::empty(),
+        };
+        menu.handle_event(&Event::Mouse(wheel), &mut app).await?;
+        assert_eq!(app.action_menu_state.selected(), Some(1));
+        app.action_menu_open = false;
+
+        // Input box: all mouse events consumed, no state change.
+        app.input_mode = InputMode::Search;
+        app.input_value = "abc".to_string();
+        let mut input = InputBoxComponent::new();
+        input
+            .handle_event(&Event::Mouse(mouse_left_down(50, 10)), &mut app)
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_value, "abc");
+        app.input_mode = InputMode::Normal;
+
+        // Action form: outside click consumed, pending form remains.
+        app.pending_action = Some(ActionConfig {
+            name: "Test".to_string(),
+            command: "echo {0}".to_string(),
+            shortcut: None,
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+        });
+        app.action_inputs = vec![String::new()];
+        app.action_placeholders = vec![(0, "arg".to_string())];
+        app.input_mode = InputMode::Action;
+        let mut form = ActionFormComponent::new();
+        terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
+        form.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Action);
+        assert!(app.pending_action.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_status_bar_guide_click_and_notification_display() -> Result<()> {
+        use crate::tui::components::status_bar::StatusBarComponent;
+        use crate::tui::notifications::NotificationLevel;
+        use ratatui::backend::TestBackend;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        let mut bar = StatusBarComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|f| {
+            bar.draw(f, Rect::new(0, 19, 100, 1), &mut app);
+        })?;
+        let guide_rect = app.ui_layout.status_guide_rect.expect("guide hint rect");
+        app.show_guide_overlay = false;
+        assert!(StatusBarComponent::handle_mouse(
+            &mut app,
+            &mouse_left_down(
+                guide_rect.x + guide_rect.width / 2,
+                guide_rect.y,
+            )
+        ));
+        assert!(app.show_guide_overlay);
+        app.show_guide_overlay = false;
+        assert!(StatusBarComponent::handle_mouse(
+            &mut app,
+            &mouse_left_down(10, 19)
+        ));
+        assert!(!app.show_guide_overlay);
+
+        app.notify(NotificationLevel::Error, "boom");
+        terminal.draw(|f| {
+            bar.draw(f, Rect::new(0, 19, 100, 1), &mut app);
+        })?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Error: boom"));
+        assert!(text.contains("Esc to clear"));
+        app.focus = Focus::Terminal;
+        terminal.draw(|f| {
+            bar.draw(f, Rect::new(0, 19, 100, 1), &mut app);
+        })?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Ctrl+] to clear"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_terminal_mouse_encoding_modes_and_encodings() {
+        use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as M};
+        let inner = Rect::new(10, 5, 20, 10);
+        let make = |kind, column, row, modifiers| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        };
+        let left = Event::Mouse(make(
+            MouseEventKind::Down(MouseButton::Left),
+            15,
+            7,
+            KeyModifiers::empty(),
+        ));
+        let mouse = match left { Event::Mouse(m) => m, _ => unreachable!() };
+        assert_eq!(
+            encode_mouse_event(&mouse, inner, M::Press, E::Sgr),
+            Some(b"\x1b[<0;6;3M".to_vec())
+        );
+        assert_eq!(encode_mouse_event(&mouse, inner, M::None, E::Sgr), None);
+        assert_eq!(
+            encode_mouse_event(&mouse, Rect::new(0, 0, 5, 5), M::Press, E::Sgr),
+            None
+        );
+        let release = make(MouseEventKind::Up(MouseButton::Left), 15, 7, KeyModifiers::empty());
+        assert_eq!(encode_mouse_event(&release, inner, M::Press, E::Sgr), None);
+        assert_eq!(
+            encode_mouse_event(&release, inner, M::PressRelease, E::Sgr),
+            Some(b"\x1b[<0;6;3m".to_vec())
+        );
+        let ctrl_click = make(
+            MouseEventKind::Down(MouseButton::Right),
+            15,
+            7,
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(
+            encode_mouse_event(&ctrl_click, inner, M::Press, E::Sgr),
+            Some(b"\x1b[<18;6;3M".to_vec())
+        );
+        let wheel = make(MouseEventKind::ScrollUp, 15, 7, KeyModifiers::empty());
+        assert_eq!(
+            encode_mouse_event(&wheel, inner, M::Press, E::Sgr),
+            Some(b"\x1b[<64;6;3M".to_vec())
+        );
+        let moved = make(MouseEventKind::Moved, 15, 7, KeyModifiers::empty());
+        assert_eq!(encode_mouse_event(&moved, inner, M::ButtonMotion, E::Sgr), None);
+        assert_eq!(
+            encode_mouse_event(&moved, inner, M::AnyMotion, E::Sgr),
+            Some(b"\x1b[<35;6;3M".to_vec())
+        );
+        let drag = make(MouseEventKind::Drag(MouseButton::Left), 15, 7, KeyModifiers::empty());
+        assert_eq!(
+            encode_mouse_event(&drag, inner, M::ButtonMotion, E::Sgr),
+            Some(b"\x1b[<32;6;3M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(&mouse, inner, M::Press, E::Default),
+            Some(vec![27, b'[', b'M', 32, 38, 35])
+        );
+        let far = make(MouseEventKind::Down(MouseButton::Left), 310, 7, KeyModifiers::empty());
+        let wide = Rect::new(10, 5, 400, 10);
+        assert_eq!(encode_mouse_event(&far, wide, M::Press, E::Default), None);
+        let utf8 = encode_mouse_event(&far, wide, M::Press, E::Utf8).unwrap();
+        assert!(utf8.starts_with(&[27, b'[', b'M']));
+    }
+
+    #[tokio::test]
+    async fn test_active_input_layer_priority_states() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(active_input_layer(&app), InputLayer::View);
+        app.waiting_to_quit = true;
+        assert_eq!(active_input_layer(&app), InputLayer::QuitConfirm);
+        app.waiting_to_quit = false;
+        app.show_guide_overlay = true;
+        assert_eq!(active_input_layer(&app), InputLayer::Guide);
+        app.show_guide_overlay = false;
+        app.action_menu_open = true;
+        assert_eq!(active_input_layer(&app), InputLayer::ActionMenu);
+        app.action_menu_open = false;
+        app.input_mode = InputMode::Action;
+        assert_eq!(active_input_layer(&app), InputLayer::ActionForm);
+        app.input_mode = InputMode::Search;
+        assert_eq!(active_input_layer(&app), InputLayer::InputBox);
+        app.input_mode = InputMode::Normal;
+        app.focus = Focus::Terminal;
+        assert_eq!(active_input_layer(&app), InputLayer::Terminal);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ui_layout_and_scroll_window_helpers() {
+        use crate::tui::ui::{list_row_at, scroll_window_for_selection, ScrollWindow};
+        let area = Rect::new(0, 0, 20, 5);
+        assert_eq!(list_row_at(area, 0, 10, true, 1), None);
+        assert_eq!(list_row_at(area, 0, 10, true, 2), Some(0));
+        assert_eq!(list_row_at(area, 5, 10, false, 1), Some(5));
+        assert_eq!(list_row_at(area, 5, 10, false, 5), None);
+        let w = scroll_window_for_selection(8, 0, 20, 5);
+        assert_eq!(w, ScrollWindow { offset: 4, visible: 5, total: 20 });
+        let w = scroll_window_for_selection(0, 4, 20, 5);
+        assert_eq!(w.offset, 0);
+    }
 
     #[test]
     fn test_protocol_parsing_and_terminal_version() {

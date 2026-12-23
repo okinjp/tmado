@@ -4,10 +4,11 @@ use ratatui::{
     style::{Color, Style},
     Frame,
 };
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
 use crate::tui::app::{App, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
+use crate::tui::ui::{list_row_at, rect_contains};
 
 pub struct DuplicateComponent;
 
@@ -33,6 +34,9 @@ impl Component for DuplicateComponent {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
             .split(area);
+        app.ui_layout.content = area;
+        app.ui_layout.list = main_chunks[0];
+        app.ui_layout.detail = main_chunks[1];
 
         let groups: Vec<ListItem> = app.duplicates.iter()
             .map(|(h, p)| ListItem::new(format!("Hash: {} ({} files)", &h[..8], p.len())))
@@ -62,6 +66,8 @@ impl Component for DuplicateComponent {
         } else { 
             (main_chunks[1], None) 
         };
+        app.ui_layout.paths = Some(paths_area);
+        app.ui_layout.preview = preview_area;
 
         let group_idx = app.list_state.selected().unwrap_or(0);
         let paths: Vec<ListItem> = app.duplicates.get(group_idx).map(|(_, ps)| ps.iter().map(|p| {
@@ -86,7 +92,7 @@ impl Component for DuplicateComponent {
 
         if let Some(p_area) = preview_area {
             let pb = Block::default()
-                .title(app.preview_title())
+                .title(app.preview_title_for_width(p_area.width))
                 .borders(Borders::ALL)
                 .border_style(if app.focus == Focus::Preview { 
                     Style::default().fg(theme_color) 
@@ -130,7 +136,7 @@ impl Component for DuplicateComponent {
                     
                     KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
                     KeyCode::Esc => { 
-                        app.error_message = None;
+                        app.notify_clear();
                         app.view_mode = ViewMode::Explorer; 
                         app.focus = Focus::Explorer; 
                         let _ = app.refresh().await; 
@@ -140,10 +146,88 @@ impl Component for DuplicateComponent {
                 }
             }
             Event::Mouse(mouse) => {
-                if let Err(e) = app.handle_mouse_event(*mouse).await {
-                    return Ok(Message::Error(e.to_string()));
+                let (x, y) = (mouse.column, mouse.row);
+                let groups_rect = app.ui_layout.list;
+                let paths_rect = app.ui_layout.paths.unwrap_or_default();
+                let preview_rect = app.ui_layout.preview.unwrap_or_default();
+                let group_idx = app.list_state.selected().unwrap_or(0);
+                let paths_len = app.duplicates.get(group_idx).map(|(_, p)| p.len()).unwrap_or(0);
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect_contains(groups_rect, x, y) {
+                            if let Some(row) = list_row_at(
+                                groups_rect,
+                                app.list_state.offset(),
+                                app.duplicates.len(),
+                                false,
+                                y,
+                            ) {
+                                app.list_state.select(Some(row));
+                                app.path_list_state.select(Some(0));
+                                app.focus = Focus::DuplicateGroups;
+                                let _ = app.update_preview().await;
+                            }
+                        } else if rect_contains(paths_rect, x, y) {
+                            if let Some(row) = list_row_at(
+                                paths_rect,
+                                app.path_list_state.offset(),
+                                paths_len,
+                                false,
+                                y,
+                            ) {
+                                app.path_list_state.select(Some(row));
+                                app.focus = Focus::DuplicatePaths;
+                                let marker_end = paths_rect.x.saturating_add(1).saturating_add(4);
+                                if x >= paths_rect.x.saturating_add(1) && x < marker_end {
+                                    if let Some((_, paths)) = app.duplicates.get(group_idx) {
+                                        if let Some(path) = paths.get(row).cloned() {
+                                            if app.marked_paths.contains(&path) {
+                                                app.marked_paths.remove(&path);
+                                            } else {
+                                                app.marked_paths.insert(path);
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = app.update_preview().await;
+                            }
+                        } else if rect_contains(preview_rect, x, y) {
+                            if app.current_preview_path().is_some() {
+                                app.handle_preview_pane_left_click(*mouse)?;
+                            } else {
+                                app.focus = Focus::Preview;
+                            }
+                        }
+                        return Ok(Message::Consume);
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                        if rect_contains(groups_rect, x, y) {
+                            app.focus = Focus::DuplicateGroups;
+                            app.move_selection(delta);
+                            app.path_list_state.select(Some(0));
+                            let _ = app.update_preview().await;
+                        } else if rect_contains(paths_rect, x, y) {
+                            let group_idx = app.list_state.selected().unwrap_or(0);
+                            let paths_len = app.duplicates.get(group_idx).map(|(_, p)| p.len()).unwrap_or(0);
+                            let current = app.path_list_state.selected().unwrap_or(0);
+                            if paths_len > 0 {
+                                let next = if delta > 0 {
+                                    current.saturating_add(delta as usize).min(paths_len - 1)
+                                } else {
+                                    current.saturating_sub(delta.unsigned_abs() as usize)
+                                };
+                                app.path_list_state.select(Some(next));
+                                app.focus = Focus::DuplicatePaths;
+                                let _ = app.update_preview().await;
+                            }
+                        } else if rect_contains(preview_rect, x, y) {
+                            app.scroll_preview_by(delta);
+                        }
+                        return Ok(Message::Consume);
+                    }
+                    _ => return Ok(Message::Consume),
                 }
-                return Ok(Message::Consume);
             }
             _ => {}
         }

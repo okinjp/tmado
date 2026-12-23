@@ -75,6 +75,6 @@ impl Component for InputBoxComponent {
                 _ => {}
             }
         }
-        Ok(Message::None)
+        Ok(Message::Consume)
     }
 }

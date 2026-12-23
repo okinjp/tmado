@@ -1,12 +1,12 @@
 use ratatui::{
     widgets::{Block, Borders, Table, Row, Cell, TableState},
-    layout::{Constraint, Rect},
+    layout::{Constraint, Rect, Layout, Direction},
     style::{Color, Modifier, Style},
     Frame,
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use anyhow::Result;
-use crate::tui::app::{App, Focus, ViewMode, SortBy, InputMode};
+use crate::tui::app::{App, Focus, ViewMode, SortBy, SortDirection, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::utils::format_size;
 
@@ -71,6 +71,28 @@ impl Component for ExplorerComponent {
         };
 
         self.refresh_rows_cache(app);
+        app.ui_layout.list = area;
+        let header_rect = Rect::new(
+            area.x.saturating_add(1),
+            area.y.saturating_add(1),
+            area.width.saturating_sub(2),
+            1,
+        );
+        let header_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(55),
+                Constraint::Percentage(15),
+                Constraint::Percentage(30),
+            ])
+            .split(header_rect);
+        if header_cols.len() == 3 {
+            app.ui_layout.explorer_header_columns = [
+                header_cols[0],
+                header_cols[1],
+                header_cols[2],
+            ];
+        }
         let total = self.cached_rows.len();
         // Borders (2 rows) + table header (1 row).
         let visible_height = area.height.saturating_sub(3) as usize;
@@ -105,13 +127,28 @@ impl Component for ExplorerComponent {
                 Style::default() 
             });
 
+        let marker = |by: SortBy| -> &'static str {
+            if app.sort_by == by {
+                match app.sort_direction {
+                    SortDirection::Ascending => " ▲",
+                    SortDirection::Descending => " ▼",
+                }
+            } else {
+                ""
+            }
+        };
+        let header = Row::new(vec![
+            format!("Name{}", marker(SortBy::Name)),
+            format!("Size{}", marker(SortBy::Size)),
+            format!("Modified{}", marker(SortBy::Date)),
+        ])
+        .style(Style::default().add_modifier(Modifier::BOLD));
         let table = Table::new(rows, [
             Constraint::Percentage(55),
             Constraint::Percentage(15),
             Constraint::Percentage(30),
         ])
-        .header(Row::new(vec!["Name", "Size", "Modified"])
-            .style(Style::default().add_modifier(Modifier::BOLD)))
+        .header(header)
         .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::White))
         .block(block);
 
@@ -166,21 +203,21 @@ impl Component for ExplorerComponent {
                     
                     KeyCode::Char('h') | KeyCode::Char('?') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
                     
-                    KeyCode::Char('n') => { app.sort_by = SortBy::Name; if let Err(e) = app.refresh().await { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
-                    KeyCode::Char('z') => { app.sort_by = SortBy::Size; if let Err(e) = app.refresh().await { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
-                    KeyCode::Char('D') => { app.sort_by = SortBy::Date; if let Err(e) = app.refresh().await { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
+                    KeyCode::Char('n') => { app.set_sort(SortBy::Name); return Ok(Message::Consume); }
+                    KeyCode::Char('z') => { app.set_sort(SortBy::Size); return Ok(Message::Consume); }
+                    KeyCode::Char('D') => { app.set_sort(SortBy::Date); return Ok(Message::Consume); }
                     
                     KeyCode::Char(' ') => { app.toggle_mark(); let _ = app.update_preview().await; return Ok(Message::Consume); }
                 
                 KeyCode::Char('a') => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); app.menu_position = None; return Ok(Message::Consume); }
-                KeyCode::Char('s') => { app.error_message = None; app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
+                KeyCode::Char('s') => { app.notify_clear(); app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
                 KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); return Ok(Message::Consume); }
                 KeyCode::Char('t') => { app.view_mode = ViewMode::Tasks; app.list_state.select(Some(0)); let _ = app.update_preview().await; return Ok(Message::Consume); }
-                KeyCode::Char('d') => { app.error_message = None; if let Err(e) = app.run_duplicate_search().await { return Ok(Message::Error(format!("Search failed: {}", e))); } return Ok(Message::Consume); }
+                KeyCode::Char('d') => { app.notify_clear(); if let Err(e) = app.run_duplicate_search().await { return Ok(Message::Error(format!("Search failed: {}", e))); } return Ok(Message::Consume); }
                 KeyCode::Char('r') => { app.jump_to_last_result().await; return Ok(Message::Consume); }
                 KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
                 KeyCode::Char('q') => { if app.request_quit() { return Ok(Message::Quit); } return Ok(Message::Consume); }
-                KeyCode::Esc => { app.error_message = None; return Ok(Message::Consume); }
+                KeyCode::Esc => { app.notify_clear(); return Ok(Message::Consume); }
                 KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
                     
                     _ => {}

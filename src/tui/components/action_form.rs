@@ -216,6 +216,6 @@ impl Component for ActionFormComponent {
             }
             _ => {}
         }
-        Ok(Message::None)
+        Ok(Message::Consume)
     }
 }

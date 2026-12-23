@@ -21,7 +21,7 @@ impl Component for PreviewComponent {
     fn draw(&mut self, f: &mut Frame, area: Rect, app: &mut App) {
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(app.preview_title())
+            .title(app.preview_title_for_width(area.width))
             .border_style(if app.focus == Focus::Preview || app.focus == Focus::Terminal {
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow)
             } else {
@@ -30,11 +30,15 @@ impl Component for PreviewComponent {
 
         let inner_area = block.inner(area);
         
+        app.ui_layout.preview = Some(area);
+        app.ui_layout.terminal_inner = None;
+
         // Priority 1: Active Terminal (for editing/shell)
         if let Some(path) = app.active_terminal.clone() {
             if let Some(version) = app.terminals.get(&path).map(|s| s.version()) {
                 app.last_terminal_version = Some((path.clone(), version));
             }
+            app.ui_layout.terminal_inner = Some(inner_area);
             if let Some(session) = app.terminals.get_mut(&path) {
                 f.render_widget(block, area);
                 let rows = inner_area.height.max(1);
@@ -134,7 +138,14 @@ impl Component for PreviewComponent {
                     KeyCode::Char('p') => { let _ = app.prev_image().await; return Ok(Message::Consume); }
                     KeyCode::Char('s') => { app.toggle_slideshow(); return Ok(Message::Consume); }
                     KeyCode::Char('h') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
-                    KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
+                    KeyCode::Char('e') => {
+                        if let Some(path) = app.current_preview_path() {
+                            if let Err(e) = app.open_in_editor_for_path(&path) {
+                                return Ok(Message::Error(e.to_string()));
+                            }
+                        }
+                        return Ok(Message::Consume);
+                    }
                     
                     KeyCode::Up => { app.move_selection(-1); return Ok(Message::Consume); }
                     KeyCode::Down => { app.move_selection(1); return Ok(Message::Consume); }
@@ -142,7 +153,7 @@ impl Component for PreviewComponent {
                     KeyCode::Right => { app.move_preview_horizontal(1); return Ok(Message::Consume); }
                     
                     KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
-                    KeyCode::Esc => { app.error_message = None; app.focus = Focus::Explorer; return Ok(Message::Consume); }
+                    KeyCode::Esc => { app.notify_clear(); app.focus = Focus::Explorer; return Ok(Message::Consume); }
                     _ => {}
                 }
             }

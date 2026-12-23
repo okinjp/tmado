@@ -77,6 +77,7 @@ max_dimension = 4096         # Remote 既定 2560
 cache_bytes = 67108864       # Remote 既定 33554432
 encode_cache_entries = 4     # Remote 既定 2
 encode_delay_ms = 20         # 連続ズーム/パンをまとめる trailing delay
+double_click_to_edit = true  # PreviewダブルクリックでEdit（画像は常に無効）
 
 [preview.remote]             # OneDrive / rclone 用の上書き
 delay_ms = 350
@@ -94,6 +95,9 @@ encode_cache_entries = 2
 ### タスク設定（既定値）
 
 ```toml
+[input]
+refresh_alt_key = "F5"       # Rに加える代替リフレッシュキー（noneで無効）
+
 [tasks]
 max_concurrent = 2   # 重複検索・キーワード検索・一括アクションの同時実行数
 max_terminals = 4    # ターミナル/エディタ/アクションの同時実行数
@@ -117,7 +121,10 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
   - Tasks 画面 (`t`): `x` / `c` で選択中タスクをキャンセル、`Enter` で結果またはターミナルを開く、`Esc` で戻る。
   - `Ctrl-C`: Tasks 画面では選択タスク、それ以外では最新の実行中タスクをキャンセルする（ターミナルフォーカス中は子プロセスへ送信）。
   - `Esc` は画面遷移のみでタスクをキャンセルしない。
-  - ターミナル/エディタフォーカス中: `Esc` は即座に子プロセスへ転送し、500ms以内の2回目でデタッチする。`Ctrl+]` はグローバル復旧キーとして端末/モーダル/プレビューからExplorerへ戻る。`Ctrl+A` も子プロセスへ転送する。
+  - ターミナル/エディタフォーカス中: `Esc` は即座に子プロセスへ転送し、500ms以内の2回目でデタッチする。`Ctrl+]` はグローバル復旧キーとして端末/モーダル/プレビューからExplorerへ戻る。`Ctrl+A` も子プロセスへ転送する。子プロセスの mouse mode/encoding に従いTerminalペイン内のマウス入力を転送する。
+  - Preview/Edit: タイトルは `Preview: <filename>` / `Edit: <filename>`。画像プロトコル名はGuideのInformationへ移動。画像表示中はダブルクリックと `e` によるEdit遷移を抑止する。
+  - Guideは `Files` / `Preview/Edit` / `Information` の3セクション。`Tab`/矢印/数字/タブクリックで切替、Informationで画像プロトコルを一時切替（`p`/`Shift-p`/`Backspace`/チップクリック）。
+  - ソートキー `n/z/D` は同一列再指定で方向トグル（フロントエンドソートのみ）。再取得は `R` または `[input] refresh_alt_key`（既定`F5`）。`r` は従来通り最後の検索結果ジャンプ。
 
 ## TUI・プレビュー
 

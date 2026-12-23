@@ -55,6 +55,8 @@ pub struct Config {
     pub actions: Vec<ActionConfig>,
     #[serde(default)]
     pub tasks: TaskConfig,
+    #[serde(default)]
+    pub input: InputConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -85,8 +87,27 @@ pub struct PreviewConfig {
     /// zoom/pan/resize changes. 0 disables coalescing.
     #[serde(default = "default_encode_delay_ms")]
     pub encode_delay_ms: u64,
+    /// Double-clicking the Preview pane enters Edit mode. Can be disabled.
+    #[serde(default = "default_double_click_to_edit")]
+    pub double_click_to_edit: bool,
     #[serde(default)]
     pub remote: RemotePreviewConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct InputConfig {
+    /// Alternate refresh key in addition to the fixed `R` key.
+    /// `"none"` or an empty value disables the alternate key.
+    #[serde(default = "default_refresh_alt_key")]
+    pub refresh_alt_key: String,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            refresh_alt_key: default_refresh_alt_key(),
+        }
+    }
 }
 
 impl Default for PreviewConfig {
@@ -104,6 +125,7 @@ impl Default for PreviewConfig {
             cache_bytes: default_cache_bytes(),
             encode_cache_entries: default_encode_cache_entries(),
             encode_delay_ms: default_encode_delay_ms(),
+            double_click_to_edit: default_double_click_to_edit(),
             remote: RemotePreviewConfig::default(),
         }
     }
@@ -252,6 +274,8 @@ fn default_max_dimension() -> u32 { 4096 }
 fn default_cache_bytes() -> u64 { 64 * 1024 * 1024 }
 fn default_encode_cache_entries() -> usize { 4 }
 fn default_encode_delay_ms() -> u64 { 20 }
+fn default_double_click_to_edit() -> bool { true }
+fn default_refresh_alt_key() -> String { "F5".to_string() }
 fn default_remote_delay_ms() -> u64 { 350 }
 fn default_remote_prefetch_neighbors() -> usize { 0 }
 fn default_remote_max_pixels() -> u64 { 16_777_216 } // 16MP
@@ -297,6 +321,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             actions: default_actions(),
             tasks: TaskConfig::default(),
+            input: InputConfig::default(),
         }
     }
 }
@@ -539,5 +564,23 @@ mod tests {
         assert_eq!(remote.delay_ms, 500);
         assert_eq!(remote.prefetch_neighbors, 1);
         assert_eq!(remote.max_pixels, 16_777_216);
+    }
+
+    #[test]
+    fn test_double_click_and_refresh_alt_config() {
+        let config = Config::default();
+        assert!(config.preview.double_click_to_edit);
+        assert_eq!(config.input.refresh_alt_key, "F5");
+        let config: Config = toml::from_str(
+            r#"
+            [preview]
+            double_click_to_edit = false
+            [input]
+            refresh_alt_key = "F6"
+            "#,
+        )
+        .unwrap();
+        assert!(!config.preview.double_click_to_edit);
+        assert_eq!(config.input.refresh_alt_key, "F6");
     }
 }

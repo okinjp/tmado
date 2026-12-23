@@ -51,6 +51,8 @@ cache_bytes = 67108864     # 64MiB decoded-image cache
 encode_cache_entries = 4
 # Trailing delay for coalescing rapid zoom/pan/resize encodes
 encode_delay_ms = 20
+# Double-click Preview pane to enter Edit mode (images are always excluded)
+double_click_to_edit = true
 
 # Remote backend defaults (OneDrive / rclone). Uncomment to override.
 [preview.remote]
@@ -61,6 +63,10 @@ max_pixels = 16777216      # 16MP
 max_dimension = 2560
 cache_bytes = 33554432     # 32MiB
 encode_cache_entries = 2
+
+[input]
+# Alternate refresh key in addition to fixed `R` ("none" disables it)
+refresh_alt_key = "F5"
 
 [tasks]
 # Maximum number of concurrent background scan/search/bulk-action tasks

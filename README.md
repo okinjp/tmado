@@ -83,12 +83,20 @@ dd4x --onedrive-auth
 - **e**: 編集 / ターミナルを開く。
 - **h / ?**: ガイド表示。
 - **Tab / Esc**: エクスプローラーへ戻る。
+- **Previewペインのダブルクリック** (`double_click_to_edit = true`): テキスト/通常ファイルをEditへ（画像表示中は無効）。Filesフォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動。
 
 #### エディタ / ターミナル画面
 - **Esc**: そのままエディタ/アプリへ送信（Vimのモード切替などに利用）。
 - **Esc を500ms以内に2回**: 子プロセスを残したままエクスプローラーへデタッチ。
 - **Ctrl+]**: どの画面からでも1段階戻る / ターミナルからデタッチ。
 - **Ctrl+A** など通常の制御キー: 子プロセスへそのまま送信。
+- 子プロセスがマウス入力を有効にしている場合、Terminalペイン内のクリック/ホイール等を転送します。
+
+#### Guide / Help
+- **h / ?**: ヘルプを開く。`[1 Files]` / `[2 Preview/Edit]` / `[3 Information]` の3セクション。
+- **Tab / Shift-Tab / 左 / 右 / 1・2・3 / タブクリック**: セクション切り替え。
+- **Up / Down / PageUp / PageDown / ホイール**: 現在セクションのスクロール。
+- Informationセクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す（セッション限定、設定ファイルへは保存しない）。
 
 #### タスク画面
 - **Up / Down**: 選択。
@@ -176,8 +184,10 @@ deduplicate = true
 | `preview.cache_bytes` | Local `67108864` / Remote `33554432` | デコード画像キャッシュの上限バイト数 |
 | `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
 | `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する trailing delay（`0` で無効） |
+| `preview.double_click_to_edit` | `true` | PreviewペインのダブルクリックでEditへ入るか（画像表示時は常に無効） |
 | `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone）用の上書き |
 | `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
+| `input.refresh_alt_key` | `"F5"` | `R`に加える代替リフレッシュキー。`"none"`で無効、不正値はF5へフォールバック |
 | `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード |
 | `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
 

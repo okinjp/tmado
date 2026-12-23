@@ -10,6 +10,7 @@ use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio_util::sync::CancellationToken;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::core::{
     StorageBackend, local::LocalBackend, FileMetadata,
@@ -25,6 +26,8 @@ use crate::tui::preview_service::{
     build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey,
     PreviewImage, PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
 };
+use crate::tui::notifications::{NotificationCenter, NotificationLevel};
+use crate::tui::ui::{rect_contains, KeySpec, UiLayout};
 
 pub struct PreviewLoading {
     pub path: PathBuf,
@@ -34,6 +37,55 @@ pub struct PreviewLoading {
 /// Avoid spending CPU/memory on prefetching unusually large image files; the
 /// active selection is still decoded and resource-limited by the worker.
 const PREFETCH_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolSource {
+    Config,
+    AutoQuery,
+    EnvHint,
+    MultiplexerFallback,
+    QueryFallback,
+    SshFallback,
+}
+
+impl ProtocolSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProtocolSource::Config => "config",
+            ProtocolSource::AutoQuery => "auto query",
+            ProtocolSource::EnvHint => "env",
+            ProtocolSource::MultiplexerFallback => "multiplexer",
+            ProtocolSource::QueryFallback => "query fallback",
+            ProtocolSource::SshFallback => "ssh fallback",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalInfo {
+    pub term: Option<String>,
+    pub term_program: Option<String>,
+    pub multiplexer: Option<String>,
+    pub terminal_version: Option<String>,
+    pub detected_protocol: Option<ProtocolType>,
+    pub detected_source: ProtocolSource,
+    pub current_protocol: Option<ProtocolType>,
+    pub font_size: (u16, u16),
+    pub backend: &'static str,
+    pub app_version: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewPaneMode {
+    Preview,
+    Edit,
+}
 
 pub struct App {
     pub current_dir: PathBuf,
@@ -49,16 +101,21 @@ pub struct App {
     pub preview_lines: Vec<ratatui::text::Line<'static>>,
     pub preview_paragraph_cache: Option<ratatui::widgets::Paragraph<'static>>,
     pub preview_protocol: Option<&'static str>,
+    pub terminal_info: TerminalInfo,
+    pub refresh_alt_key: Option<KeySpec>,
+    pub ui_layout: UiLayout,
+    pub preview_last_click: Option<(Instant, u16, u16, PathBuf)>,
     pub preview_scroll: u16,
     pub duplicate_detector: Arc<DuplicateDetector>,
     pub view_mode: ViewMode,
     pub duplicates: Vec<(String, Vec<PathBuf>)>,
     pub search_results: Vec<PathBuf>,
     pub sort_by: SortBy,
+    pub sort_direction: SortDirection,
     pub focus: Focus,
     pub input_mode: InputMode,
     pub input_value: String,
-    pub error_message: Option<String>,
+    pub notifications: NotificationCenter,
     pub task_manager: TaskManager,
     pub config: Config,
     pub syntax_set: Option<Arc<SyntaxSet>>,
@@ -122,7 +179,7 @@ pub enum ViewMode {
     Tasks,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 pub enum InputMode {
     Normal,
     Search,
@@ -130,11 +187,69 @@ pub enum InputMode {
     Action,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 pub enum SortBy {
     Name,
     Size,
     Date,
+}
+
+fn truncate_middle_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    if let Some(ext_start) = text.rfind('.').filter(|i| *i > 0) {
+        let ext = &text[ext_start..];
+        let ext_width = ext.width();
+        if ext_width + 1 < budget {
+            let prefix_budget = budget - ext_width;
+            let mut prefix = String::new();
+            let mut used = 0;
+            for ch in text[..ext_start].chars() {
+                let w = ch.width().unwrap_or(0);
+                if used + w > prefix_budget {
+                    break;
+                }
+                used += w;
+                prefix.push(ch);
+            }
+            if !prefix.is_empty() {
+                return format!("{}…{}", prefix, ext);
+            }
+        }
+    }
+    let left_budget = budget / 2;
+    let right_budget = budget - left_budget;
+    let mut left = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > left_budget {
+            break;
+        }
+        used += w;
+        left.push(ch);
+    }
+    let mut right_chars: Vec<char> = Vec::new();
+    let mut used_right = 0;
+    for ch in text.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used_right + w > right_budget {
+            break;
+        }
+        used_right += w;
+        right_chars.push(ch);
+    }
+    right_chars.reverse();
+    let right: String = right_chars.into_iter().collect();
+    format!("{}…{}", left, right)
 }
 
 impl App {
@@ -176,29 +291,64 @@ impl App {
         let mut final_config = config;
         if skip_confirm { final_config.confirm_quit = false; }
         
+        let backend_label = if path_str.starts_with("od://") {
+            "OneDrive"
+        } else if path_str.starts_with("rc://") {
+            "rclone"
+        } else {
+            "Local"
+        };
+        let term_env = std::env::var("TERM").ok();
+        let term_program = std::env::var("TERM_PROGRAM")
+            .ok()
+            .or_else(|| std::env::var("LC_TERMINAL").ok());
+        let multiplexer = if std::env::var("TMUX").is_ok() {
+            Some("tmux".to_string())
+        } else if term_env
+            .as_deref()
+            .map(|term| term.starts_with("screen"))
+            .unwrap_or(false)
+        {
+            Some("screen".to_string())
+        } else if term_env
+            .as_deref()
+            .map(|term| term.starts_with("tmux"))
+            .unwrap_or(false)
+        {
+            Some("tmux".to_string())
+        } else {
+            None
+        };
         let forced_protocol = Self::parse_preview_protocol(&final_config.preview.protocol);
-        let in_multiplexer = std::env::var("TMUX").is_ok()
-            || std::env::var("TERM")
-                .map(|term| term.starts_with("tmux") || term.starts_with("screen"))
-                .unwrap_or(false);
+        let in_multiplexer = multiplexer.is_some();
         let env_wezterm = std::env::var("WEZTERM_EXECUTABLE").is_ok()
             || std::env::var("TERM_PROGRAM")
                 .map(|program| program.to_ascii_lowercase().contains("wezterm"))
                 .unwrap_or(false);
+        let mut detected_source = ProtocolSource::AutoQuery;
+        let mut terminal_version: Option<String> = None;
         let picker = if forced_protocol == Some(ProtocolType::Halfblocks) {
+            detected_source = ProtocolSource::Config;
             Picker::halfblocks()
         } else {
             let mut picker = if in_multiplexer {
+                detected_source = ProtocolSource::MultiplexerFallback;
                 Picker::halfblocks()
             } else {
-                Picker::from_query_stdio().unwrap_or_else(|_| {
-                    log::warn!("Terminal query failed, falling back to Halfblocks");
-                    Picker::halfblocks()
-                })
+                match Picker::from_query_stdio() {
+                    Ok(picker) => picker,
+                    Err(_) => {
+                        detected_source = ProtocolSource::QueryFallback;
+                        log::warn!("Terminal query failed, falling back to Halfblocks");
+                        Picker::halfblocks()
+                    }
+                }
             };
             if let Some(protocol) = forced_protocol {
+                detected_source = ProtocolSource::Config;
                 picker.set_protocol_type(protocol);
             } else if env_wezterm {
+                detected_source = ProtocolSource::EnvHint;
                 picker.set_protocol_type(ProtocolType::Iterm2);
             } else if !in_multiplexer
                 && picker.protocol_type() == ProtocolType::Halfblocks
@@ -211,13 +361,29 @@ impl App {
                 if let Some(version) = Self::query_terminal_version(150) {
                     log::debug!("Terminal version response: {}", version);
                     if version.to_ascii_lowercase().contains("wezterm") {
+                        detected_source = ProtocolSource::SshFallback;
                         picker.set_protocol_type(ProtocolType::Iterm2);
                     }
+                    terminal_version = Some(version);
                 }
             }
             picker
         };
         let preview_protocol = Some(Self::protocol_label(picker.protocol_type()));
+        let terminal_info = TerminalInfo {
+            term: term_env,
+            term_program,
+            multiplexer,
+            terminal_version,
+            detected_protocol: Some(picker.protocol_type()),
+            detected_source,
+            current_protocol: Some(picker.protocol_type()),
+            font_size: picker.font_size(),
+            backend: backend_label,
+            app_version: env!("CARGO_PKG_VERSION"),
+        };
+        let refresh_alt_key =
+            KeySpec::parse_refresh_alt(&final_config.input.refresh_alt_key);
         log::debug!(
             "Preview picker: protocol={:?}, font_size={:?}",
             picker.protocol_type(),
@@ -239,16 +405,21 @@ impl App {
             preview_lines: Vec::new(),
             preview_paragraph_cache: None,
             preview_protocol,
+            terminal_info,
+            refresh_alt_key,
+            ui_layout: UiLayout::default(),
+            preview_last_click: None,
             preview_scroll: 0,
             duplicate_detector: Arc::new(DuplicateDetector::new(cache)),
             view_mode: ViewMode::Explorer,
             duplicates: Vec::new(),
             search_results: Vec::new(),
             sort_by: SortBy::Name,
+            sort_direction: SortDirection::Ascending,
             focus: Focus::Explorer,
             input_mode: InputMode::Normal,
             input_value: String::new(),
-            error_message: None,
+            notifications: NotificationCenter::new(),
             task_manager,
             config: final_config.clone(),
             syntax_set: None,
@@ -365,6 +536,13 @@ impl App {
 
         if let Some(backend) = new_backend {
             self.backend = backend;
+            self.terminal_info.backend = if path_str.starts_with("od://") {
+                "OneDrive"
+            } else if path_str.starts_with("rc://") {
+                "rclone"
+            } else {
+                "Local"
+            };
             if let Some(service) = &self.preview_service {
                 service.clear_cache();
             }
@@ -454,7 +632,7 @@ impl App {
         }
     }
 
-    fn protocol_label(protocol: ProtocolType) -> &'static str {
+    pub(crate) fn protocol_label(protocol: ProtocolType) -> &'static str {
         match protocol {
             ProtocolType::Halfblocks => "Halfblocks",
             ProtocolType::Sixel => "Sixel",
@@ -463,20 +641,168 @@ impl App {
         }
     }
 
+    pub fn preview_pane_mode(&self) -> PreviewPaneMode {
+        if self.active_terminal.is_some() {
+            PreviewPaneMode::Edit
+        } else {
+            PreviewPaneMode::Preview
+        }
+    }
+
+    fn preview_target_path(&self) -> Option<PathBuf> {
+        if let Some(terminal) = &self.active_terminal {
+            Some(terminal.clone())
+        } else {
+            self.current_preview_path()
+        }
+    }
+
+    fn preview_display_name(&self) -> String {
+        let Some(path) = self.preview_target_path() else {
+            return "(none)".to_string();
+        };
+        let raw = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() || raw.starts_with("__action_") {
+            let target_path = &path;
+            if let Some(task) = self.task_manager.tasks().iter().rev().find(|t| match &t.kind {
+                TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+                    path == target_path
+                }
+                _ => false,
+            }) {
+                if let TaskKind::Action { name, .. } = &task.kind {
+                    return name.clone();
+                }
+            }
+            return "Terminal".to_string();
+        }
+        raw
+    }
+
+    #[cfg(test)]
     pub fn preview_title(&self) -> String {
-        let mut title = String::from(" Preview");
-        if let Some(protocol) = self.preview_protocol {
-            title.push_str(&format!(" [{}]", protocol));
+        let mode = match self.preview_pane_mode() {
+            PreviewPaneMode::Preview => "Preview",
+            PreviewPaneMode::Edit => "Edit",
+        };
+        let name = self.preview_display_name();
+        let mut suffix = String::new();
+        if self.preview_pane_mode() == PreviewPaneMode::Preview && self.original_image.is_some() {
+            suffix = format!(" {:.0}%", self.preview_zoom * 100.0);
         }
-        if self.original_image.is_some() {
-            title.push_str(&format!(" {:.0}%", self.preview_zoom * 100.0));
+        format!(" {}: {}{} ", mode, name, suffix)
+    }
+
+    pub fn preview_title_for_width(&self, width: u16) -> String {
+        let mode = match self.preview_pane_mode() {
+            PreviewPaneMode::Preview => "Preview",
+            PreviewPaneMode::Edit => "Edit",
+        };
+        let name = self.preview_display_name();
+        let suffix = if self.preview_pane_mode() == PreviewPaneMode::Preview
+            && self.original_image.is_some()
+        {
+            format!(" {:.0}%", self.preview_zoom * 100.0)
+        } else {
+            String::new()
+        };
+        let prefix = format!(" {}: ", mode);
+        let usable = (width as usize).saturating_sub(2);
+        let fixed = prefix.width() + suffix.width() + 1;
+        if usable <= fixed + 1 {
+            return format!("{} ", mode);
         }
-        title.push(' ');
-        title
+        let name_budget = usable - fixed;
+        let truncated = truncate_middle_width(&name, name_budget);
+        format!("{}{}{} ", prefix, truncated, suffix)
     }
 
     pub fn has_image_preview(&self) -> bool {
         self.original_image.is_some()
+    }
+
+    pub fn is_image_preview_active(&self) -> bool {
+        if self.preview_pane_mode() != PreviewPaneMode::Preview {
+            return false;
+        }
+        self.original_image.is_some()
+            || self
+                .current_preview_path()
+                .map(|path| self.is_image_file(&path))
+                .unwrap_or(false)
+    }
+
+    pub fn notify(&mut self, level: NotificationLevel, message: impl Into<String>) {
+        self.notifications.push(level, message);
+    }
+
+    pub fn notify_clear(&mut self) {
+        self.notifications.dismiss_all();
+    }
+
+    pub fn set_image_protocol(&mut self, protocol: ProtocolType) {
+        let Some(picker) = self.picker.as_mut() else { return; };
+        if picker.protocol_type() == protocol
+            && self.terminal_info.detected_protocol == Some(protocol)
+        {
+            return;
+        }
+        picker.set_protocol_type(protocol);
+        let picker_copy = picker.clone();
+        let label = Self::protocol_label(protocol);
+        if let Some(service) = &self.preview_service {
+            service.set_picker(picker_copy);
+        }
+        self.preview_protocol = Some(label);
+        self.terminal_info.current_protocol = Some(protocol);
+        self.preview_encoded_cache.clear();
+        self.preview_image = None;
+        self.preview_render_key = None;
+        self.preview_pending_key = None;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        if self.original_image.is_some() {
+            let path = self
+                .current_preview_path()
+                .unwrap_or_else(|| PathBuf::from("image"));
+            self.preview_loading = Some(PreviewLoading {
+                path,
+                started_at: Instant::now(),
+            });
+        }
+    }
+
+    pub fn reset_image_protocol(&mut self) {
+        if let Some(detected) = self.terminal_info.detected_protocol {
+            self.set_image_protocol(detected);
+        }
+    }
+
+    pub fn cycle_image_protocol(&mut self, forward: bool) {
+        let current = self
+            .current_protocol_for_display();
+        let order = [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Kitty,
+            ProtocolType::Iterm2,
+        ];
+        let idx = order.iter().position(|p| *p == current).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % order.len()
+        } else {
+            (idx + order.len() - 1) % order.len()
+        };
+        self.set_image_protocol(order[next]);
+    }
+
+    pub fn current_protocol_for_display(&self) -> ProtocolType {
+        self.picker
+            .as_ref()
+            .map(|p| p.protocol_type())
+            .unwrap_or(ProtocolType::Halfblocks)
     }
 
     pub fn ensure_syntax_highlighter(&mut self) {
@@ -636,6 +962,13 @@ impl App {
         } else {
             None
         };
+        let notification_delay = self.notifications.next_deadline(Instant::now());
+        let loading_delay = match (loading_delay, notification_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         if self.task_manager.running_count() > 0
             || self.task_manager.queued_count() > 0
@@ -652,6 +985,20 @@ impl App {
             return Some(loading_delay.map(|d| d.min(remaining)).unwrap_or(remaining));
         }
         loading_delay
+    }
+
+    pub fn terminal_wants_any_motion(&self) -> bool {
+        if self.focus != Focus::Terminal {
+            return false;
+        }
+        let Some(path) = &self.active_terminal else {
+            return false;
+        };
+        let Some(session) = self.terminals.get(path) else {
+            return false;
+        };
+        let parser = session.parser.lock().unwrap();
+        parser.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion
     }
 
     pub fn active_terminal_changed(&self) -> bool {
@@ -800,6 +1147,7 @@ impl App {
     async fn refresh_entries(&mut self) -> Result<()> {
         log::debug!("Refreshing directory: {:?}", self.current_dir);
         
+        let old_selection = self.table_state.selected();
         let selected_path = self.table_state.selected()
             .and_then(|i| self.entries.get(i))
             .map(|e| e.path.clone());
@@ -840,7 +1188,10 @@ impl App {
             if let Some(new_idx) = self.entries.iter().position(|e| e.path == path) {
                 self.table_state.select(Some(new_idx));
             } else {
-                self.table_state.select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
+                let old_idx = old_selection.unwrap_or(default_idx);
+                self.table_state.select(Some(
+                    old_idx.min(self.entries.len().saturating_sub(1)),
+                ));
             }
         } else if self.table_state.selected().is_none() || self.view_mode != ViewMode::Explorer {
             self.table_state.select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
@@ -855,6 +1206,67 @@ impl App {
         Ok(())
     }
 
+    pub async fn refresh_current_view(&mut self) -> Result<()> {
+        if let Some(path) = self.current_preview_path() {
+            self.invalidate_preview_cache_for(&path);
+        }
+        let result = self.refresh_entries().await;
+        if result.is_ok() {
+            self.update_preview().await?;
+        }
+        result
+    }
+
+    fn default_sort_direction(by: SortBy) -> SortDirection {
+        match by {
+            SortBy::Name => SortDirection::Ascending,
+            SortBy::Size | SortBy::Date => SortDirection::Descending,
+        }
+    }
+
+    pub fn set_sort(&mut self, by: SortBy) {
+        if self.sort_by == by {
+            self.sort_direction = match self.sort_direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => SortDirection::Ascending,
+            };
+        } else {
+            self.sort_by = by;
+            self.sort_direction = Self::default_sort_direction(by);
+        }
+        self.resort_preserving_selection();
+    }
+
+    pub fn set_sort_column(&mut self, column: usize) {
+        let by = match column {
+            0 => SortBy::Name,
+            1 => SortBy::Size,
+            _ => SortBy::Date,
+        };
+        self.set_sort(by);
+    }
+
+    fn resort_preserving_selection(&mut self) {
+        let selected_path = self
+            .table_state
+            .selected()
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.path.clone());
+        let old_index = self.table_state.selected().unwrap_or(0);
+        self.sort_entries();
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+        if let Some(path) = selected_path {
+            if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+                self.table_state.select(Some(idx));
+                return;
+            }
+        }
+        if !self.entries.is_empty() {
+            self.table_state
+                .select(Some(old_index.min(self.entries.len() - 1)));
+        }
+    }
+
     pub fn sort_entries(&mut self) {
         if self.entries.is_empty() { return; }
         let mut skip = 0;
@@ -862,10 +1274,23 @@ impl App {
         if self.config.show_current { skip += 1; }
         if self.entries.len() > skip {
             let to_sort = &mut self.entries[skip..];
+            let dir = self.sort_direction;
             match self.sort_by {
-                SortBy::Name => to_sort.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name())),
-                SortBy::Size => to_sort.sort_by(|a, b| b.size.cmp(&a.size)),
-                SortBy::Date => to_sort.sort_by(|a, b| b.modified.cmp(&a.modified)),
+                SortBy::Name => to_sort.sort_by(|a, b| {
+                    let primary = a.path.file_name().cmp(&b.path.file_name());
+                    let primary = if dir == SortDirection::Ascending { primary } else { primary.reverse() };
+                    primary.then_with(|| a.path.cmp(&b.path))
+                }),
+                SortBy::Size => to_sort.sort_by(|a, b| {
+                    let primary = b.size.cmp(&a.size);
+                    let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
+                    primary.then_with(|| a.path.cmp(&b.path))
+                }),
+                SortBy::Date => to_sort.sort_by(|a, b| {
+                    let primary = b.modified.cmp(&a.modified);
+                    let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
+                    primary.then_with(|| a.path.cmp(&b.path))
+                }),
             }
         }
     }
@@ -1545,28 +1970,123 @@ impl App {
     }
 
     async fn select_at(&mut self, y: u16) -> bool {
-        let header_height = 1;
-        let border_height = 1;
-        let top_offset = self.explorer_area.y + border_height + header_height;
-        if y >= top_offset && y < self.explorer_area.y + self.explorer_area.height - border_height {
-            let clicked_row = (y - top_offset) as usize;
-            let offset = self.table_state.offset();
-            let index = offset + clicked_row;
-            if index < self.entries.len() {
-                self.table_state.select(Some(index));
-                let _ = self.update_preview().await;
-                return true;
-            }
+        let list_area = if self.ui_layout.list.width > 0 {
+            self.ui_layout.list
+        } else {
+            self.explorer_area
+        };
+        if let Some(index) = crate::tui::ui::list_row_at(
+            list_area,
+            self.table_state.offset(),
+            self.entries.len(),
+            true,
+            y,
+        ) {
+            self.table_state.select(Some(index));
+            let _ = self.update_preview().await;
+            return true;
         }
         false
     }
 
+    pub fn scroll_preview_by(&mut self, mut delta: i32) {
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
+        if self.original_image.is_some() {
+            let (_, step_y) = self.preview_pan_step();
+            self.preview_pan.1 += delta * step_y;
+            self.clamp_preview_pan();
+        } else if delta > 0 {
+            self.preview_scroll = self.preview_scroll.saturating_add(delta as u16);
+        } else {
+            self.preview_scroll = self
+                .preview_scroll
+                .saturating_sub(delta.unsigned_abs() as u16);
+        }
+    }
+
+    fn preview_target_is_regular_editable(&self, path: &Path) -> bool {
+        if matches!(path.file_name().and_then(|n| n.to_str()), Some(".") | Some("..")) {
+            return false;
+        }
+        if self.is_image_file(path) || self.is_archive_file(path) {
+            return false;
+        }
+        let is_dir = self
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.is_dir)
+            .unwrap_or_else(|| std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false));
+        !is_dir
+    }
+
+    pub fn handle_preview_pane_left_click(&mut self, mouse: MouseEvent) -> Result<()> {
+        let (x, y) = (mouse.column, mouse.row);
+        let now = Instant::now();
+        let was_preview_focus = self.focus == Focus::Preview;
+        self.focus = Focus::Preview;
+        self.menu_position = None;
+        if !was_preview_focus {
+            // Switching focus from Files/Explorer must not arm the double-click.
+            self.preview_last_click = None;
+            return Ok(());
+        }
+        let Some(path) = self.current_preview_path() else {
+            self.preview_last_click = None;
+            return Ok(());
+        };
+        let can_edit = self.config.preview.double_click_to_edit
+            && self.preview_pane_mode() == PreviewPaneMode::Preview
+            && !self.is_image_preview_active()
+            && self.preview_target_is_regular_editable(&path);
+        if !can_edit {
+            self.preview_last_click = None;
+            return Ok(());
+        }
+        let is_double = self
+            .preview_last_click
+            .as_ref()
+            .map(|(last_time, last_x, last_y, last_path)| {
+                last_path == &path
+                    && now.duration_since(*last_time) <= Duration::from_millis(500)
+                    && *last_x == x
+                    && *last_y == y
+            })
+            .unwrap_or(false);
+        if is_double {
+            self.preview_last_click = None;
+            self.open_in_editor_for_path(&path)?;
+        } else {
+            self.preview_last_click = Some((now, x, y, path));
+        }
+        Ok(())
+    }
+
     pub async fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
+        let (x, y) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let (x, y) = (mouse.column, mouse.row);
-                if x >= self.explorer_area.x && x < self.explorer_area.x + self.explorer_area.width &&
-                   y >= self.explorer_area.y && y < self.explorer_area.y + self.explorer_area.height {
+                if self.view_mode == ViewMode::Explorer {
+                    for (idx, col_rect) in self.ui_layout.explorer_header_columns.iter().enumerate() {
+                        if rect_contains(*col_rect, x, y) {
+                            self.set_sort_column(idx);
+                            return Ok(());
+                        }
+                    }
+                }
+                let explorer_rect = if self.ui_layout.list.width > 0 {
+                    self.ui_layout.list
+                } else {
+                    self.explorer_area
+                };
+                let preview_rect = if self.ui_layout.preview.unwrap_or_default().width > 0 {
+                    self.ui_layout.preview.unwrap()
+                } else {
+                    self.preview_area
+                };
+                if rect_contains(explorer_rect, x, y) {
                     self.focus = Focus::Explorer;
                     self.menu_position = None;
                     if self.select_at(y).await {
@@ -1576,23 +2096,27 @@ impl App {
                                 if self.view_mode == ViewMode::Explorer {
                                     let selected = self.table_state.selected().unwrap_or(0);
                                     if let Some(entry) = self.entries.get(selected).cloned() {
-                                        if entry.is_dir { self.current_dir = entry.path; self.refresh().await?; }
+                                        if entry.is_dir {
+                                            self.current_dir = entry.path;
+                                            self.refresh().await?;
+                                        }
                                     }
                                 }
                             }
                         }
                         self.last_click = Some((now, x, y));
                     }
-                } else if x >= self.preview_area.x && x < self.preview_area.x + self.preview_area.width &&
-                          y >= self.preview_area.y && y < self.preview_area.y + self.preview_area.height {
-                    self.focus = Focus::Preview;
-                    self.menu_position = None;
+                } else if rect_contains(preview_rect, x, y) {
+                    self.handle_preview_pane_left_click(mouse)?;
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
-                let (x, y) = (mouse.column, mouse.row);
-                if x >= self.explorer_area.x && x < self.explorer_area.x + self.explorer_area.width &&
-                   y >= self.explorer_area.y && y < self.explorer_area.y + self.explorer_area.height {
+                let explorer_rect = if self.ui_layout.list.width > 0 {
+                    self.ui_layout.list
+                } else {
+                    self.explorer_area
+                };
+                if rect_contains(explorer_rect, x, y) {
                     self.focus = Focus::Explorer;
                     if self.select_at(y).await {
                         self.action_menu_open = true;
@@ -1603,14 +2127,14 @@ impl App {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
-                let over_preview = self.preview_area.width > 0
-                    && self.preview_area.height > 0
-                    && mouse.column >= self.preview_area.x
-                    && mouse.column < self.preview_area.x + self.preview_area.width
-                    && mouse.row >= self.preview_area.y
-                    && mouse.row < self.preview_area.y + self.preview_area.height;
-                if self.focus == Focus::Preview || (over_preview && self.original_image.is_some()) {
-                    self.move_selection(delta);
+                let preview_rect = if self.ui_layout.preview.unwrap_or_default().width > 0 {
+                    self.ui_layout.preview.unwrap()
+                } else {
+                    self.preview_area
+                };
+                let over_preview = rect_contains(preview_rect, x, y);
+                if self.focus == Focus::Preview || over_preview {
+                    self.scroll_preview_by(delta);
                 } else {
                     self.move_selection(delta);
                     let _ = self.update_preview().await;
@@ -1810,14 +2334,17 @@ impl App {
         }
         self.duplicates.retain(|(_, dup_paths)| dup_paths.len() > 1);
         if errors.is_empty() {
-            self.error_message = Some(format!("Deleted {} file(s)", deleted.len()));
+            self.notify(NotificationLevel::Success, format!("Deleted {} file(s)", deleted.len()));
         } else {
-            self.error_message = Some(format!(
-                "Deleted {}/{}; failed: {}",
-                deleted.len(),
-                total,
-                errors.join("; ")
-            ));
+            self.notify(
+                NotificationLevel::Error,
+                format!(
+                    "Deleted {}/{}; failed: {}",
+                    deleted.len(),
+                    total,
+                    errors.join("; ")
+                ),
+            );
         }
         let _ = self.refresh().await;
         Ok(())
@@ -1837,7 +2364,7 @@ impl App {
                 self.task_manager.scan_queue.retain(|qid| *qid != id);
                 self.task_manager.terminal_queue.retain(|job| job.id != id);
                 self.task_manager.mark_cancelled(id);
-                self.error_message = Some(format!("Task '{}' cancelled", description));
+                self.notify(NotificationLevel::Info, format!("Task '{}' cancelled", description));
                 self.pump_tasks();
             }
             TaskStatus::Running => match kind {
@@ -1845,7 +2372,7 @@ impl App {
                 | TaskKind::KeywordSearch { .. }
                 | TaskKind::BulkAction { .. } => {
                     self.task_manager.mark_cancelling(id);
-                    self.error_message = Some(format!("Cancelling task '{}'", description));
+                    self.notify(NotificationLevel::Info, format!("Cancelling task '{}'", description));
                 }
                 TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
                     if let Some(mut session) = self.terminals.remove(&path) {
@@ -1858,7 +2385,7 @@ impl App {
                         }
                     }
                     self.task_manager.mark_cancelled(id);
-                    self.error_message = Some(format!("Task '{}' cancelled", description));
+                    self.notify(NotificationLevel::Info, format!("Task '{}' cancelled", description));
                     self.pump_tasks();
                 }
             },
@@ -2043,7 +2570,7 @@ impl App {
 
     fn submit_scan_task(&mut self, kind: TaskKind, description: String) -> Result<()> {
         if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
-            self.error_message = Some(format!("Task already running (id {})", existing));
+            self.notify(NotificationLevel::Error, format!("Task already running (id {})", existing));
             return Ok(());
         }
         let cwd = self.current_dir.clone();
@@ -2118,7 +2645,7 @@ impl App {
                         let _ = self.update_preview().await;
                     }
                 } else {
-                    self.error_message = Some("Task is still running".to_string());
+                    self.notify(NotificationLevel::Error, "Task is still running");
                 }
             }
             TaskKind::KeywordSearch { .. } => {
@@ -2131,7 +2658,7 @@ impl App {
                         let _ = self.update_preview().await;
                     }
                 } else {
-                    self.error_message = Some("Task is still running".to_string());
+                    self.notify(NotificationLevel::Error, "Task is still running");
                 }
             }
             TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
@@ -2142,11 +2669,11 @@ impl App {
                     self.active_terminal = Some(path);
                     self.focus = Focus::Terminal;
                 } else {
-                    self.error_message = Some("Terminal is no longer running".to_string());
+                    self.notify(NotificationLevel::Error, "Terminal is no longer running");
                 }
             }
             TaskKind::BulkAction { .. } => {
-                self.error_message = Some("Bulk action has no interactive terminal".to_string());
+                self.notify(NotificationLevel::Error, "Bulk action has no interactive terminal");
             }
         }
     }
@@ -2187,10 +2714,10 @@ impl App {
             self.launch_terminal_job(job, focus_on_start);
         } else {
             self.task_manager.terminal_queue.push_back(job);
-            self.error_message = Some(format!(
-                "Terminal queued (max {})",
-                self.task_manager.max_terminals()
-            ));
+            self.notify(
+                NotificationLevel::Info,
+                format!("Terminal queued (max {})", self.task_manager.max_terminals()),
+            );
         }
         Ok(id)
     }
@@ -2210,37 +2737,82 @@ impl App {
                     task_id: job.id,
                     update: TaskUpdate::Failed(error.to_string()),
                 });
-                self.error_message = Some(format!("Failed to start terminal: {}", error));
+                self.notify(NotificationLevel::Error, format!("Failed to start terminal: {}", error));
             }
         }
     }
 
     pub fn open_in_editor(&mut self) -> Result<()> {
-        let selected = self.table_state.selected().unwrap_or(0);
-        if let Some(entry) = self.entries.get(selected) {
-            let target_path = entry.path.clone();
-            let (rows, cols) = self.terminal_dimensions();
-
-            if self.terminals.contains_key(&target_path) {
-                self.active_terminal = Some(target_path);
-                self.focus = Focus::Terminal;
-                return Ok(());
-            }
-
-            let is_current = self.config.show_current && target_path == self.current_dir && (selected == 0 || (selected == 1 && self.config.show_dotdot));
-            let command = if is_current { std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()) }
-                         else if !entry.is_dir {
-                             let editor = self.config.editor_command.clone().or_else(|| std::env::var("EDITOR").ok()).unwrap_or_else(|| "vim".to_string());
-                             format!("{} \"{}\"", editor, target_path.to_string_lossy())
-                         } else { return Ok(()); };
-            let description = format!("Terminal: {}", command);
-            let kind = TaskKind::Terminal {
-                path: target_path.clone(),
-                command: command.clone(),
-            };
-            let cwd = self.current_dir.clone();
-            self.start_terminal_task(kind, description, target_path, command, cwd, rows, cols, true)?;
+        if self.is_image_preview_active() {
+            self.notify(
+                NotificationLevel::Info,
+                "Edit is disabled while viewing an image",
+            );
+            return Ok(());
         }
+        let selected = self.table_state.selected().unwrap_or(0);
+        if let Some(entry) = self.entries.get(selected).cloned() {
+            let is_current = self.config.show_current
+                && entry.path == self.current_dir
+                && (selected == 0 || (selected == 1 && self.config.show_dotdot));
+            self.open_editor_target(entry.path, is_current, entry.is_dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn open_in_editor_for_path(&mut self, target_path: &Path) -> Result<()> {
+        if self.is_image_preview_active() {
+            self.notify(
+                NotificationLevel::Info,
+                "Edit is disabled while viewing an image",
+            );
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.path == target_path)
+            .cloned();
+        let is_dir = entry
+            .as_ref()
+            .map(|e| e.is_dir)
+            .unwrap_or_else(|| std::fs::metadata(target_path).map(|m| m.is_dir()).unwrap_or(false));
+        let is_current = self.config.show_current && target_path == self.current_dir.as_path();
+        self.open_editor_target(target_path.to_path_buf(), is_current, is_dir)
+    }
+
+    fn open_editor_target(
+        &mut self,
+        target_path: PathBuf,
+        is_current: bool,
+        is_dir: bool,
+    ) -> Result<()> {
+        let (rows, cols) = self.terminal_dimensions();
+        if self.terminals.contains_key(&target_path) {
+            self.active_terminal = Some(target_path);
+            self.focus = Focus::Terminal;
+            return Ok(());
+        }
+        let command = if is_current {
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
+        } else if !is_dir {
+            let editor = self
+                .config
+                .editor_command
+                .clone()
+                .or_else(|| std::env::var("EDITOR").ok())
+                .unwrap_or_else(|| "vim".to_string());
+            format!("{} \"{}\"", editor, target_path.to_string_lossy())
+        } else {
+            return Ok(());
+        };
+        let description = format!("Terminal: {}", command);
+        let kind = TaskKind::Terminal {
+            path: target_path.clone(),
+            command: command.clone(),
+        };
+        let cwd = self.current_dir.clone();
+        self.start_terminal_task(kind, description, target_path, command, cwd, rows, cols, true)?;
         Ok(())
     }
 
@@ -2295,7 +2867,7 @@ impl App {
             let description = format!("Bulk Action: {} ({} cmds)", action.name, count);
             let cwd = self.current_dir.clone();
             if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
-                self.error_message = Some(format!("Task already running (id {})", existing));
+                self.notify(NotificationLevel::Error, format!("Task already running (id {})", existing));
                 return Ok(());
             }
             let (id, _) = self.task_manager.add_task(kind, description, cwd);
@@ -2319,7 +2891,7 @@ impl App {
         let changed = !events.is_empty();
         for event in events {
             if let TaskUpdate::Failed(error) = event.update {
-                self.error_message = Some(error);
+                self.notify(NotificationLevel::Error, error);
             }
         }
         changed
@@ -2376,7 +2948,10 @@ impl App {
     }
 
     pub async fn tick_tasks(&mut self) -> bool {
-        let mut changed = self.process_task_events();
+        let mut changed = self.notifications.expire();
+        if self.process_task_events() {
+            changed = true;
+        }
         if self.poll_terminal_tasks().await {
             changed = true;
         }

@@ -4,16 +4,20 @@ use ratatui::{
     style::{Color, Style},
     Frame,
 };
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
+use std::time::{Duration, Instant};
 use crate::tui::app::{App, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
+use crate::tui::ui::{list_row_at, rect_contains};
 
-pub struct SearchComponent;
+pub struct SearchComponent {
+    last_click: Option<(Instant, u16, u16, usize)>,
+}
 
 impl SearchComponent {
     pub fn new() -> Self {
-        Self
+        Self { last_click: None }
     }
 }
 
@@ -32,6 +36,15 @@ impl Component for SearchComponent {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
             .split(area);
+        app.ui_layout.content = area;
+        app.ui_layout.list = main_chunks[0];
+        app.ui_layout.detail = main_chunks[1];
+        app.ui_layout.preview = if app.view_mode == ViewMode::Search {
+            Some(main_chunks[1])
+        } else {
+            None
+        };
+        app.ui_layout.paths = None;
 
         let title = match app.view_mode { 
             ViewMode::Search => " Search Results ", 
@@ -76,7 +89,7 @@ impl Component for SearchComponent {
         );
 
         let details_title = if app.view_mode == ViewMode::Search {
-            app.preview_title()
+            app.preview_title_for_width(main_chunks[1].width)
         } else {
             " Details ".to_string()
         };
@@ -140,7 +153,7 @@ impl Component for SearchComponent {
                     }
                     KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
                     KeyCode::Esc => { 
-                        app.error_message = None;
+                        app.notify_clear();
                         app.view_mode = ViewMode::Explorer; 
                         app.focus = Focus::Explorer; 
                         let _ = app.refresh().await; 
@@ -150,10 +163,82 @@ impl Component for SearchComponent {
                 }
             }
             Event::Mouse(mouse) => {
-                if let Err(e) = app.handle_mouse_event(*mouse).await {
-                    return Ok(Message::Error(e.to_string()));
+                let (x, y) = (mouse.column, mouse.row);
+                let list_rect = app.ui_layout.list;
+                let detail_rect = app.ui_layout.detail;
+                let total = if app.view_mode == ViewMode::Tasks {
+                    app.task_manager.tasks().len()
+                } else {
+                    app.search_results.len()
+                };
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect_contains(list_rect, x, y) {
+                            if let Some(row) = list_row_at(
+                                list_rect,
+                                app.list_state.offset(),
+                                total,
+                                false,
+                                y,
+                            ) {
+                                app.focus = Focus::Explorer;
+                                app.list_state.select(Some(row));
+                                let _ = app.update_preview().await;
+                                let now = Instant::now();
+                                let double = self
+                                    .last_click
+                                    .as_ref()
+                                    .map(|(t, lx, ly, lrow)| {
+                                        *lrow == row
+                                            && *lx == x
+                                            && *ly == y
+                                            && now.duration_since(*t) <= Duration::from_millis(500)
+                                    })
+                                    .unwrap_or(false);
+                                if double {
+                                    self.last_click = None;
+                                    if app.view_mode == ViewMode::Tasks {
+                                        app.open_task_at(row).await;
+                                    } else if let Some(path) = app.search_results.get(row).cloned() {
+                                        if let Some(parent) = path.parent() {
+                                            app.current_dir = parent.to_path_buf();
+                                            app.view_mode = ViewMode::Explorer;
+                                            app.focus = Focus::Explorer;
+                                            app.refresh().await?;
+                                            if let Some(idx) = app.entries.iter().position(|e| e.path == path) {
+                                                app.table_state.select(Some(idx));
+                                            }
+                                            let _ = app.update_preview().await;
+                                        }
+                                    }
+                                } else {
+                                    self.last_click = Some((now, x, y, row));
+                                }
+                            }
+                        } else if rect_contains(detail_rect, x, y) {
+                            if app.view_mode == ViewMode::Search && app.current_preview_path().is_some() {
+                                app.handle_preview_pane_left_click(*mouse)?;
+                            } else {
+                                app.focus = Focus::Preview;
+                            }
+                        }
+                        return Ok(Message::Consume);
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                        if rect_contains(list_rect, x, y) {
+                            if app.focus == Focus::Preview {
+                                app.focus = Focus::Explorer;
+                            }
+                            app.move_selection(delta);
+                            let _ = app.update_preview().await;
+                        } else if rect_contains(detail_rect, x, y) {
+                            app.scroll_preview_by(delta);
+                        }
+                        return Ok(Message::Consume);
+                    }
+                    _ => return Ok(Message::Consume),
                 }
-                return Ok(Message::Consume);
             }
             _ => {}
         }

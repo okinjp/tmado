@@ -1,70 +1,454 @@
 use ratatui::{
-    widgets::{Block, Borders, Paragraph, Clear},
+    widgets::{Block, Borders, Paragraph, Clear, Wrap},
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
     Frame,
 };
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind, MouseButton};
 use anyhow::Result;
-use crate::tui::app::{App, Focus, ViewMode};
+use ratatui_image::picker::ProtocolType;
+use crate::tui::app::{App, Focus, ViewMode, PreviewPaneMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::utils::centered_rect;
+use crate::tui::ui::{page_step, rect_contains, render_scroll_indicator, wrapped_line_count};
 
-pub struct GuideOverlayComponent;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuideSection {
+    Files,
+    PreviewEdit,
+    Information,
+}
+
+impl GuideSection {
+    const ALL: [GuideSection; 3] = [
+        GuideSection::Files,
+        GuideSection::PreviewEdit,
+        GuideSection::Information,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            GuideSection::Files => 0,
+            GuideSection::PreviewEdit => 1,
+            GuideSection::Information => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            GuideSection::Files => "Files",
+            GuideSection::PreviewEdit => "Preview/Edit",
+            GuideSection::Information => "Information",
+        }
+    }
+}
+
+pub struct GuideOverlayComponent {
+    section: GuideSection,
+    scroll: [u16; 3],
+    max_scroll: u16,
+    was_open: bool,
+    tab_rects: Vec<(GuideSection, Rect)>,
+    content_rect: Option<Rect>,
+    chip_rects: Vec<(ProtocolType, Rect)>,
+    reset_rect: Option<Rect>,
+    last_area: Option<Rect>,
+}
 
 impl GuideOverlayComponent {
     pub fn new() -> Self {
-        Self
+        Self {
+            section: GuideSection::Files,
+            scroll: [0; 3],
+            max_scroll: 0,
+            was_open: false,
+            tab_rects: Vec::new(),
+            content_rect: None,
+            chip_rects: Vec::new(),
+            reset_rect: None,
+            last_area: None,
+        }
+    }
+
+    fn default_section(app: &App) -> GuideSection {
+        if matches!(app.focus, Focus::Preview | Focus::Terminal) {
+            GuideSection::PreviewEdit
+        } else {
+            GuideSection::Files
+        }
+    }
+
+    fn switch_section(&mut self, section: GuideSection) {
+        self.section = section;
+        self.max_scroll = 0;
+    }
+
+    fn adjust_scroll(&mut self, delta: i32) {
+        let idx = self.section.index();
+        let current = self.scroll[idx] as i32;
+        let next = (current + delta).clamp(0, self.max_scroll as i32) as u16;
+        self.scroll[idx] = next;
+    }
+
+    fn files_text(app: &App) -> String {
+        let alt = app
+            .refresh_alt_key
+            .as_ref()
+            .map(|k| k.label())
+            .unwrap_or_default();
+        let refresh = if alt.is_empty() {
+            "R".to_string()
+        } else {
+            format!("R / {}", alt)
+        };
+        match app.view_mode {
+            ViewMode::Explorer => format!(
+                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory\n Right click     : Actions menu\n Wheel           : Scroll list\n",
+                refresh
+            ),
+            ViewMode::Duplicates => format!(
+                "\n [ Files: Duplicates ]\n\n Up / Down  : Move Selection\n Space      : Toggle mark on selected path\n A / I      : Mark ALL / Invert marks in group\n N / O      : Smart mark (Keep Newest / Oldest)\n x          : Delete all marked\n Tab        : Focus Preview\n Esc        : Back to Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click group/path : Select\n Click [ ] column : Toggle mark\n Click preview    : Focus Preview\n Wheel            : Scroll hovered pane\n",
+                refresh
+            ),
+            ViewMode::Search => format!(
+                "\n [ Files: Search Results ]\n\n Up / Down  : Move Selection\n Enter / Right : Open file location\n Tab        : Focus Preview\n Esc        : Back to Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click result    : Select\n Double click    : Open location\n Click details   : Focus Preview\n Wheel           : Scroll hovered pane\n",
+                refresh
+            ),
+            ViewMode::Tasks => format!(
+                "\n [ Files: Task History ]\n\n Up / Down  : Move Selection\n Enter      : Jump to Result / Open Terminal\n x / c      : Cancel selected task\n Esc        : Back to Explorer\n h / ?      : Close this guide\n\n [ Mouse ]\n Click task      : Select\n Double click    : Open / jump\n Wheel           : Scroll hovered pane\n"
+            ),
+        }
+    }
+
+    fn preview_edit_text(app: &App) -> String {
+        let alt = app
+            .refresh_alt_key
+            .as_ref()
+            .map(|k| k.label())
+            .unwrap_or_default();
+        let refresh = if alt.is_empty() {
+            "R".to_string()
+        } else {
+            format!("R / {}", alt)
+        };
+        if app.preview_pane_mode() == PreviewPaneMode::Edit {
+            return "\n [ Preview/Edit: Edit (Terminal/Editor) ]\n\n Esc              : Forward Esc to editor/terminal\n Esc Esc (500ms)  : Detach to Explorer\n Ctrl+]           : Detach to Explorer\n Ctrl+A etc.      : Forwarded to child process\n R / F5           : Forwarded to child process\n Mouse            : Forwarded when child enables mouse reporting\n Tab              : Forwarded to child process\n\n Note: Esc does not clear status banners in Edit mode.\n       Use Ctrl+] or detach first.\n".to_string();
+        }
+        if app.is_image_preview_active() {
+            return format!(
+                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n {}               : Refresh preview\n Tab / Esc         : Back to Explorer\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n",
+                refresh
+            );
+        }
+        format!(
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n {}       : Refresh preview\n Tab / Esc    : Back to Explorer\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n",
+            refresh
+        )
+    }
+
+    fn information_lines(app: &App, frame_area: Rect) -> Vec<String> {
+        let info = &app.terminal_info;
+        let current = app.current_protocol_for_display();
+        let current_label = App::protocol_label(current).to_string();
+        let temporary = info.detected_protocol != Some(current);
+        let proto_text = if temporary {
+            let detected = info
+                .detected_protocol
+                .map(|p| format!("{} [{}]", App::protocol_label(p), info.detected_source.label()))
+                .unwrap_or_else(|| "-".to_string());
+            format!(
+                "{} (temporary; detected: {}) (may not display on this terminal)",
+                current_label, detected
+            )
+        } else {
+            format!("{} ({})", current_label, info.detected_source.label())
+        };
+        let mut lines = vec![
+            " [ Information ]".to_string(),
+            format!(" TERM            : {}", info.term.as_deref().unwrap_or("-")),
+            format!(" Program         : {}", info.term_program.as_deref().unwrap_or("-")),
+            format!(" Multiplexer     : {}", info.multiplexer.as_deref().unwrap_or("-")),
+            format!(" Size            : {} x {}", frame_area.width, frame_area.height),
+            format!(" Cell            : {} x {} px", info.font_size.0, info.font_size.1),
+            format!(" Image protocol  : {}", proto_text),
+            "                   [Halfblocks] [Sixel] [Kitty*] [iTerm2] [Reset]".to_string(),
+            "                   [p] Next  [Shift-p] Prev  [Backspace] Reset".to_string(),
+            format!(" Backend         : {}", info.backend),
+            format!(" dd4x            : {}", info.app_version),
+            format!(
+                " Terminal version: {}",
+                info.terminal_version.as_deref().unwrap_or("-")
+            ),
+        ];
+        // Mark the currently active protocol chip with '*'.
+        let order = ["Halfblocks", "Sixel", "Kitty", "iTerm2"];
+        let tokens: Vec<String> = order
+            .iter()
+            .map(|name| {
+                if *name == current_label {
+                    format!("[{}*]", name)
+                } else {
+                    format!("[{}]", name)
+                }
+            })
+            .collect();
+        lines[7] = format!("                   {} [Reset]", tokens.join(" "));
+        lines
+    }
+
+    fn protocol_from_chip(label: &str) -> Option<ProtocolType> {
+        match label {
+            "Halfblocks" => Some(ProtocolType::Halfblocks),
+            "Sixel" => Some(ProtocolType::Sixel),
+            "Kitty" => Some(ProtocolType::Kitty),
+            "iTerm2" => Some(ProtocolType::Iterm2),
+            _ => None,
+        }
+    }
+}
+
+impl GuideOverlayComponent {
+    #[cfg(test)]
+    pub fn current_section(&self) -> GuideSection {
+        self.section
+    }
+
+    #[cfg(test)]
+    pub fn tab_rects(&self) -> &[(GuideSection, Rect)] {
+        &self.tab_rects
+    }
+
+    #[cfg(test)]
+    pub fn chip_rects(&self) -> &[(ProtocolType, Rect)] {
+        &self.chip_rects
+    }
+
+    #[cfg(test)]
+    pub fn reset_rect(&self) -> Option<Rect> {
+        self.reset_rect
+    }
+
+    #[cfg(test)]
+    pub fn scroll_offset(&self) -> u16 {
+        self.scroll[self.section.index()]
     }
 }
 
 impl Component for GuideOverlayComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
-        if !app.show_guide_overlay { return; }
+        if !app.show_guide_overlay {
+            self.was_open = false;
+            self.last_area = None;
+            self.content_rect = None;
+            self.tab_rects.clear();
+            self.chip_rects.clear();
+            self.reset_rect = None;
+            self.max_scroll = 0;
+            return;
+        }
+        if !self.was_open {
+            self.section = Self::default_section(app);
+            self.scroll = [0; 3];
+            self.was_open = true;
+        }
 
-        let area = centered_rect(80, 80, f.area());
+        let area = crate::tui::utils::centered_rect(80, 80, f.area());
+        self.last_area = Some(area);
         f.render_widget(Clear, area);
-        
-        let guide_text = match app.view_mode {
-            ViewMode::Explorer => {
-                if app.focus == Focus::Preview {
-                    if app.has_image_preview() {
-                        "\n [ Image Preview Mode ]\n\n +/- or z/x : Zoom In/Out\n Arrow Keys : Pan Image\n n / p      : Next / Prev Image\n s          : Toggle Slideshow\n Tab        : Back to Explorer\n Esc        : Back to Explorer\n h          : Close this guide"
-                    } else {
-                        "\n [ Text Preview Mode ]\n\n Arrow Keys : Scroll Text\n e          : Edit File\n Tab        : Back to Explorer\n Esc        : Back to Explorer\n h          : Close this guide"
-                    }
-                } else {
-                    "\n [ Explorer Mode ]\n\n q          : Quit\n Up / Down  : Move Selection\n Left       : Parent Directory\n Right      : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n t          : Task History\n n / z / D  : Sort by Name / Size / Date\n Tab        : Focus Preview\n h          : Close this guide"
-                }
-            },
-            ViewMode::Duplicates => {
-                 "\n [ Duplicates Mode ]\n\n Up / Down  : Move Selection\n Space      : Mark individual file\n A          : Mark ALL in group\n I          : Invert marks in group\n N / O      : Smart mark (Keep Newest / Oldest)\n x          : Delete all marked\n Tab        : Focus Preview\n Esc        : Back to Explorer\n h          : Close this guide"
-            },
-            ViewMode::Search => {
-                 "\n [ Search Mode ]\n\n Up / Down  : Move Selection\n Right      : Open File location\n Tab        : Focus Preview\n Esc        : Back to Explorer\n h          : Close this guide"
-            },
-            ViewMode::Tasks => {
-                 "\n [ Task History Mode ]\n\n Up / Down  : Move Selection\n Enter      : Jump to Results / Open Terminal\n x          : Cancel Task\n Esc        : Back to Explorer\n h          : Close this guide"
-            }
-        };
+        let block = Block::default()
+            .title(" Guide ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            self.content_rect = None;
+            return;
+        }
 
+        // Tab row
+        let mut spans = Vec::new();
+        let mut x = inner.x;
+        self.tab_rects.clear();
+        for (i, section) in GuideSection::ALL.iter().enumerate() {
+            let label = format!("[{} {}]", i + 1, section.label());
+            let width = label.chars().count() as u16;
+            let rect = Rect::new(x, inner.y, width.min(inner.width.saturating_sub(x.saturating_sub(inner.x))), 1);
+            self.tab_rects.push((*section, rect));
+            let style = if *section == self.section {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            spans.push(Span::styled(label, style));
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(width).saturating_add(1);
+            if x >= inner.right() {
+                break;
+            }
+        }
         f.render_widget(
-            Paragraph::new(guide_text)
-                .block(Block::default().title(" Guide ").borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), 
-            area
+            Paragraph::new(Line::from(spans)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
         );
+
+        if inner.height < 2 {
+            self.content_rect = None;
+            return;
+        }
+        let content_rect = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+        self.content_rect = Some(content_rect);
+        self.chip_rects.clear();
+        self.reset_rect = None;
+        let idx = self.section.index();
+
+        match self.section {
+            GuideSection::Files => {
+                let text = Self::files_text(app);
+                let total = wrapped_line_count(&text, content_rect.width);
+                let para = Paragraph::new(text).wrap(Wrap { trim: false });
+                self.max_scroll = total.saturating_sub(content_rect.height as usize) as u16;
+                self.scroll[idx] = self.scroll[idx].min(self.max_scroll);
+                f.render_widget(
+                    para.scroll((self.scroll[idx], 0)),
+                    content_rect,
+                );
+            }
+            GuideSection::PreviewEdit => {
+                let text = Self::preview_edit_text(app);
+                let total = wrapped_line_count(&text, content_rect.width);
+                let para = Paragraph::new(text).wrap(Wrap { trim: false });
+                self.max_scroll = total.saturating_sub(content_rect.height as usize) as u16;
+                self.scroll[idx] = self.scroll[idx].min(self.max_scroll);
+                f.render_widget(
+                    para.scroll((self.scroll[idx], 0)),
+                    content_rect,
+                );
+            }
+            GuideSection::Information => {
+                let lines = Self::information_lines(app, f.area());
+                self.max_scroll = (lines.len() as u16).saturating_sub(content_rect.height);
+                self.scroll[idx] = self.scroll[idx].min(self.max_scroll);
+                let text = lines.join("\n");
+                f.render_widget(
+                    Paragraph::new(text).scroll((self.scroll[idx], 0)),
+                    content_rect,
+                );
+                // Compute chip/reset rectangles for mouse hit-testing.
+                if lines.len() > 7 {
+                    let line_y = content_rect.y as i32 + 7 - self.scroll[idx] as i32;
+                    if line_y >= content_rect.y as i32 && line_y < content_rect.bottom() as i32 {
+                        let line = &lines[7];
+                        let mut offset = 0usize;
+                        for token in line.split_whitespace() {
+                            let token_start = line[offset..].find(token).map(|i| offset + i).unwrap_or(offset);
+                            let token_end = token_start + token.chars().count();
+                            let rect = Rect::new(
+                                content_rect.x.saturating_add(token_start as u16),
+                                line_y as u16,
+                                token.chars().count() as u16,
+                                1,
+                            );
+                            let clean = token.trim_matches(['[', ']']).trim_end_matches('*');
+                            if clean == "Reset" {
+                                self.reset_rect = Some(rect);
+                            } else if let Some(proto) = Self::protocol_from_chip(clean) {
+                                self.chip_rects.push((proto, rect));
+                            }
+                            offset = token_end;
+                        }
+                    }
+                }
+            }
+        }
+        let window = crate::tui::ui::ScrollWindow {
+            offset: self.scroll[idx] as usize,
+            visible: content_rect.height as usize,
+            total: (self.max_scroll as usize).saturating_add(content_rect.height as usize),
+        };
+        if self.max_scroll > 0 {
+            render_scroll_indicator(f, content_rect, window);
+        }
     }
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
-        if let Event::Key(key) = event {
-            match key.code {
-                KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::Esc | KeyCode::Char('q') => {
+        match event {
+            Event::Key(key) => match key.code {
+                KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
                     app.show_guide_overlay = false;
-                    return Ok(Message::Consume);
+                }
+                KeyCode::Tab | KeyCode::Right => {
+                    let idx = self.section.index();
+                    self.switch_section(GuideSection::ALL[(idx + 1) % 3]);
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    let idx = self.section.index();
+                    self.switch_section(GuideSection::ALL[(idx + 2) % 3]);
+                }
+                KeyCode::Char('1') => self.switch_section(GuideSection::Files),
+                KeyCode::Char('2') => self.switch_section(GuideSection::PreviewEdit),
+                KeyCode::Char('3') => self.switch_section(GuideSection::Information),
+                KeyCode::Up => self.adjust_scroll(-1),
+                KeyCode::Down => self.adjust_scroll(1),
+                KeyCode::PageUp => self.adjust_scroll(-(self.viewport_page() as i32)),
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    self.adjust_scroll(self.viewport_page() as i32)
+                }
+                KeyCode::Backspace if self.section == GuideSection::Information => {
+                    app.reset_image_protocol();
+                }
+                KeyCode::Backspace => self.adjust_scroll(-(self.viewport_page() as i32)),
+                KeyCode::Home => self.adjust_scroll(i16::MIN as i32),
+                KeyCode::End => self.adjust_scroll(i16::MAX as i32),
+                KeyCode::Char('p') if self.section == GuideSection::Information => {
+                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                    app.cycle_image_protocol(!shift);
+                }
+                KeyCode::Char('P') if self.section == GuideSection::Information => {
+                    app.cycle_image_protocol(false);
                 }
                 _ => {}
+            },
+            Event::Mouse(mouse) => {
+                let (x, y) = (mouse.column, mouse.row);
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        for (section, rect) in &self.tab_rects {
+                            if rect_contains(*rect, x, y) {
+                                self.switch_section(*section);
+                                return Ok(Message::Consume);
+                            }
+                        }
+                        if self.section == GuideSection::Information {
+                            if let Some(rect) = self.reset_rect {
+                                if rect_contains(rect, x, y) {
+                                    app.reset_image_protocol();
+                                    return Ok(Message::Consume);
+                                }
+                            }
+                            for (proto, rect) in &self.chip_rects {
+                                if rect_contains(*rect, x, y) {
+                                    app.set_image_protocol(*proto);
+                                    return Ok(Message::Consume);
+                                }
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp => self.adjust_scroll(-3),
+                    MouseEventKind::ScrollDown => self.adjust_scroll(3),
+                    _ => {}
+                }
             }
+            _ => {}
         }
-        Ok(Message::None)
+        Ok(Message::Consume)
+    }
+}
+
+impl GuideOverlayComponent {
+    fn viewport_page(&self) -> u16 {
+        self.content_rect
+            .map(|r| page_step(r.height as usize).min(u16::MAX as usize) as u16)
+            .unwrap_or(10)
     }
 }
