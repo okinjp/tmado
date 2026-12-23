@@ -1,0 +1,482 @@
+# リモート待機・非同期処理のローディング表示設計
+
+## 目的
+
+- リモートバックエンド（SSH/SFTP、rclone、OneDrive）や遅いストレージで
+  ディレクトリ移動・再取得を行った際、TUI が固まったように見えないようにする。
+- バックエンド I/O を UI スレッドで直接待たず、処理中であること・対象・進捗を
+  どこかのペインに即座に表示する。
+- ローディング表示が無いまま時間がかかり得る処理を洗い出し、優先度と設計を揃える。
+
+## 1. 現状調査
+
+### 1.1 UI をブロックしている処理（ローディング表示なし）
+
+| 処理 | 呼び出し経路 | 現状 |
+|---|---|---|
+| ディレクトリ移動 | Explorer `Enter/Right` → `activate_selected_entry`、`Left/Backspace` → `go_to_parent`、ダブルクリック → `handle_mouse_event` | `self.refresh().await` が `backend.list_directory` を UI タスク上で await。完了まで再描画も入力処理も止まる |
+| Go to Path | InputBox Enter → `navigate_to` | `backend.get_metadata` + `refresh` を UI で await |
+| 検索結果から位置へ | Search `Enter/Right`/ダブルクリック、右クリック Open | `open_search_result_location` が `refresh_entries` を await |
+| タスクから復帰 | Tasks `Enter`/ダブルクリックの Terminal/Action 再アタッチ | `open_task_at` が `refresh().await` |
+| Refresh | Explorer/Search/Task の `R`/F5、StatusBar Refresh、ActionMenu Refresh | `refresh_current_view` が `refresh_entries` を await |
+| ビュー終了時の戻り | Search/Tasks/Duplicates の `Esc` | `refresh().await` |
+| ファイル変更ウォッチャー | `BackendEvent::FileChanged` 受信時 | `app.refresh().await` をイベントループ内で直接 await。SSH監視ヘルパー有効時は変更のたびにブロック |
+| ローカル→SSH への切替 | `Go to Path` で `ssh://` | `navigate_to` 内で `SshBackend::connect`（SSH接続/SFTP realpath）を await。接続完了まで無表示 |
+| 削除 (`delete_marked`) | Duplicates `x` | マーク済みパスごとに `backend.delete_file` を UI で順次 await。**TaskManager ではなく App メソッド直実行**で、進捗・Tasks履歴・キャンセル・失敗詳細の対象外。最後に `refresh().await` もブロック |
+| スマートマーク (`mark_smart`) | Duplicates `N`/`O` | グループ内パスごとに `backend.get_metadata` を UI で await。Task ではなく、リモートで件数分の往復が発生し進捗・キャンセル・失敗詳細の対象外 |
+| パス補完 | InputBox `Tab` → `complete_path` | ローカル `std::fs::read_dir` を同期実行。通常は軽いが NFS/ネットワークマウント等で遅延し得る |
+| Terminal/Edit の開始 | `open_in_editor` / Action 実行 / Terminal タスク開始 | ローカルPTY上で `ssh -tt` 等を起動する。接続・認証・シェル起動完了まで Terminal ペインは空で、ローディング表示がない（ログイン/ProxyJump/鍵タッチ待ちで数秒かかることがある） |
+| 起動時の SSH 接続 | `App::new_with_options`（`run_tui` の alternate screen 前） | `SshBackend::connect` の完了まで画面に何も出ない（ターミナルに戻りカーソルだけ） |
+
+### 1.2 既にローディング表示がある処理
+
+| 処理 | 表示 |
+|---|---|
+| Preview のテキスト/画像/アーカイブ読み込み | `PreviewLoading` + `Loading <path>` + スピナー（`PreviewComponent`/共通 Preview 描画） |
+| 画像デコード/エンコード/シンタックスハイライト | Preview の Loading 表示を維持 |
+| ファイル情報ポップアップ | 開いた直後に `Loading file info...`、取得失敗時はエラー、`R` 再取得 |
+| キーワード検索・重複探索 | TaskManager の Progress + StatusBar / Tasks Details の進捗バー |
+| Action/Task の実行 | TaskManager の進捗 / Terminal ペイン / エラー通知 |
+| SSH監視ヘルパー起動失敗 | Warning 通知（起動自体はバックグラウンド） |
+
+### 1.3 問題の本質
+
+- バックエンド I/O の多くがイベントハンドラの async 処理として UI イベントループ上で
+  `await` されており、待機中は再描画も次の入力処理も行われない。
+- 単に「await の前に Loading を描く」だけでは、スピナーが動かず入力にも応答できない。
+  真の解決には **バックエンド操作をバックグラウンドタスクへ逃がし、完了をイベントで
+  受け取る** 必要がある。
+- StatusBar は通知 > タスク進捗 > 選択情報の優先順位で、汎用の「処理中」表示枠がない。
+- ペインタイトルにも処理中表示がなく、古い一覧がそのまま残るため遷移中と判別できない。
+
+## 2. 共通ローディング / アクティビティ基盤
+
+### 2.1 フォアグラウンドアクティビティモデル
+
+長いタスク（検索・重複探索・Action 等）は既存の `TaskManager` に任せ、
+TUI の操作を直接ブロックしていた短〜中時間のバックエンド操作は
+**Background Activity** として扱う。
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    Connecting,
+    ListDirectory { navigate: bool },
+    PathCompletion,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityState {
+    pub id: u64,          // monotonic request/activity id
+    pub kind: ActivityKind,
+    pub label: String,     // "Loading /remote/path" / "Deleting files" 等
+    pub detail: Option<String>,
+    pub progress: Option<(u64, u64)>, // current, total
+    pub started_at: Instant,
+    pub cancellable: bool,
+}
+```
+
+- `App` に `activity: Option<ActivityState>`（同時に1つを想定）と
+  `activity_id: u64` を置く。
+- 同じ種類の新規要求は、実行中なら **置き換えず無視**（または明示キャンセル）する。
+  ディレクトリ移動中に別の移動キーを押しても、古い要求と混ざらないようにする。
+  - 進行中のディレクトリ移動/スマートマーク Task/削除 Task 中は、競合する操作を
+    Info 通知または単純無視で抑止する。
+  - `Esc` でキャンセル可能なアクティビティ（ディレクトリ移動、パス補完）は
+    リクエストIDを無効化してUI上の待機を解除する。バックエンド呼び出し自体の
+    中断が難しい場合は結果を破棄する（SFTP プールの処理はバックグラウンドで完了）。
+- 完了結果は `BackendEvent` で受け取り、`activity.id` と一致する場合のみ状態へ反映する。
+  古いIDの結果は無視する。
+- 既存の `TaskManager` との役割分担:
+  - Tasks: 検索・重複探索・Action/Terminal、および **マーク済み削除 (`DeleteFiles`)**・
+    **スマートマーク (`SmartMark`)** など、実行・キャンセル・履歴・失敗詳細を伴う処理。
+  - Activity: ディレクトリ一覧取得、接続、パス補完など、UI の閲覧操作に付随する
+    一時的な待機。
+  - マーク済み削除とスマートマークは Action と同じ TaskManager ライフサイクル
+    （Queued/Running/Finished/Failed/Cancelled、進捗、キャンセル、Tasks 履歴、
+    StatusBar、Task Details）で扱うが、後述 §4.1 / §4.2 の理由でユーザー設定の
+    シェル Action ではなく組み込み Task とする。
+
+### 2.2 表示場所と優先順位
+
+1. **StatusBar（主表示）**
+   - 左側のステータス領域にスピナー + ラベル + 進捗を表示する。
+   - 例:
+     - `⠋ Loading /home/user/projects...`
+     - `⠋ Refreshing /var/log...`
+     - `⠋ Deleting files 3/10 (4 failed)`
+     - `⠋ Calculating smart marks 4/12...`
+     - `⠋ Connecting SSH alice@host...`
+   - スピナーは既存の loading animation（`| / - \` または点字）を 120ms 間隔で更新。
+     動きを抑えたい場合は `preview.loading_animation = false` の既存設定に従う。
+   - 幅が足りない場合はラベル/パスを中央または末尾省略し、ヒント領域（`[h] Guide` 等）は
+     既存どおり維持する。
+2. **左ペイン（一覧）タイトル**
+   - ` Files [Loading...] ` / ` Search Results [Refreshing...] ` のようにタイトルへ状態を付加。
+   - 一覧が空の場合はペイン内中央に `⠋ Loading <path>...` を表示。
+   - 既存の一覧は消さずに残す（古い一覧が新ディレクトリだと誤認しないよう、
+     一覧はディム表示または操作無効、タイトル/ステータスで移動先を明示）。
+3. **Terminal/Edit 開始**
+   - Terminal 出力がまだ 1 バイトも届いていない起動直後（一定時間以上）は
+     Preview ペイン中央に `⠋ Starting terminal / connecting...` を表示する。
+4. **FileInfo/Preview**
+   - それぞれ既存の Loading 表示を維持する（§3 で重複しないよう整理）。
+
+StatusBar の表示優先順位（1行を奪い合うため明示）:
+
+1. Error / Warning / Info 通知（既存）
+2. フォアグラウンド Activity（Loading/Deleting/Connecting 等）
+3. 実行中/待機中 Task の進捗（既存）
+4. 通常の選択情報 / ビュー情報（既存）
+
+- 通知が消えた後も Activity が続いていれば表示が復帰する。
+- Task と Activity が同時に進む場合でも、StatusBar は Activity を優先し、
+  Tasks の詳細進捗は Tasks 画面で確認できる。Task の存在自体は
+  `Tasks: N` を Activity の後ろに併記してもよい。
+- 狭い端末では Activity ラベルを最優先で短縮し、スピナーと短いラベル
+  （`Loading…` 等）を残す。
+
+### 2.3 スピナー更新と再描画
+
+- `App::activity_animation_active()` を追加し、`next_tick_delay()` に
+  スピナー更新間隔（既存 `loading_animation_ms`、無効時は不要）を含める。
+- `run_app` の Tick 処理で Activity があれば `should_redraw = true`。
+- ローディング表示は操作開始から一定時間（例: 150ms）未満では出さない
+  「遅延表示」も検討するが、リモートでは即表示してよい。
+  MVP は操作開始時に即 `activity` を設定し、高速なローカル操作では次フレーム前に
+  完了して表示されないことを許容する（点滅を避けるため `started_at` から
+  100ms 経過するまで描画しない方式でもよい。定数で調整可能にする）。
+
+## 3. ディレクトリ移動・Refresh の非同期化（最優先）
+
+### 3.1 イベントと状態
+
+```rust
+pub enum DirectoryLoadMode {
+    Navigate, // ディレクトリ移動（対象へ移動）
+    Refresh,  // 現在地の再取得（選択維持）
+}
+
+pub struct PendingDirectoryLoad {
+    pub activity_id: u64,
+    pub target_path: PathBuf,
+    pub mode: DirectoryLoadMode,
+    pub previous_dir: PathBuf,
+    pub previous_selection: Option<PathBuf>,
+}
+
+pub enum BackendEvent {
+    // 既存...
+    DirectoryLoaded {
+        request_id: u64,
+        path: PathBuf,
+        mode: DirectoryLoadMode,
+        result: Result<Vec<FileMetadata>, String>,
+    },
+}
+```
+
+### 3.2 フロー
+
+1. 移動/Refresh 要求を受けたら、**現在の一覧を変更せずに** `PendingDirectoryLoad` と
+   `ActivityState` を設定し、バックエンド一覧取得を `tokio::spawn` する。
+   - 対象パス:
+     - Navigate: 選択ディレクトリ / 親 / GoTo / 検索結果の親
+     - Refresh: `current_dir`
+   - SSH の接続切替を伴う場合は後述 §3.5。
+2. UI は即座に再描画され、StatusBar/タイトルにローディングが表示される。
+   イベントループは入力受付を継続する（quit、Guide、通知消去等は可能）。
+3. `DirectoryLoaded` 受信時:
+   - `request_id` が現在の `PendingDirectoryLoad.activity_id` と一致しなければ破棄。
+   - `Ok(entries)`:
+     - 既存 `refresh_entries` の隠しファイル除外・`..`/`.` 挿入・ソートロジックを
+       `apply_directory_entries(path, entries, mode)` として共通化。
+     - `Navigate`: `current_dir = target`、選択は既存挙動に合わせて先頭/デフォルト
+       （または旧挙動のインデックスフォールバック）へ。`Refresh`: 選択中パスを維持し、
+       消えていれば既存のクランプ規則でフォールバック。
+     - activity をクリア、`update_preview()` を呼ぶ（Preview 側は既存の
+       ローディングプレースホルダを表示）。
+     - 保留中の watcher refresh があれば1回だけ再要求する。
+   - `Err(error)`:
+     - activity をクリア、`current_dir`・選択・一覧は **変更前のまま維持**。
+     - `Error` 通知を表示（`Failed to load <path>: <error>`）。`R` で再試行可能。
+4. 移動中の入力制御:
+   - ディレクトリ移動/Refresh/スマートマークなど一覧に依存する操作は
+     アクティビティ中は無効化（消費して無視、または短い Info 通知）。
+     削除/スマートマーク Task の実行中も同じく重複操作・ディレクトリ移動を抑止する。
+   - quit、Guide/FileInfo/ActionMenu 等のモーダル、通知の Esc 消去、
+     Preview のスクロール/ズームは許可する。
+   - `Esc` は進行中のディレクトリ移動をキャンセルする（`activity.id` を進めて結果を
+     破棄し、現在地を維持）。モーダル表示中はモーダルが Esc を優先する。
+   - 連打による複数移動は「後勝ち」にせず、進行中の初回要求を維持する。
+     ユーザーがキャンセルしてから再移動する。
+5. watcher からの `FileChanged`:
+   - イベントループ上で `refresh().await` を呼ばず、非同期 Refresh 要求へ変更する。
+   - すでに Refresh 実行中なら `refresh_queued` フラグだけ立て、完了後に1回再実行
+     （300ms の既存 watcher デバウンスと合わせてイベント連打を吸収）。
+   - ディレクトリ移動中に変更イベントが来た場合は、移動完了後に Refresh を1回実行。
+6. 既存メソッドの置き換え:
+   - `activate_selected_entry` / `go_to_parent` / `navigate_to` /
+     `open_search_result_location` / `refresh_current_view` /
+     Search・Task・Duplicates の Esc 戻り / `open_task_at` の Terminal 復帰時 refresh。
+   - UI ハンドラから `app.refresh().await` を除去し、`request_directory_load(...)` を呼ぶ。
+   - 起動時 `App::new` の初回一覧取得は TUI 表示前なので同期のままでよい（§3.4）。
+
+### 3.3 対象となる一覧系ビュー
+
+- Explorer / Search Results / Tasks / Duplicates のいずれも
+  「ディレクトリを再取得して一覧を差し替える」処理は同じ Directory Loader を使う。
+- Search/Tasks/Duplicates から Explorer へ戻る `Esc` は、戻り先の
+  `current_dir` をバックグラウンド Refresh しつつ画面を切り替える
+  （一覧はローディング表示、完了後にエントリ表示）。
+- Search 結果の位置ジャンプは、Explorer へ切り替えて対象パスを選択するまでを
+  ロード完了後に確定する（完了まで旧画面 + ローディング表示）。
+- `open_task_at` の Terminal/Action 再アタッチは端末表示を優先しつつ、
+  Explorer 一覧の Refresh は非同期で行う。
+
+### 3.4 SSH 接続を伴う遷移・起動
+
+- ローカルモードで `Go to Path` に `ssh://` を入力した場合:
+  - `SshBackend::connect`（SFTP 接続 + `realpath`）をバックグラウンドで実行し、
+    `ActivityKind::Connecting`（`Connecting SSH user@host...`）を表示。
+  - 成功時は `BackendConnected` イベントで backend / `ssh_connection` / `ssh_home` /
+    `terminal_info.backend` を差し替え、続けて Directory Loader で開始位置を取得する。
+  - 失敗時は現在のバックエンド/画面を維持し、Error 通知。
+- SSH モード起動時（`--ssh` / `ssh://`）は alternate screen に入る前に接続する現状を
+  維持しつつ、TUI 起動前の標準エラーへ
+  `Connecting to SSH user@host...` を1行表示する（raw mode 前なのでアニメーション不要）。
+  TUI 内で `--ssh` を再指定することはない。
+
+## 4. その他の時間がかかり得る処理の候補と対応方針
+
+| 優先 | 処理 | 現状の問題 | 設計 |
+|---|---|---|---|
+| 高 | ディレクトリ移動・Refresh・位置ジャンプ・watcher refresh | UI スレッド await でフリーズ | §3 の非同期 Directory Loader + StatusBar/タイトル Loading + Esc キャンセル |
+| 高 | ローカル→SSH 接続 (`Go to Path`) | 接続中無表示でフリーズ | `Connecting` Activity + `BackendConnected` イベント。失敗時は旧状態維持 |
+| 高 | マーク済み削除 (`delete_marked` / Duplicates `x`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・履歴・失敗詳細がなく、最後の refresh もブロック | **TaskManager の組み込み `TaskKind::DeleteFiles`** として実行（§4.1）。`StorageBackend::delete_file` を使用し、進捗/キャンセル/履歴/失敗詳細/完了後クリーンアップを Action Task と同じ枠組みで提供。UI は即 return |
+| 高 | スマートマーク (`mark_smart` / Duplicates `N`/`O`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・失敗詳細がなく、リモートでは件数分の metadata 往復で UI が止まる | **TaskManager の組み込み `TaskKind::SmartMark`** として実行（§4.2）。進捗・キャンセル・失敗詳細・Tasks履歴を提供し、完了時に `marked_paths` 更新 |
+| 中 | Terminal/Edit 開始（SSH/エディタ起動） | Terminal ペインが空のまま無表示 | Terminal 出力が一定時間（例: 150ms）届かない場合に中央へ `Starting terminal...` / `Connecting...` を表示。1バイトでも出力が来たら通常描画へ。`TerminalSession` に `started_at` を持たせる |
+| 中 | パス補完 (`complete_path`) | `std::fs::read_dir` 同期実行 | `spawn_blocking` 化し、InputBox に `Completing...` を表示（遅延時のみでも可）。SSHモードの補完は将来リモート対応 |
+| 低 | 起動時 SSH 接続 | alternate screen 前に無表示 | stderr に1行の接続中メッセージを表示（スピナー不要） |
+| 低 | ActionRunner の大量選択コマンド生成 | 大量選択時に CPU 消費 | 通常は軽微。必要なら実行前に Activity を出すが MVP 対象外 |
+| 対象外 | Preview 読み込み・画像デコード/エンコード・ハイライト | 既に Loading あり | 既存維持。ローディング表示の文言/スピナーを共通 Activity と統一するかは任意 |
+| 対象外 | ファイル情報ポップアップ | 既に Loading あり | 既存維持（SSH owner 名解決中も Loading） |
+| 対象外 | キーワード検索・重複探索・Action/Terminal タスク | 既に StatusBar/Tasks に進捗 | TaskManager を維持。DeleteFiles も同じ TaskManager に統合 |
+
+### 4.1 マーク済み削除を組み込みタスク化（`TaskKind::DeleteFiles`）
+
+#### 現状の整理
+
+- 現在の `App::delete_marked()` はバックエンドの `delete_file` を逐次 await する
+  専用メソッドで、`TaskManager` を使っていない。
+- Duplicates の `x` が `delete_marked().await` を直接呼び、完了まで UI が止まる。
+- 設定の既定 Action `Remove (rm)`（シェルコマンド `rm -rf`）とは別実装であり、
+  `x` は組み込み削除、ActionMenu の Remove は設定Action、という二重構造になっている。
+- マーク集合も Explorer は `selected_paths`、Duplicates は `marked_paths` に分かれており、
+  `delete_marked` が両方を都合よく統合している。
+
+#### 方針: Action ではなく「組み込み Task」
+
+マーク済み削除は TaskManager の一級タスクとして扱う。ユーザー設定の Action には
+委ねないが、Action と同じタスク体験（進捗・キャンセル・Tasks履歴・失敗詳細・
+StatusBar通知）を提供する。
+
+理由:
+
+- 削除は `StorageBackend::delete_file` を使うことで Local / SSH / rclone / OneDrive の
+  どのバックエンドでも同じ意味で動く。シェル `rm` はクラウドバックエンドや
+  リモート実行設定に依存し、`rm -rf` の挙動も異なる。
+- 削除後に `marked_paths` / `selected_paths` から成功パスを除去し、
+  `duplicates` グループを更新する必要がある。単なるシェルコマンド結果だけでは
+  この UI 状態を安全に更新できない。
+- `x` の挙動をユーザーの `actions` 設定上書きやショートカット衝突に依存させない。
+- Action タスクと同じく、長いリモート削除の進捗・キャンセル・失敗詳細を
+  既存の TaskFailure / Task Details / Tasks 画面で確認できるようにする。
+
+#### 実装モデル
+
+```rust
+pub enum TaskKind {
+    // 既存...
+    DeleteFiles { paths: Vec<PathBuf> },
+}
+
+pub enum TaskData {
+    Duplicates(Vec<(String, Vec<PathBuf>)>),
+    Search(Vec<PathBuf>),
+    Deleted {
+        deleted: Vec<PathBuf>,
+        errors: Vec<(PathBuf, String)>,
+    },
+}
+```
+
+- `TaskClass` は既存の Scan キューを利用（BulkAction と同じ扱い）し、`max_concurrent`
+  の対象にする。実行中は他の削除/ディレクトリ移動を抑止する。
+- 開始時に `App::delete_marked` はマークを drain せず、対象パスをスナップショットして
+  `TaskKind::DeleteFiles` を登録して即 return する。
+  - 同じパスを含む実行中 DeleteFiles があれば二重実行を抑止（Info/Error 通知）。
+  - `x` キー/実行メニューからの呼び出しは即座に戻り、StatusBar / Tasks に
+    `Tasks: 1 | Delete 3 files ... [progress]` が表示される。
+- ワーカー:
+  - パスごとに `backend.delete_file(&path).await` を実行。
+  - 各開始/完了で `TaskUpdate::Progress(TaskProgress { phase: "Deleting", current, total, message })`
+    を送る。既存の進捗バー・パーセント表示を再利用する。
+  - 個別失敗しても残りを続行し、`(path, error)` を収集する。
+  - `CancellationToken` を各ファイル前に確認。キャンセル時は実行中の1件の完了を待って
+    停止し、それまでの `deleted` / `errors` を部分結果として返す。
+- 完了・失敗・キャンセル:
+  - 全成功: `TaskUpdate::Finished { message: "Deleted N file(s)", data: Some(TaskData::Deleted { deleted, errors: [] }) }`。
+  - 一部/全部失敗: `TaskFailure` に要約 `Deleted X/Y; Z failed` と詳細
+    （失敗パスとエラー一覧）を入れ、結果データ `TaskData::Deleted` も保持できるよう
+    `TaskFailure` または `TaskUpdate::Failed` に部分結果を付随させる。
+    Task 一覧は FAILED（赤）、Task Details に Deleted/Errors の両方を表示し、
+    Error 通知を出す。
+  - キャンセル: `TaskUpdate::Cancelled` にも部分結果 `data: Option<TaskData>` を
+    持たせ、削除済みパスを UI 状態へ反映できるようにする。未処理パスはマークを残す。
+- 結果適用（App）:
+  - `deleted` のパスを `marked_paths` / `selected_paths` から除去。
+  - `duplicates` から `deleted` を除去し、残り1件以下のグループを削除。
+  - 失敗・未処理パスはマークを残して再試行可能にする。
+  - 完了後に Directory Loader で現在ビューを非同期 Refresh（`refresh().await` を
+    UI イベントループで呼ばない）。
+  - 成功時は既存同様 `Deleted N file(s)`、失敗時は詳細付き Error 通知。
+- Task 画面での表示:
+  - Type: `Delete Files`
+  - Description: `Delete N marked file(s)`（SSH時は接続先付き）
+  - Progress / Results Summary に削除件数・失敗一覧
+  - Tasks の `x/c`・`Ctrl+C` で他 Task と同様にキャンセル可能。
+- 既定 Action `Remove (rm)` は汎用シェル Action として残すが、マーク済み削除の `x`
+  とは別物であることを Guide / README に明記する。設定Actionのショートカットと
+  組み込みキーの衝突方針も整理する（`x` はマーク済み削除を優先）。
+- Explorer 側のマーク済み削除導線（READMEには `x` の記載があるが現状ハンドラ未接続）も
+  同じ `TaskKind::DeleteFiles` を使うように揃える。
+
+### 4.2 スマートマークを組み込みタスク化（`TaskKind::SmartMark`）
+
+#### 方針
+
+- `mark_smart` も `TaskKind::SmartMark` として TaskManager に統合する。
+- 対象グループのパス一覧と `leave_newest` / `leave_oldest` の選択をスナップショットして
+  タスクを作成し、UI は即 return する。
+- ワーカーが各パスについて `backend.get_metadata(p).await` を順次実行し、
+  `TaskUpdate::Progress` で `Calculating smart marks (4/12)...` を報告する。
+  - 途中の `CancellationToken` をパスごとに確認し、キャンセル可能。
+  - 1件でも metadata 取得に失敗した場合は、部分的なマーク変更を行わず
+    `TaskFailure`（失敗パスとエラー詳細）にする。
+- 完了時は計算したメタデータから keep 対象を除いたマーク対象パスを
+  `TaskData::MarkPaths { paths }` として返し、App が `marked_paths` に適用する。
+  - 変更対象は開始時スナップショットのグループのみ。実行中に別グループへ移動しても
+    対象は変わらない。
+  - キャンセル/失敗時はマークを変更しない。
+- Task 一覧/Details では Type `Smart Mark`、進捗、結果確認ができ、
+  `x/c`・`Ctrl+C` で他 Task と同様にキャンセルできる。
+- 実行中は同じグループの N/O 再実行とディレクトリ移動を抑止する。
+
+### 4.3 その他の同期・ブロッキング処理の判定
+
+「何でも Task にする」と Tasks 履歴が UI 操作で埋まるため、以下を基準にする。
+
+- **Task にする**: バックエンド/ファイルシステムへの複数回の I/O、破壊的または
+  状態を変更する処理、数秒以上かかり得る処理で、進捗・キャンセル・失敗詳細・
+  履歴が有用なもの。
+- **Activity にする**: 画面遷移・閲覧に密結合した短〜中時間の待機で、履歴は不要だが
+  UI をブロックしてはいけないもの。
+- **既存の専用 worker / Loading を維持**: モーダル内の読み込みや背景サービス。
+
+| 処理 | 判定 | 理由 / 扱い |
+|---|---|---|
+| ディレクトリ移動・Refresh・位置ジャンプ・watcher refresh | Activity（Directory Loader） | 画面遷移そのもの。頻繁に発生し Tasks 履歴には不向き。§3 |
+| ローカル→SSH 接続 | Activity (`Connecting`) | 接続待ちを表示し、失敗時は旧画面維持。Tasks 履歴不要 |
+| マーク済み削除 / スマートマーク | **Task** (`DeleteFiles` / `SmartMark`) | 複数 I/O・状態変更・キャンセル/失敗詳細/履歴が有用 |
+| Action / Terminal / BulkAction | 既存 Task | 変更なし |
+| キーワード検索 / 重複探索 | 既存 Task | 変更なし |
+| パス補完 (`complete_path`) | Activity（または短時間の `spawn_blocking`） | InputBox 内の補助操作。Tasks 履歴には不向き。遅延時のみ `Completing...` 表示 |
+| ローカルパスの `canonicalize` / `std::fs::metadata` フォールバック | `spawn_blocking` またはバックグラウンド化 | NFS 等で遅延し得る。ローカル操作の補助であり Task 履歴は不要 |
+| Terminal/Edit 開始の SSH 接続待ち | Preview 内プレースホルダ | Task 自体は既に Terminal class。起動待ちの可視化のみ |
+| 起動時の SSH 接続 | alternate screen 前の stderr メッセージ | TUI 起動前で TaskManager 管理外 |
+| Preview 読み込み・画像デコード/エンコード・ハイライト | 既存 Preview worker + Loading | モーダル/ペイン固有の非同期処理として既に適切 |
+| ファイル情報ポップアップの metadata 取得 | 既存 async + ポップアップ Loading | モーダル固有。Task 履歴不要 |
+| ActionRunner のコマンド文字列生成 | 同期のまま（必要なら worker 内へ） | CPU のみで通常軽微。大量選択時も Task 履歴には不向き |
+| SSH 監視ヘルパー | 背景サービス | ユーザー操作タスクではなく接続監視。失敗は通知 |
+
+### 4.4 Terminal 起動プレースホルダ
+
+- `TerminalSession` に `started_at: Instant` を追加。
+- Terminal 描画時、`active_terminal` のセッションの `version() == 0` かつ
+  `started_at.elapsed() >= STARTING_PLACEHOLDER_DELAY (150ms)` の間は、
+  画面内容の代わりに中央へ `⠋ Starting terminal...`（SSHなら `Connecting...` を含む）を表示。
+- 出力が1バイトでも来れば通常の Terminal 描画へ切り替え、既存の
+  Edit タイトル/デタッチ/Esc 転送はそのまま。
+- `TerminalSession` の起動自体（ローカル PTY の spawn）は軽量なので同期のまま。
+  SSH 認証・リモートシェル起動待ちがこのプレースホルダの対象。
+
+## 5. テスト計画
+
+### 5.1 Activity / StatusBar
+
+- 遅延するモック `StorageBackend` を使い、Directory Loader 開始直後に:
+  - 呼び出しが即 return し、`activity` が設定される。
+  - StatusBar にスピナー + `Loading <target path>`、一覧タイトルに `[Loading...]` が出る。
+  - スピナーが tick で変化し、ローディング中も quit/Help 等の入力が処理できる。
+- 通知 > Activity > Task 進捗 > 選択情報の優先順位。通知消去後に Activity 表示が復帰。
+- 狭い端末（例: 40x12 / 20x5）でラベルが短縮され、ヒント領域や `popup_bounds` を壊さない。
+
+### 5.2 ディレクトリローダー
+
+- Navigate 成功: `current_dir` 更新、hidden/dotdot/current 処理、ソート、選択、
+  `update_preview` 呼び出し、activity 解除。
+- Refresh 成功: 選択中パス保持、消えた場合のクランプ、activity 解除。
+- 失敗: 旧ディレクトリ・旧一覧・選択を維持し、Error 通知。activity 解除、`R` で再試行可。
+- 古い request_id の結果が後から届いても無視されること。
+- ローディング中の移動/削除キーが抑止され、`Esc` でキャンセルできること
+  （キャンセル後に遅延結果が届いても適用されない）。
+- watcher の `FileChanged` が複数来ても、非同期 Refresh が1回にまとまること。
+- Explorer/ Search 位置ジャンプ / Tasks 復帰 / Duplicates Esc / `R` Refresh の各経路。
+
+### 5.3 削除・スマートマーク・接続・ターミナル
+
+- `TaskKind::DeleteFiles`:
+  - `x` 実行で Task が即登録され、UI がブロックせず進捗が StatusBar / Tasks Details に
+    表示されること。
+  - `backend.delete_file` が使用され、シェル `rm` に依存しないこと。
+  - 全成功・部分失敗・全失敗・キャンセルで結果が正しく適用され、成功削除パスが
+    marks / duplicates から除去され、失敗・未処理パスは残ること。
+  - 部分失敗 Task が FAILED + Error 通知 + 詳細（失敗パス/エラー）になり、
+    Tasks の `x/c` / `Ctrl+C` でキャンセルできること。キャンセル時の部分結果も反映。
+  - 同一パスへの重複実行抑止と完了後の非同期 Refresh。
+- `TaskKind::SmartMark`:
+  - `N`/`O` で Task が即登録され、metadata 取得の進捗が表示されること。
+  - 完了時に `marked_paths` が更新され、失敗/キャンセル時は変更されないこと。
+  - metadata 失敗の TaskFailure 詳細、Tasks からのキャンセル、重複実行抑止。
+- `Go to Path` の SSH 接続中に `Connecting` 表示、成功後の backend 差し替えと
+  ディレクトリロード、失敗時の旧状態維持。
+- Terminal/Edit 起動直後は一定時間後に `Starting terminal...` が表示され、
+  最初の出力で消えること。既存の Terminal 入力/デタッチに回帰がないこと。
+- パス補完が UI をブロックしないこと（spawn_blocking 化した場合）。
+
+### 5.4 回帰
+
+- Preview/FileInfo の既存 Loading、Task 進捗、各モーダルの排他入力と
+  狭い画面クランプ、SSH リモート機能の既存テストを維持する。
+
+## 6. 実装順序
+
+1. `ActivityState` / StatusBar 表示 / スピナー tick / 一覧タイトル表示の共通基盤 + テスト
+2. Directory Loader（`DirectoryLoaded` イベント、Navigate/Refresh、Esc キャンセル、
+   watcher 非同期化、全ナビゲーション経路の置換）+ テスト
+3. `TaskKind::DeleteFiles` / `TaskKind::SmartMark` の TaskManager 統合
+   （進捗・部分結果/マーク結果・キャンセル・クリーンアップ）+ テスト
+4. Terminal 起動プレースホルダ + テスト
+5. ローカル→SSH 接続 Activity / 起動時 stderr メッセージ、パス補完の spawn_blocking 化
+6. Guide / README / GEMINI 更新、狭い画面・回帰テスト・手動確認
+
+## 7. 対象外 / 将来
+
+- バックエンドへの中止要求の即時中断保証（SFTP/rclone/OneDrive の進行中呼び出しは
+  結果破棄が基本。真の中断は各バックエンド/トランスポート側の対応が必要）
+- ネットワーク転送バイト数や転送速度の表示
+- ディレクトリ一覧の段階的ストリーミング表示（全件取得後に反映する現方式を維持）
+- 全画面のスプラッシュ/モーダルローディング（既存 UI の一貫性を優先）
+- Activity 履歴の永続化・タスク履歴への統合（Tasks と Activity は別概念として維持）
