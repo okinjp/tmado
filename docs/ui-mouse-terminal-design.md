@@ -240,7 +240,7 @@ struct TerminalInfo {
 |---|---|---|
 | `Files` | ファイル一覧・一覧系ビューの操作 | 現在の `view_mode` に応じた操作説明を表示する。Explorer（移動/開く/マーク/検索/重複探索/アクション/パス移動/ソート/タスク/ガイド）、Duplicates（Groups/Paths選択、マーク、スマートマーク、削除）、Search（結果移動/ジャンプ/Previewフォーカス）、Tasks（履歴移動/キャンセル/結果・ターミナルを開く）を吸収する |
 | `Preview/Edit` | Previewペインの閲覧/編集操作 | 現在の `PreviewPaneMode` とプレビュー内容に応じて切り替える。Preview画像（ズーム/パン/前後画像/スライドショー/背景/スケール）、Previewテキスト（スクロール/編集）、ディレクトリ/アーカイブ/ローディング/エラー、Edit（ターミナル/エディタ: `Esc`送信、`Esc Esc`/`Ctrl+]`デタッチ、`Ctrl+A`等の転送、マウス転送、`Esc`でバナーを消さない注意）を吸収する |
-| `Information` | 端末・バージョン情報 | 端末環境、画像プロトコル/判定ソース、セルサイズ、画面サイズ、バックエンド、dd4xバージョン、取得済みTerminal version |
+| `Information` | 端末・バージョン情報 | 端末環境、画像プロトコル/判定ソース（一時切替UIを含む）、セルサイズ、画面サイズ、バックエンド、dd4xバージョン、取得済みTerminal version |
 
 - セクション切り替え操作:
   - キーボード: `Tab` / `Shift-Tab`、`Left` / `Right`、`1` / `2` / `3`
@@ -267,7 +267,9 @@ struct TerminalInfo {
  Multiplexer     : tmux (or -)
  Size            : 120 x 40
  Cell            : 10 x 20 px
- Image protocol  : Kitty (config)
+ Image protocol  : Kitty (temporary; detected: Halfblocks [config])
+                   [p] Next  [Shift-p] Prev  [Backspace] Reset
+                   [Halfblocks] [Sixel] [Kitty*] [iTerm2]
  Backend         : Local
  dd4x            : 0.1.0
  Terminal version: WezTerm 20240203-... (or -)
@@ -278,6 +280,71 @@ struct TerminalInfo {
 - `Terminal version` は起動時に取得できた場合のみ表示し、ヘルプを開いた際に
   追加の端末クエリは送らない。
 - 情報は簡潔に保ち、環境変数やパスの秘匿情報（トークン等）は出さない。
+
+### 5.3 情報セクションでの画像表示形式の一時切り替え
+
+Informationセクションから、画像プロトコルをセッション中だけ一時的に切り替えられるようにする。
+
+#### 状態
+
+```rust
+struct ImageProtocolState {
+    detected: ProtocolType, // 起動時に解決したプロトコル
+    detected_source: ProtocolSource,
+    current: ProtocolType,
+    temporary: bool,
+}
+```
+
+- `detected` は起動時の自動判定/設定値。`current` は現在使用中のプロトコル。
+- 一時切替はメモリ上のみで、設定ファイル（`dd4x.toml` 等）には書き込まない。
+- アプリ再起動時は `detected` に戻る。
+- `current != detected` の間は `temporary = true` とし、Informationに
+  `Kitty (temporary; detected: Halfblocks [config])` のように表示する。
+- 一時切替の対象は 4プロトコル: `Halfblocks` / `Sixel` / `Kitty` / `iTerm2`。
+  `Auto` は表示せず、Resetで `detected` に戻す。
+
+#### 操作
+
+- キーボード（Guide表示中かつ `Information` セクション時のみ有効）:
+  - `p`: 次のプロトコルへ循環（Halfblocks → Sixel → Kitty → iTerm2 → Halfblocks）
+  - `Shift-p`（大文字 `P`）: 前のプロトコルへ循環
+  - `Backspace`: `detected` に戻す（`current == detected` なら `temporary=false`）
+- マウス:
+  - プロトコル名チップ `[Halfblocks] [Sixel] [Kitty] [iTerm2]` を直接クリックして選択
+  - 現在選択中のチップは `*` または強調表示
+  - `[Reset]` 領域クリックでも `detected` に戻す
+  - チップ/Resetの `Rect` を `UiLayout` に保存し、外側クリックは消費して何もしない
+- 上記以外のキー/クリックは既存のGuide操作（セクション切替、スクロール、閉じる）を優先し、
+  Information内の操作と衝突させない。
+
+#### 切り替え実行時の処理
+
+- `App::set_preview_protocol(protocol)` 相当の共通関数を追加する:
+  1. `picker.set_protocol_type(protocol)` で `App` のPickerを更新
+  2. `PreviewService::set_picker(picker)` でエンコードworkerへ新しいPickerを反映
+  3. `preview_encoded_cache` をクリアし、`preview_image` / `preview_render_key` /
+     `preview_pending_key` を破棄
+  4. `preview_generation` を更新し、現在の画像がある場合は再エンコードを要求
+  5. 再エンコード完了までは既存のローディング/プレースホルダ表示を使い、
+     旧プロトコルのエスケープ列を誤って描画し続けない
+- デコード済み画像キャッシュ（`PreviewService` の画像LRU）はプロトコル非依存なので保持する。
+- Terminal/Edit表示中（画像Previewでない）に切り替えた場合は、次に画像を表示した時点から
+  新プロトコルを使う。Guide表示中は裏画面で画像描画を再開しない。
+- 対応していないプロトコルへの切替も許可する（端末互換性の確認用途を想定）が、
+  `(temporary; detected: ...)` 表示で一時的な上書きであることを明示する。
+- 切替時にエラー通知バナーは出さない。GuideのInformation表示のみ更新する。
+- 一時切替中も `preview_title()` にはプロトコル名を出さない（第4章の方針を維持）。
+
+#### テスト
+
+- `p` / `Shift-p` の循環順、`Backspace` とResetクリックで `detected` に戻ること
+- チップクリックで目的のプロトコルへ直接切り替わること
+- 切替後に `PreviewService` のエンコーダが新Pickerを使い、旧エンコードキャッシュが
+  描画されないこと
+- 現在画像がある状態で切替えた場合、再エンコード完了後に新プロトコルの表示になること
+- 設定ファイルが変更されないこと、再起動相当の再生成で `detected` に戻ること
+- Guide外（モーダル/Explorer等）では切替キーやチップクリックが反応しないこと
 
 ## 6. Terminalペインのマウス転送設計
 
@@ -349,11 +416,19 @@ struct TerminalInfo {
   - 初期状態は `Preview: <filename>`、編集開始で `Edit: <filename>`、
     デタッチ/終了で `Preview: <filename>` に戻る
   - タイトルに画像プロトコル名が含まれないこと
+- PreviewダブルクリックEdit:
+  - Filesフォーカスから1回目でPreviewフォーカスのみ、追加2クリックでEditへ入る
+    （実質トリプルクリック）
+  - 既にPreviewフォーカス時は2クリックでEditへ入り、3クリック目で再発動しない
+  - Previewペイン外・タイトル外・Edit/Terminal中・モーダル中では発動しない
+  - Search/DuplicatesのPreviewで見ているパスを正しく編集対象にする
 - TerminalInfo / Guide:
   - 起動時にプロトコル/ソース/フォントサイズ/バージョン情報が記録される
   - Guideの `Files` / `Preview/Edit` / `Information` が現在のビュー/モードに応じた
     説明を表示し、`Information` に端末情報・dd4xバージョンが表示される
   - セクション切り替え（`Tab`/矢印/数字/タブクリック）とスクロールが動作する
+  - Informationの画像プロトコル一時切替（p/Shift-p/Backspace/チップ/Reset）と
+    再エンコード・キャッシュ無効化が動作する
   - ヘルプを開いても新規の端末クエリが発生しない（取得関数を呼ばない構造）
 - Terminalマウス転送:
   - 子プロセスがマウス無効ならイベントを消費して何も送らない
@@ -377,10 +452,13 @@ struct TerminalInfo {
 2. 全ポップアップ（終了確認、Guide、ActionMenu、ActionForm、InputBox）のマウス対応と
    クリック突き抜け修正（外側クリックは消費して何もしない）
 3. Search / Tasks / Duplicates の画面別マウス対応
-4. Terminalペインのマウス転送（子プロセスのmouse mode/encoding追従）
-5. Preview / Edit モード表示（ファイル名付きタイトル）、画像プロトコルをタイトルから削除
-6. `TerminalInfo` 収集、Guideのセクション切り替えと `Terminal / Version` 表示
-7. 単体/UIテスト・E2E追加、README/GEMINI/ガイド更新、手動確認
+4. Terminalペインのマウス転送（子プロセスのmouse mode/encoding追従、Moved制御）
+5. Preview / Edit モード表示（ファイル名付きタイトル）、画像プロトコルをタイトルから削除、
+   PreviewダブルクリックEdit（ペイン単位ClickTracker/トリプルクリック条件）
+6. `TerminalInfo` 収集、Guideの3セクション切り替え、Informationの画像プロトコル一時切替
+7. `F5`/`R`リフレッシュ、通知レベル/TTL、Explorerソート/ヘッダークリック、
+   Duplicatesチェックボックス、ActionMenu/スクロール表示、StatusBar Guideリンク
+8. 単体/UIテスト・E2E追加、README/GEMINI/ガイド更新、手動確認
 
 ## 9. その他の改善提案
 
@@ -420,7 +498,8 @@ struct TerminalInfo {
 
 ### 優先度 低（将来）
 - Terminalペインのリサイズ境界をマウスドラッグで変更可能にする。
-- 画像プレビューのダブルクリックでFit/Actual切替、ドラッグでパン。
+- 画像プレビューのFit/Actual切替は、Edit用ダブルクリックと衝突しない別ジェスチャー/ボタンで検討する。
+- 画像プレビューのドラッグでパン。
 - 設定でマウスホイールのスクロール量・ダブルクリック間隔を調整可能にする。
 
 ## 10. 優先度中項目の詳細設計
@@ -764,14 +843,15 @@ struct MatrixCase {
 
 - QuitConfirm: `y`/Yesクリックで終了、`n`/Esc/Noクリックで維持、外側クリック無反応
 - Guide: `h`/Esc/qで閉じる、Tab/矢印/数字/タブクリックで `Files` / `Preview/Edit` / `Information` を切替、
-  ホイール/キーでスクロール、外側クリック無反応
+  ホイール/キーでスクロール、Informationの画像プロトコル一時切替、外側クリック無反応
 - ActionMenu: 矢印/ホイール/項目クリック、Enter/クリック実行、Esc/qで閉じる、
   外側クリック無反応＋背後選択不変
 - ActionForm: Tab/クリックでフィールド移動、Run/Cancel、Esc
 - InputBox: 文字入力/Enter/Esc、外側クリック無反応
 - Explorer: 矢印/クリック選択、Enter/ダブルクリックで開く、右クリックメニュー、
-  ヘッダークリックソート、ホイール
-- Preview: フォーカス、画像パン/テキストスクロール、Preview/Editタイトル
+  ヘッダークリックソート、`F5`/`R`リフレッシュ、ホイール
+- Preview: フォーカス、画像パン/テキストスクロール、Preview/Editタイトル、
+  PreviewモードでのダブルクリックEdit（Filesからのトリプルクリック条件含む）
 - Search/Tasks: 行選択、Enter/ダブルクリック、キャンセル、詳細スクロール
 - Duplicates: Groups/Paths選択、チェックボックスクリック、Previewフォーカス
 - Terminal: キー転送、Esc単発/二度押し、Ctrl+]、マウス転送（有効/無効）、
@@ -790,17 +870,20 @@ struct MatrixCase {
 
 #### キーとスコープ
 
-- 既定キー: **`F5`**。
+- 既定キー: **`F5`** と **`R`**（大文字R）の2系統。
+  - `F5`:  Functionキーが使える環境向けの主キー
+  - `R`:   ラップトップのFnキーやF5が端末/ウィンドウマネージャに奪われる環境向けの代替キー
+  - 小文字 `r` は既存の「最後の検索結果へジャンプ」を維持するため使用しない
 - 有効範囲:
   - Explorer / Duplicates / Search / Tasks のファイル一覧系画面
   - Previewフォーカス（現在のディレクトリ一覧と選択中プレビューを再取得）
   - Guide / ActionMenu / ActionForm / InputBox / Quit確認などのモーダル表示中は
     各モーダルが消費し、リフレッシュを実行しない
   - Terminal/Editフォーカス中は dd4x が奪わず子プロセスへ転送する
-    （`key_to_bytes` に `F5` = `ESC [ 1 5 ~` を追加）
+    （`key_to_bytes` に `F5` = `ESC [ 1 5 ~` を追加。`R` は通常の文字として転送）
 - ステータスバーのヒントに `[F5] Refresh` を追加する（既存のヒント幅が足りない場合は
   左側から省略し、`[h] Guide` と同様に優先度を決める）。
-- `R` などの文字キーは既存の単一文字ショートカットと衝突しやすいため今回は採用しない。
+- ステータスバーのヒントは `[F5/R] Refresh` とする。
 
 #### 動作
 
@@ -828,14 +911,35 @@ struct MatrixCase {
   保持される。
 - 選択中ファイルが削除されていた場合、クランプされた有効な選択になる。
 - Previewフォーカスで `F5` を押すとプレビューが再読込される。
-- Terminalフォーカスでは `F5` が子PTYへ転送され、dd4xのリフレッシュは走らない。
+- Terminalフォーカスでは `F5`/`R` が子PTYへ転送され、dd4xのリフレッシュは走らない。
+- `F5` と `R` が同じ最終状態（再一覧・選択保持・プレビュー更新）になる。
 - モーダル表示中は `F5` で背面がリフレッシュされない。
 - リモート相当のモックバックエンドで `list_directory` が1回だけ再呼び出しされる。
 
-## 11. PreviewペインダブルクリックでEditへ入る案の検討
+## 11. PreviewペインダブルクリックでEditへ入る設計
 
 Previewペインのダブルクリックでエディタ/ターミナル（Editモード）へ入る案について、
-利便性と事故リスクの両面から懸念を整理する。
+利便性と事故リスクの両面から整理し、**以下の仕様で標準ON**とする。
+
+### 確定仕様
+- 対象モード: `PreviewPaneMode::Preview` のみ（Edit/Terminal中は無効）
+- 対象領域: **Previewペインの内容領域とタイトル部のみ**
+  - Previewペイン外（Explorer、StatusBar、他ペイン）では発動しない
+  - 枠線外・別ペインからの誤判定を防ぐため、`UiLayout.preview` とタイトルRectで判定
+- 対象ファイル: 編集可能な通常ファイルのみ（`e` キーと同じ `can_edit_selected()` 判定）
+- モーダル表示中は排他入力レイヤーにより無効
+- ダブルクリックは設定で無効化可能にする場合も既定はON
+  （候補: `double_click_to_edit = true`）。設定なしでも標準動作はONとする
+- **Files状態からの誤操作防止（トリプルクリック相当）**:
+  - Filesフォーカス時のPreviewクリックは「フォーカス切替」だけを行い、
+    ダブルクリック判定をアームしない（タイムスタンプを記録しない）
+  - Previewにフォーカスが移った後の2回のクリックで初めてEditへ入る
+  - そのためFilesからは **1回目=Previewフォーカス、2〜3回目=Edit** の
+    実質トリプルクリックとなり、誤操作リスクを下げる
+  - 既にPreviewフォーカス時は通常のダブルクリック（2回）でEditへ入る
+- ダブルクリック成立後はクリック履歴をリセットし、3回目のクリックで再発動しない
+- 対象パスが変わった場合・Preview/Editモードが変わった場合・モーダル開閉時に履歴をリセット
+
 
 ### 期待される利点
 
@@ -899,18 +1003,23 @@ Previewペインのダブルクリックでエディタ/ターミナル（Edit�
 | C. 内容領域ダブルクリックを設定で有効化（既定OFF） | 低（既定） | 低 | 中 |
 | D. ダブルクリックは入れず `e` とクリック可能な `[Edit]` のみ | 最低 | 中 | 小 |
 
-### 推奨案
+### 実装上の必須事項
 
-- **共通基盤は実装する**: `ClickTracker` のペイン分離、`open_in_editor_for_path`、
-  Edit遷移可能判定、モーダル/Editor中無効化。
-- **既定のジェスチャーは B を推奨**: Previewタイトル（`Preview: filename`）または
-  明示的な `[Edit]` ラベル領域のクリック/ダブルクリックでEditへ入る。
-  - 誤操作リスクが低く、タイトルが既にモード/ファイル名を表示しているため
-    クリック対象として自然。
-  - 画像のFit切替や将来のテキスト選択とジェスチャーが衝突しない。
-- 内容領域のダブルクリックを許す場合は **C（設定で既定OFF）** とし、
-  `[preview] double_click_to_edit` のような設定で有効化する。
-- A（内容領域で常時有効）は誤操作・将来ジェスチャー競合の観点から非推奨。
+- `ClickTracker` をペイン単位で分離し、Preview内容/タイトル領域・Explorer・ポップアップで
+  クリック履歴を共有しない
+- Filesフォーカス時のPreview初回クリックはフォーカス切替専用とし、Edit判定をアームしない
+- `open_in_editor_for_path(path)` を追加し、Previewが表示しているパスを明示的に開く
+- Edit対象判定は既存 `e` と共通の `can_edit_selected()` / パス検証を使う
+- Edit/Terminal中・モーダル中は二重クリック判定より前に排他レイヤーで消費する
+- 将来の画像Fit/Actual切替ジェスチャーはダブルクリックと衝突するため、
+  別操作（ボタンや別クリック等）にする
+- リモート等でエディタ起動に失敗した場合はError通知し、Editモードへ遷移しない
+
+### 実装方式
+
+- Previewペイン内容＋タイトルを対象にしたダブルクリック（標準ON）
+- 設定で無効化できるようにする場合のキー名は `[preview] double_click_to_edit`（既定 true）候補
+- 誤操作リスクはFilesからの実質トリプルクリックとPreviewモード限定で低減する
 
 ## 12. 未決事項
 
@@ -919,20 +1028,23 @@ Previewペインのダブルクリックでエディタ/ターミナル（Edit�
 - ファイル名省略: basenameを中央省略し、拡張子とズーム率を残す（`unicode-width` 使用）
 - Guide: `Files` / `Preview/Edit` / `Information` の3セクション。
   `Tab`/`Shift-Tab`/`Left`/`Right`/`1`/`2`/`3`/タブクリック、初期表示はフォーカス依存
+- GuideのInformationに画像表示形式の一時切替を追加（`p`/`Shift-p`/`Backspace`/チップクリック/
+  Reset、セッション限定、検出プロトコルへ戻せる）
 - Terminalマウス: `Sgr` / `Default` / `Utf8` を実装。Default範囲外は送らず消費
 - Moved: `AnyMotion` 時のみ転送。無視イベントで再描画しない。外側 `?1003h` も動的制御
 - 通知: Error永久、Warning6秒、Success/Info4秒。Error/Warning表示中の下位通知は破棄、
   Esc/Ctrl+]で全消去
 - スクロールバー: オーバーフロー時のみ1列、タイトルに範囲表示。
   ActionMenu最大12件（端末高さでさらにクランプ）
-- Explorerソート: `n/z/D` も同一列再指定でトグルし、ソートのみ実行（再取得は `F5`）
-- リフレッシュショートカット: `F5`（Terminalフォーカス中は子へ転送）
+- Explorerソート: `n/z/D` も同一列再指定でトグルし、ソートのみ実行（再取得は `F5`/`R`）
+- リフレッシュショートカット: `F5` と大文字 `R`（Terminalフォーカス中は子へ転送、`r` は未変更）
+- PreviewダブルクリックEdit: Previewモード限定、Previewペイン内容＋タイトル部のみ、
+  標準ON。Filesフォーカス時はフォーカス切替クリックをアームせず、実質トリプルクリックで
+  誤操作を防止（第11章）
 
 残る未決事項:
 
-- Preview内容領域のダブルクリックでEditへ入れるか、タイトル/`[Edit]`ラベルのみとするか、
-  または設定で既定OFFにするか（第11章の B/C 推奨案を参照）。
-- 内容領域ダブルクリックを有効化する場合の設定キー名・既定値（例:
-  `[preview] double_click_to_edit = false`）。
-- `F5` が端末/ラップトップ設定で奪われる環境向けに、設定可能なリフレッシュキー・
-  代替エイリアスを用意するか（`R` 等）。
+- 一時切替で対応端末でないプロトコルを選んだ場合の警告表示方法
+  （Information内の注記のみか、切替時の一時的なInfo通知も出すか）。
+- 設定でダブルクリックEditを無効化する場合のキー名と既定値
+  （`[preview] double_click_to_edit = true` 候補）。
