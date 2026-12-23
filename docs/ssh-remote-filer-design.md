@@ -96,6 +96,7 @@ dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
 - `--ssh <destination>` は `[user@]host[:port]` を受け付ける。
   OpenSSH のオプション注入を避けるため、`-` で始まる値は拒否する。
 - `--ssh` と `--onedrive-auth` は同時指定不可。
+- SSH の追加オプションは `--ssh-option` / `--ssh-arg` で渡せる（§3.2）。
 - SSH URI のパス部分は POSIX の絶対パス。省略時はリモートホーム（接続時の
   SFTP `realpath(".")` で解決）。
 - `--path` / 位置引数は、`--ssh` との併用時はリモート側のパスとして扱う。
@@ -104,7 +105,73 @@ dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
 - SSH URI のパスはパーセントエンコードをデコードして扱う（空白・日本語パス対応）。
   ただし `/` の区切りはデコード後もパス区切りとして扱う。
 
-### 3.2 設定
+### 3.2 SSH オプション引数
+
+`~/.ssh/config` で表現しきれない接続オプションや、起動ごとに変えたい
+`ProxyJump` / `IdentityFile` 等を CLI から渡せるようにする。
+
+```bash
+dd4x --ssh server --ssh-option ProxyJump=bastion \
+  --ssh-option IdentityFile=~/.ssh/id_ed25519 --path /srv
+
+dd4x ssh://server/srv --ssh-option ConnectTimeout=5 --ssh-arg -4
+
+dd4x --ssh server --ssh-option "ProxyCommand=ssh bastion nc %h %p"
+```
+
+#### CLI 引数
+
+| 引数 | 繰り返し | 内容 |
+|---|---|---|
+| `--ssh-option <KEY=VALUE>` | 可 | OpenSSH の `-o KEY=VALUE` として1引数で渡す。`KEY` は英字のみ、値は空可（`NUL`/改行は拒否） |
+| `--ssh-arg <ARG>` | 可 | `ssh` に渡す追加の生引数1トークン。`-` で始まる値のみ許可し、`--ssh-arg=-4` のようにハイフン値を許可する。`-i/path`・`-F/path`・`-Jhost` など attached 形式や `-4`/`-v` 等のフラグ用 |
+| `--ssh-config <PATH>` | 不可 | 便宜引数。`-F <PATH>` を追加する（`--ssh-arg -F<PATH>` と同等。ローカルパスのみ） |
+| `--ssh-identity <PATH>` | 不可 | 便宜引数。`-i <PATH>` を追加する（`--ssh-option IdentityFile=<PATH>` と同等。ローカルパスを展開） |
+| `--ssh-jump <DEST>` | 不可 | 便宜引数。`-J <DEST>` を追加する（`--ssh-option ProxyJump=<DEST>` と同等） |
+
+- `--ssh-option` は設定ファイルの `ssh_config` の `-o` と同じ記法で、値をシェル解釈
+  しない。`KEY=VALUE` 形式のみ受け付け、`KEY` に `-` や空白を許さない。
+- `--ssh-arg` は「1回の指定 = `ssh` の argv 1要素」とし、文字列を空白分割しない。
+  値が `-` で始まらない場合は destination がずれるため拒否する。
+  値を分けて渡す必要があるオプション（`-i path` 等）は attached 形式
+  （`-i/path`）や `--ssh-option IdentityFile=path` を使う。
+- これらの引数は `--ssh` または `ssh://` の指定時のみ有効。ローカルモードで
+  指定された場合はエラーにする。
+- URI / destination の `user@host:port` と `--ssh-option User=...` / `Port=...` が
+  競合する場合は、明示された destination（URI/`--ssh`）を優先する。
+- すべての SSH サブプロセス（事前確認、SFTP プール、監視ヘルパー、端末/エディタ/
+  アクション）に同じ解決済みオプションを適用する。
+
+#### 設定ファイル
+
+```toml
+[storage.ssh]
+# `--ssh-option` と同じ `KEY=VALUE` 形式。CLI 指定が設定より優先。
+options = [
+  "ProxyJump=bastion",
+  "IdentitiesOnly=yes",
+]
+```
+
+#### オプション順序と既定値
+
+OpenSSH の `-o` は「最初に得られた値が優先」されるため、次の順で `ssh` に渡す。
+
+1. CLI の `--ssh-identity` / `--ssh-jump` / `--ssh-config` / `--ssh-option` /
+   `--ssh-arg`（指定順。CLI は設定を上書き）
+2. 設定ファイル `[storage.ssh].options`
+3. dd4x の安全既定値（`BatchMode=yes`, `ConnectTimeout=<connect_timeout_ms>`,
+   `ServerAliveInterval=<keepalive_interval_sec>`,
+   `ServerAliveCountMax=<keepalive_count_max>`）
+
+これにより、ユーザーが同じキーを明示した場合はその値を優先しつつ、
+未指定時は TUI 内で認証プロンプトを出さない既定値が効く。
+ただし `BatchMode=no` や `ProxyCommand` を明示した場合はユーザー責任で、
+TUI 内での対話プロンプトや任意コマンド実行が起こり得る旨を Help/README に記載する。
+`ssh` の destination は常に最後の位置引数として固定し、`--ssh-arg` に
+destination を追加できないよう検証する。
+
+### 3.3 設定
 
 `~/.ssh/config` を主な接続設定とし、dd4x 固有の挙動だけを `[storage.ssh]` に置く。
 
@@ -114,8 +181,12 @@ dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
 default_path = "."
 # 接続・応答のタイムアウト
 connect_timeout_ms = 10000
+keepalive_interval_sec = 15
+keepalive_count_max = 3
 # SFTP セッション数（一覧と転送を分離）
 pool_size = 2
+# `--ssh-option` と同じ Key=Value 形式（任意）
+options = ["ProxyJump=bastion", "IdentitiesOnly=yes"]
 # 画像プレビューでダウンロードを許可する最大バイト数（0で無制限）
 max_preview_download_bytes = 33554432
 # リモートシェル/エディタ（未設定時はリモートの $SHELL / $EDITOR）
@@ -232,8 +303,10 @@ fn open_location(spec: &LocationSpec, config: &Config) -> Result<OpenedLocation>
 ### 5.2 接続・エラー処理
 
 - 起動（URI / `--ssh`）時に SFTP セッションを確立し、`realpath(".")` でホームを取得。
+  すべての SFTP/監視/対話サブプロセスは §3.2 の解決済み SSH オプションを共有する。
 - 接続失敗、SFTP サブシステムなし、ホスト鍵/認証失敗は分かりやすいメッセージで
   起動前に報告する（alternate screen に入る前の事前確認を含む）。
+  事前確認も同じオプション（`--ssh-option`/`--ssh-arg`）で実行する。
 - 操作中の切断:
   - 表示中はステータス通知で「SSH connection lost; press R to reconnect」等を出す。
   - 冪等操作は 1 回だけ再接続して再試行。
@@ -286,9 +359,11 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
 
 - POSIX シェル用のクォート関数 `shell_quote` を導入し、パス・引数を
   単一引用符で安全にエスケープする（`'` は `'\''`）。
-- `ssh` 起動引数:
-  - ファイル操作: `ssh -T -o BatchMode=yes -o ConnectTimeout=<n> ... -s <dest> sftp`
-  - 端末/エディタ/アクション: `ssh -tt -o BatchMode=yes ... <dest> -- <remote shell>`
+- `ssh` 起動引数（`<resolved ssh options>` は §3.2 の解決済みオプション列）:
+  - ファイル操作: `ssh -T <resolved ssh options> -s <dest> sftp`
+  - 端末/エディタ/アクション: `ssh -tt <resolved ssh options> <dest> -- <remote shell>`
+  - 監視ヘルパー: `ssh -T <resolved ssh options> <dest> -- sh -s -- '<watch_dir>'`
+  - 事前確認: `ssh -T <resolved ssh options> <dest> -- true`
 - ローカル PTY の `cwd` にはリモートパスを設定しない。
   ローカルの安全なカレントディレクトリ（クライアントのホーム等）で `ssh` を起動し、
   リモート側で `cd -- '<remote_cwd>' && ...` を実行する。
@@ -419,6 +494,13 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
   - `user@host`, `host:port`, `user@host:port`, IPv6/エイリアス、`~`、空白/日本語パス。
   - `-` 始まりの接続先拒否、`--ssh` と `--onedrive-auth` の排他。
   - 同一ホストの `ssh://` 再指定、別ホスト/ローカルパスの拒否（SSH モード）。
+- SSH オプション引数:
+  - `--ssh-option KEY=VALUE` の複数指定・`--ssh-arg` の attached/フラグ・
+    `--ssh-config`/`--ssh-identity`/`--ssh-jump` の展開と検証（`--` 始まり以外の
+    `--ssh-arg`、不正キー、NUL/改行、非 SSH モード指定の拒否）。
+  - CLI → 設定 → 既定値の順序で `ssh` コマンド列へ反映され、
+    全サブプロセス（SFTP/事前確認/端末/監視）で同一オプションが使われること。
+  - destination の `user@host:port` と `User`/`Port` オプションの優先順位。
 - Location 解決:
   - SSH 相対/絶対パスが `std::fs` を呼ばずバックエンドへ渡ること。
   - ローカル/OneDrive/rclone の既存 `navigate_to` 回帰。
