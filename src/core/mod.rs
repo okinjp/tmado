@@ -10,6 +10,7 @@ pub mod search;
 pub mod action;
 pub mod archive;
 pub mod file_info;
+pub mod paths;
 
 use async_trait::async_trait;
 use std::path::PathBuf;

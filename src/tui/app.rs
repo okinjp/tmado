@@ -334,7 +334,8 @@ struct OpenedLocation {
 fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocation> {
     let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str.starts_with("od://") {
         let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
-        let token_path = crate::core::onedrive::default_token_path();
+        let token_path = crate::core::onedrive::default_token_path()
+            .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
         let token_data = if token_path.exists() {
             crate::core::onedrive::load_token(&token_path)?
         } else {
@@ -533,12 +534,12 @@ fn captured_output_detail(command: &str, captured: &CapturedCommand) -> Option<S
 impl App {
     #[allow(dead_code)]
     pub async fn new(path: PathBuf, db_path: PathBuf, config_path: Option<PathBuf>, skip_confirm: bool) -> Result<Self> {
-        Self::new_with_options(path, db_path, config_path, skip_confirm, SshCliOptions::default()).await
+        Self::new_with_options(path, Some(db_path), config_path, skip_confirm, SshCliOptions::default()).await
     }
 
     pub async fn new_with_options(
         path: PathBuf,
-        db_path: PathBuf,
+        db_path: Option<PathBuf>,
         config_path: Option<PathBuf>,
         skip_confirm: bool,
         ssh_cli: SshCliOptions,
@@ -546,6 +547,17 @@ impl App {
         log::debug!("App::new called with path: {:?}", path);
         let path_str = path.to_string_lossy().to_string();
         let config = Config::load(config_path);
+        let cache_limits = crate::core::cache::CacheLimits {
+            max_entries: config.cache.max_entries,
+            max_age_days: config.cache.max_age_days,
+        };
+        let cache = match db_path {
+            Some(db_path) => crate::core::cache::Cache::open_or_disabled(&db_path, cache_limits),
+            None => {
+                log::warn!("No cache directory available; continuing without persistent cache");
+                crate::core::cache::Cache::disabled()
+            }
+        };
         let opened = open_start_location(&path_str, &config, &ssh_cli).await?;
         let backend = opened.backend;
         let start_path = opened.start_path;
@@ -553,7 +565,6 @@ impl App {
         let ssh_connection = opened.ssh_connection;
         let ssh_home = opened.ssh_home;
 
-        let cache = crate::core::cache::Cache::new(&db_path)?;
         let mut final_config = config;
         if skip_confirm { final_config.confirm_quit = false; }
         let term_env = std::env::var("TERM").ok();
@@ -844,7 +855,8 @@ impl App {
 
         let (new_backend, new_dir): (Option<Arc<dyn StorageBackend>>, PathBuf) = if path_str.starts_with("od://") {
             let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
-            let token_path = crate::core::onedrive::default_token_path();
+            let token_path = crate::core::onedrive::default_token_path()
+                .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
             let token_data = if token_path.exists() {
                 crate::core::onedrive::load_token(&token_path)?
             } else {

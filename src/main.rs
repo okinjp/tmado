@@ -80,7 +80,8 @@ async fn main() -> anyhow::Result<()> {
             &config.storage.onedrive.redirect_uri,
         );
         let token = core::onedrive::auth::authenticate_device_flow(&auth_client).await?;
-        let token_path = core::onedrive::default_token_path();
+        let token_path = core::onedrive::default_token_path()
+            .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
         core::onedrive::save_token(&token_path, &token)?;
         println!("OneDrive authentication succeeded. Token saved to {}", token_path.display());
         return Ok(());

@@ -51,7 +51,7 @@ cargo run -- --onedrive-auth
 tmado --onedrive-auth
 ```
 
-`tmado.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `~/.cache/tmado/onedrive_token.json` に保存されます。
+`tmado.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` 権限で保存されます。
 
 ### SSH リモートファイラーモード
 
@@ -233,6 +233,10 @@ max_concurrent = 2
 max_terminals = 4
 history_limit = 100
 deduplicate = true
+
+[cache]
+max_entries = 100000
+max_age_days = 90
 ```
 
 ### プレビュー設定
@@ -272,6 +276,19 @@ deduplicate = true
 | `tasks.max_terminals` | `4` | ターミナル/エディタ/アクションの同時実行数上限 |
 | `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
 | `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
+
+### キャッシュと状態データ
+
+- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）の単一 SQLite DB に保存します。削除しても次回起動時に自動再生成されます。
+- キャッシュを開けない場合は警告を出し、永続キャッシュなしで起動・処理を継続します。
+- 起動時に期限切れ削除・上限超過分の LRU 削除・`VACUUM` を実行し、実行中は1024回書き込みごとに期限切れと件数上限を整理します。`last_used` はキャッシュヒット時にも更新されます。
+- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存します。
+- 公開前のため旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません。
+
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `cache.max_entries` | `100000` | キャッシュするハッシュ件数の上限。`0` で無制限 |
+| `cache.max_age_days` | `90` | 未使用のキャッシュを削除するまでの日数。`0` で期限なし |
 
 ### ステータスバー・通知・自動スクロール
 

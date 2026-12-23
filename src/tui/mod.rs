@@ -54,9 +54,11 @@ pub async fn run_tui(
     config_path: Option<PathBuf>,
     ssh_cli: SshCliOptions,
 ) -> Result<()> {
-    let db_path = crate::core::expand_path(&PathBuf::from("~/.cache/tmado/metadata.db"));
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let db_path = crate::core::paths::cache_db_path();
+    if let Some(path) = &db_path {
+        log::debug!("Using cache database {}", path.display());
+    } else {
+        log::warn!("Cannot determine cache directory; continuing without persistent cache");
     }
     if config_path.is_none() {
         let _ = crate::core::config::ensure_user_config_sample();
@@ -3974,7 +3976,7 @@ mod tests {
         };
         let err = App::new_with_options(
             dir.path().to_path_buf(),
-            db_dir.path().join("a.db"),
+            Some(db_dir.path().join("a.db")),
             None,
             false,
             cli,

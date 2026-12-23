@@ -99,6 +99,14 @@ history_limit = 100
 # Prevent starting the same duplicate/search scan while it is already active
 deduplicate = true
 
+[cache]
+# Persistent file-hash cache. Disposable; delete the file at any time.
+# Path: $XDG_CACHE_HOME/tmado/cache.db (default ~/.cache/tmado/cache.db)
+# Maximum cached entries (0 = unlimited)
+max_entries = 100000
+# Remove entries unused for this many days (0 = never expire)
+max_age_days = 90
+
 [ui]
 # Auto-scroll long status-bar directory paths and the selected filename in Files.
 marquee_enabled = true

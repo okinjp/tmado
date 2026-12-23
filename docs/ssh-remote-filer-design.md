@@ -377,7 +377,7 @@ fn open_location(spec: &LocationSpec, config: &Config) -> Result<OpenedLocation>
   - 例: `Cache::get_hash(scope, path, size, modified)`、内部キーは
     `scope_id + path`（Local は既存キーと互換）。
   - これによりローカル `/home/user/a` と SSH `/home/user/a`、別ホストの同一パスが
-    衝突しない。キャッシュ DB は既存 `~/.cache/tmado/metadata.db` を共用するが
+    衝突しない。キャッシュ DB は既存 `~/.cache/tmado/cache.db` を共用するが
     スコープで分離する。
 
 ## 7. 編集・ターミナル・アクション（リモート実行）

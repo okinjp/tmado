@@ -21,16 +21,35 @@ pub struct TokenData {
     pub expiry: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-pub fn default_token_path() -> PathBuf {
-    crate::core::expand_path(&PathBuf::from("~/.cache/tmado/onedrive_token.json"))
+pub fn default_token_path() -> Option<PathBuf> {
+    crate::core::paths::token_path()
 }
 
 pub fn save_token(path: &std::path::Path, token: &TokenData) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_string_pretty(token)?;
-    std::fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(content.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{}\n", content))?;
+    }
     Ok(())
 }
 
@@ -811,6 +830,27 @@ mod tests {
         assert_eq!(loaded.access_token, "access");
         assert_eq!(loaded.refresh_token.as_deref(), Some("refresh"));
         assert!(loaded.expiry.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_token_sets_owner_only_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state").join("token.json");
+        let token = TokenData {
+            access_token: "access".to_string(),
+            refresh_token: None,
+            expiry: None,
+        };
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, b"{}")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        save_token(&path, &token)?;
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(load_token(&path)?.access_token, "access");
         Ok(())
     }
     #[tokio::test]

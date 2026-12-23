@@ -60,8 +60,32 @@ pub struct Config {
     #[serde(default)]
     pub input: InputConfig,
     #[serde(default)]
+    pub cache: CacheConfig,
+    #[serde(default)]
     pub ui: UiConfig,
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CacheConfig {
+    /// Maximum number of cached file hashes. 0 disables the entry cap.
+    #[serde(default = "default_cache_max_entries")]
+    pub max_entries: usize,
+    /// Delete cache entries unused for this many days. 0 disables expiry.
+    #[serde(default = "default_cache_max_age_days")]
+    pub max_age_days: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: default_cache_max_entries(),
+            max_age_days: default_cache_max_age_days(),
+        }
+    }
+}
+
+fn default_cache_max_entries() -> usize { 100_000 }
+fn default_cache_max_age_days() -> u64 { 90 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PreviewConfig {
@@ -592,6 +616,7 @@ impl Default for Config {
             extra_actions: Vec::new(),
             tasks: TaskConfig::default(),
             input: InputConfig::default(),
+            cache: CacheConfig::default(),
             ui: UiConfig::default(),
         }
     }
@@ -903,6 +928,23 @@ mod tests {
         assert_eq!(remote.delay_ms, 500);
         assert_eq!(remote.prefetch_neighbors, 1);
         assert_eq!(remote.max_pixels, 16_777_216);
+    }
+
+    #[test]
+    fn test_cache_config_defaults_and_override() {
+        let config = Config::default();
+        assert_eq!(config.cache.max_entries, 100_000);
+        assert_eq!(config.cache.max_age_days, 90);
+        let parsed: Config = toml::from_str(
+            r#"
+            [cache]
+            max_entries = 500
+            max_age_days = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.cache.max_entries, 500);
+        assert_eq!(parsed.cache.max_age_days, 0);
     }
 
     #[test]

@@ -11,7 +11,8 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 - `src/main.rs`: CLI (`clap`) 引数解析（`--ssh`, `--ssh-option`, `--ssh-arg`, `--ssh-config`, `--ssh-identity`, `--ssh-jump` を含む）、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動（SSHモードでは起動しない）、TUI 起動。
 - `src/core/mod.rs`: `StorageBackend` trait（`BackendCapabilities` / `BackendKind` / `BackendOperationKind`、高レベル操作 `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`、`OperationContext` / `CopyOptions` / `MoveOptions`）、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
 - `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（ネイティブの再帰コピー/移動/削除、chmod/chown、自己・子孫コピー拒否）。
-- `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ。
+- `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ（単一 `cache.db`、起動時・定期の TTL/LRU 整理、障害時の無効化フォールバック）。
+- `src/core/paths.rs`: XDG キャッシュ/状態ディレクトリの解決（`cache.db`、OneDrive トークン）。
 - `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（mkdir / move / rename / copy monitor polling / recursive delete）、OAuth2 デバイスフロー、トークン保存/読み込み。
 - `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。
 - `src/core/ssh.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と再帰コピー/削除、SSHオプション解決・リモートコマンド組み立て・監視ヘルパー生成。
@@ -19,7 +20,7 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
 - `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、一括/個別コマンド生成）。
 - `src/core/archive.rs`: zip / tar / tar.gz の内容一覧（`StorageBackend::read_range` を使用）。
-- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
+- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、`CacheConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
 - `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
 - `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
 - `src/tui/app.rs`: `App` 状態、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
@@ -109,6 +110,10 @@ max_concurrent = 2   # 重複検索・キーワード検索・一括アクショ
 max_terminals = 4    # ターミナル/エディタ/アクションの同時実行数
 history_limit = 100  # 完了タスク履歴の保持数
 deduplicate = true   # 同一スキャンの実行中重複を抑止
+
+[cache]
+max_entries = 100000 # ハッシュキャッシュ件数上限（0で無制限）
+max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 ```
 
 ## ステータスバー・通知・ビュー遷移
@@ -236,8 +241,17 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 ## OneDrive 認証
 
 - CLI からデバイスフロー認証を実行できる: `tmado --onedrive-auth`。
-- トークンは `~/.cache/tmado/onedrive_token.json` に保存され、`od://` パスを開く際に読み込まれる。
+- トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存され、`od://` パスを開く際に読み込まれる。
 - 認証には `[storage.onedrive]` の `client_id` / `tenant_id` / `redirect_uri` 設定を使用する。
+
+## キャッシュ・状態データ
+
+- 実行時生成物はキャッシュと状態データに分離する。詳細は `docs/cache-storage-design.md`。
+- キャッシュ DB は `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）の単一 SQLite DB とし、将来のキャッシュも別 DB を増やさずテーブル追加する。`PRAGMA user_version` で管理し、不一致時は disposable 前提で再作成する。
+- `file_metadata` は `path`（scope 付きキー）/ `size` / `modified` / `hash` / `last_used` を持つ。ヒット時は `last_used` を更新し、`modified IS ?` で NULL も一致させる。
+- `[cache]` は `max_entries`（既定 100000、0で無制限）、`max_age_days`（既定 90、0で期限なし）。起動時に期限切れ→`(last_used, path)` 昇順の上限超過分を削除し、削除があれば `VACUUM`。実行中は書き込み1024回ごとに期限切れ・上限超過のみ削除する。
+- DB を開けない場合は警告を出して no-op キャッシュで継続し、実行中の読み書き・整理エラーでも一度警告してセッション内はキャッシュを無効化する。重複検出はキャッシュミス扱いで継続する。
+- 接続は `busy_timeout=2s`。旧 `~/.cache/tmado/metadata.db`、`./dd4x_cache.db`、旧 `~/.cache/tmado/onedrive_token.json` は移行・フォールバックしない。
 
 ## 既知の課題
 

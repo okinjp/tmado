@@ -49,6 +49,14 @@
 # history_limit = 100
 # deduplicate = true
 #
+# --- Cache ---
+# Persistent cache is disposable and can be deleted at any time.
+# Location: $XDG_CACHE_HOME/tmado/cache.db (default ~/.cache/tmado/cache.db)
+# [cache]
+# max_entries = 100000                 # 0 disables the entry cap
+# max_age_days = 90                    # 0 disables expiry
+
+# --- UI ---
 # [ui]
 # marquee_enabled = true
 # marquee_start_delay_ms = 1500
