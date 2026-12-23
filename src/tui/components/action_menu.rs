@@ -373,7 +373,7 @@ impl ActionMenuComponent {
                 Message::Consume
             }
             ContextMenuAction::TaskHistory => {
-                app.enter_tasks_view().await;
+                app.navigate_to_tasks().await;
                 Message::Consume
             }
             ContextMenuAction::ConfiguredAction(idx) => {

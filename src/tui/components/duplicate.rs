@@ -103,6 +103,7 @@ impl Component for DuplicateComponent {
                     KeyCode::Up => { app.move_selection(-1); let _ = app.update_preview().await; return Ok(Message::Consume); }
                     KeyCode::Down => { app.move_selection(1); let _ = app.update_preview().await; return Ok(Message::Consume); }
                     KeyCode::Char('h') | KeyCode::Char('?') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
+                    KeyCode::Char('t') => { app.navigate_to_tasks().await; return Ok(Message::Consume); }
                     KeyCode::Char('i') => {
                         if let Some(path) = app.current_preview_path() {
                             app.open_file_info_for_path(path);
@@ -115,14 +116,22 @@ impl Component for DuplicateComponent {
                     KeyCode::Char('N') => { let _ = app.mark_smart(true).await; return Ok(Message::Consume); }
                     KeyCode::Char('O') => { let _ = app.mark_smart(false).await; return Ok(Message::Consume); }
                     KeyCode::Char('x') => { if !app.marked_paths.is_empty() { let _ = app.delete_marked().await; } return Ok(Message::Consume); }
-                    
+                    KeyCode::Enter | KeyCode::Right => {
+                        if app.focus == Focus::DuplicatePaths {
+                            if let Some(path) = app.current_preview_path() {
+                                if let Err(e) = app.open_path_location(path).await {
+                                    return Ok(Message::Error(e.to_string()));
+                                }
+                            }
+                        }
+                        return Ok(Message::Consume);
+                    }
                     KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
-                    KeyCode::Esc => { 
+                    KeyCode::Esc => {
                         app.notify_clear();
-                        app.view_mode = ViewMode::Explorer; 
-                        app.focus = Focus::Explorer; 
-                        let _ = app.refresh().await; 
-                        return Ok(Message::Consume); 
+                        app.slideshow_active = false;
+                        let _ = app.navigate_back().await;
+                        return Ok(Message::Consume);
                     }
                     _ => {}
                 }

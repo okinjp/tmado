@@ -31,11 +31,49 @@ use crate::tui::preview_service::{
     PreviewImage, PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
 };
 use crate::tui::notifications::{NotificationCenter, NotificationLevel};
+use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::ui::{rect_contains, KeySpec, UiLayout};
 
 pub struct PreviewLoading {
     pub path: PathBuf,
     pub started_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectoryLoadMode {
+    Navigate,
+    Refresh,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingDirectoryLoad {
+    pub activity_id: u64,
+    pub target_path: PathBuf,
+    pub previous_dir: PathBuf,
+    pub mode: DirectoryLoadMode,
+    pub select_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityState {
+    pub id: u64,
+    pub label: String,
+    pub started_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewSnapshot {
+    pub view_mode: ViewMode,
+    pub focus: Focus,
+    pub current_dir: PathBuf,
+    pub table_selected: Option<usize>,
+    pub list_selected: Option<usize>,
+    pub path_selected: Option<usize>,
+    pub selected_task_id: Option<TaskId>,
+    pub search_results: Vec<PathBuf>,
+    pub duplicates: Vec<(String, Vec<PathBuf>)>,
+    pub entries: Vec<FileMetadata>,
+    pub slideshow_active: bool,
 }
 
 /// Avoid spending CPU/memory on prefetching unusually large image files; the
@@ -157,6 +195,13 @@ pub struct App {
     pub esc_timer: Option<std::time::Instant>,
     pub pending_action: Option<ActionConfig>,
     pub pending_refresh: bool,
+    pub status_dir_marquee: MarqueeState,
+    pub explorer_marquee: MarqueeState,
+    pub activity: Option<ActivityState>,
+    pub activity_id: u64,
+    pub pending_directory_load: Option<PendingDirectoryLoad>,
+    pub view_history: Vec<ViewSnapshot>,
+    pub terminal_origin: Option<ViewSnapshot>,
     pub file_info: Option<crate::tui::components::file_info::FileInfoState>,
     pub file_info_request_id: u64,
     pub action_elevated_now: bool,
@@ -659,6 +704,13 @@ impl App {
             esc_timer: None,
             pending_action: None,
             pending_refresh: false,
+            status_dir_marquee: MarqueeState::new(),
+            explorer_marquee: MarqueeState::new(),
+            activity: None,
+            activity_id: 0,
+            pending_directory_load: None,
+            view_history: Vec::new(),
+            terminal_origin: None,
             file_info: None,
             file_info_request_id: 0,
             action_elevated_now: false,
@@ -1042,6 +1094,77 @@ impl App {
         self.notifications.dismiss_all();
     }
 
+    pub fn compact_current_dir(&self) -> String {
+        let home = if let Some(home) = &self.ssh_home {
+            Some(home.clone())
+        } else if self.ssh_connection.is_none() {
+            std::env::var("HOME").ok().map(PathBuf::from)
+        } else {
+            None
+        };
+        if let Some(home) = home {
+            if self.current_dir == home {
+                return "~".to_string();
+            }
+            if let Ok(rest) = self.current_dir.strip_prefix(&home) {
+                let rest = rest.to_string_lossy();
+                if rest.is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{}", rest);
+            }
+        }
+        let raw = self.current_dir.to_string_lossy().to_string();
+        if raw.is_empty() {
+            ".".to_string()
+        } else {
+            raw
+        }
+    }
+
+    pub fn marquee_config(&self) -> MarqueeConfig {
+        MarqueeConfig::from_ui(&self.config.ui)
+    }
+
+    pub fn marquee_animation_active(&self) -> bool {
+        let config = self.marquee_config();
+        if !config.enabled || self.marquee_modal_open() {
+            return false;
+        }
+        let status_active = self.status_dir_marquee.is_animating();
+        let explorer_active = self.view_mode == ViewMode::Explorer
+            && self.focus != Focus::Terminal
+            && self.explorer_marquee.is_animating();
+        status_active || explorer_active
+    }
+
+    fn marquee_modal_open(&self) -> bool {
+        self.waiting_to_quit
+            || self.show_guide_overlay
+            || self.file_info.is_some()
+            || self.action_menu_open
+            || self.input_mode != InputMode::Normal
+    }
+
+    pub fn next_marquee_delay(&self, now: Instant) -> Option<Duration> {
+        let config = self.marquee_config();
+        if !config.enabled || self.marquee_modal_open() {
+            return None;
+        }
+        let status = self.status_dir_marquee.next_deadline(now, &config);
+        let explorer = if self.view_mode == ViewMode::Explorer && self.focus != Focus::Terminal {
+            self.explorer_marquee.next_deadline(now, &config)
+        } else {
+            None
+        };
+        match (status, explorer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn set_image_protocol(&mut self, protocol: ProtocolType) {
         let Some(picker) = self.picker.as_mut() else { return; };
         if picker.protocol_type() == protocol
@@ -1269,6 +1392,13 @@ impl App {
             (None, None) => None,
         };
 
+        let marquee_delay = self.next_marquee_delay(Instant::now());
+        let loading_delay = match (loading_delay, marquee_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if self.task_manager.running_count() > 0
             || self.task_manager.queued_count() > 0
             || self.active_terminal.is_some()
@@ -1520,6 +1650,303 @@ impl App {
         result
     }
 
+    fn prepare_directory_entries(
+        &self,
+        dir: &Path,
+        mut entries: Vec<FileMetadata>,
+    ) -> Vec<FileMetadata> {
+        if !self.config.show_hidden {
+            entries.retain(|e| {
+                e.path
+                    .file_name()
+                    .map(|name| !name.to_string_lossy().starts_with('.'))
+                    .unwrap_or(true)
+            });
+        }
+        let mut extra = Vec::new();
+        if self.config.show_dotdot {
+            if let Some(parent) = dir.parent() {
+                extra.push(FileMetadata {
+                    path: parent.to_path_buf(),
+                    size: 0,
+                    is_dir: true,
+                    is_symlink: false,
+                    modified: None,
+                    hash: None,
+                });
+            }
+        }
+        if self.config.show_current {
+            extra.push(FileMetadata {
+                path: dir.to_path_buf(),
+                size: 0,
+                is_dir: true,
+                is_symlink: false,
+                modified: None,
+                hash: None,
+            });
+        }
+        for (i, e) in extra.into_iter().enumerate() {
+            entries.insert(i, e);
+        }
+        entries
+    }
+
+    fn apply_directory_entries(
+        &mut self,
+        dir: PathBuf,
+        mode: DirectoryLoadMode,
+        raw_entries: Vec<FileMetadata>,
+        select_path: Option<PathBuf>,
+    ) {
+        let old_selection = self.table_state.selected();
+        let selected_path = if mode == DirectoryLoadMode::Refresh {
+            self.table_state
+                .selected()
+                .and_then(|i| self.entries.get(i))
+                .map(|e| e.path.clone())
+        } else {
+            None
+        };
+        let entries = self.prepare_directory_entries(&dir, raw_entries);
+        self.current_dir = dir;
+        self.entries = entries;
+        self.sort_entries();
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+        let mut default_idx = 0;
+        if self.config.show_dotdot && self.current_dir.parent().is_some() {
+            default_idx += 1;
+        }
+        if self.config.show_current {
+            default_idx += 1;
+        }
+        if let Some(path) = select_path {
+            if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+                self.table_state.select(Some(idx));
+                return;
+            }
+        }
+        if let Some(path) = selected_path {
+            if let Some(new_idx) = self.entries.iter().position(|e| e.path == path) {
+                self.table_state.select(Some(new_idx));
+                return;
+            }
+        }
+        if mode == DirectoryLoadMode::Refresh {
+            if let Some(old_idx) = old_selection {
+                if !self.entries.is_empty() {
+                    self.table_state
+                        .select(Some(old_idx.min(self.entries.len().saturating_sub(1))));
+                    return;
+                }
+            }
+        }
+        self.table_state
+            .select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
+    }
+
+    pub async fn begin_directory_load(
+        &mut self,
+        target: PathBuf,
+        mode: DirectoryLoadMode,
+        select_path: Option<PathBuf>,
+    ) -> Result<()> {
+        let previous_dir = self.current_dir.clone();
+        self.begin_directory_load_from(target, mode, select_path, previous_dir)
+            .await
+    }
+
+    async fn begin_directory_load_from(
+        &mut self,
+        target: PathBuf,
+        mode: DirectoryLoadMode,
+        select_path: Option<PathBuf>,
+        previous_dir: PathBuf,
+    ) -> Result<()> {
+        if self.event_tx.is_none() {
+            if mode == DirectoryLoadMode::Navigate {
+                self.current_dir = target.clone();
+            }
+            self.refresh_entries().await?;
+            if let Some(path) = select_path {
+                if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+                    self.table_state.select(Some(idx));
+                }
+            }
+            self.update_preview().await?;
+            return Ok(());
+        }
+        let id = self.activity_id.wrapping_add(1);
+        self.activity_id = id;
+        let display_target = target.to_string_lossy();
+        let label = match mode {
+            DirectoryLoadMode::Refresh => format!("Refreshing {}...", display_target),
+            DirectoryLoadMode::Navigate => format!("Loading {}...", display_target),
+        };
+        self.activity = Some(ActivityState {
+            id,
+            label,
+            started_at: Instant::now(),
+        });
+        self.pending_directory_load = Some(PendingDirectoryLoad {
+            activity_id: id,
+            target_path: target.clone(),
+            previous_dir,
+            mode: mode.clone(),
+            select_path,
+        });
+        let tx = self.event_tx.clone().expect("checked above");
+        let backend = Arc::clone(&self.backend);
+        let target_for_task = target.clone();
+        tokio::spawn(async move {
+            let result = backend
+                .list_directory(&target_for_task)
+                .await
+                .map_err(|e| format!("{:#}", e));
+            let _ = tx
+                .send(crate::tui::events::TuiEvent::Backend(
+                    crate::tui::events::BackendEvent::DirectoryLoaded {
+                        request_id: id,
+                        path: target_for_task,
+                        mode,
+                        result,
+                    },
+                ))
+                .await;
+        });
+        Ok(())
+    }
+
+    pub fn cancel_activity(&mut self) -> bool {
+        if self.activity.is_some() || self.pending_directory_load.is_some() {
+            self.activity_id = self.activity_id.wrapping_add(1);
+            self.activity = None;
+            self.pending_directory_load = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn apply_directory_loaded_event(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        mode: DirectoryLoadMode,
+        result: std::result::Result<Vec<FileMetadata>, String>,
+    ) {
+        let Some(pending) = self.pending_directory_load.as_ref() else {
+            return;
+        };
+        if pending.activity_id != request_id || pending.target_path != path {
+            return;
+        }
+        let select_path = pending.select_path.clone();
+        let previous_dir = pending.previous_dir.clone();
+        self.pending_directory_load = None;
+        self.activity = None;
+        match result {
+            Ok(entries) => {
+                let preview_before = self.current_preview_path();
+                self.apply_directory_entries(path, mode, entries, select_path);
+                if let Some(preview) = preview_before {
+                    self.invalidate_preview_cache_for(&preview);
+                }
+                let _ = self.update_preview().await;
+            }
+            Err(error) => {
+                if mode == DirectoryLoadMode::Navigate {
+                    self.current_dir = previous_dir;
+                }
+                self.notify(
+                    NotificationLevel::Error,
+                    format!("Failed to load {}: {}", path.display(), error),
+                );
+            }
+        }
+    }
+
+    pub fn make_view_snapshot(&self) -> ViewSnapshot {
+        ViewSnapshot {
+            view_mode: self.view_mode,
+            focus: self.focus,
+            current_dir: self.current_dir.clone(),
+            table_selected: self.table_state.selected(),
+            list_selected: self.list_state.selected(),
+            path_selected: self.path_list_state.selected(),
+            selected_task_id: self.selected_task_id,
+            search_results: self.search_results.clone(),
+            duplicates: self.duplicates.clone(),
+            entries: self.entries.clone(),
+            slideshow_active: self.slideshow_active,
+        }
+    }
+
+    pub fn push_view_snapshot(&mut self) {
+        let snapshot = self.make_view_snapshot();
+        if self.view_history.len() >= 8 {
+            self.view_history.remove(0);
+        }
+        self.view_history.push(snapshot);
+    }
+
+    pub fn restore_view_snapshot(&mut self, snapshot: ViewSnapshot) {
+        self.view_mode = snapshot.view_mode;
+        self.focus = snapshot.focus;
+        self.current_dir = snapshot.current_dir;
+        self.table_state.select(snapshot.table_selected);
+        self.list_state.select(snapshot.list_selected);
+        self.path_list_state.select(snapshot.path_selected);
+        self.selected_task_id = snapshot.selected_task_id;
+        self.search_results = snapshot.search_results;
+        self.duplicates = snapshot.duplicates;
+        self.entries = snapshot.entries;
+        self.slideshow_active = snapshot.slideshow_active;
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+        self.active_terminal = None;
+        self.esc_timer = None;
+        if self.view_mode == ViewMode::Tasks {
+            self.sync_task_selection();
+        }
+    }
+
+    pub async fn navigate_back(&mut self) -> bool {
+        if let Some(snapshot) = self.view_history.pop() {
+            let restore_explorer_refresh =
+                snapshot.view_mode == ViewMode::Explorer && self.event_tx.is_some();
+            let target_dir = snapshot.current_dir.clone();
+            let mode = if restore_explorer_refresh {
+                Some(DirectoryLoadMode::Refresh)
+            } else {
+                None
+            };
+            self.restore_view_snapshot(snapshot);
+            if let Some(mode) = mode {
+                let _ = self
+                    .begin_directory_load(target_dir, mode, None)
+                    .await;
+            } else {
+                let _ = self.update_preview().await;
+            }
+            return true;
+        }
+        if self.view_mode != ViewMode::Explorer {
+            self.view_mode = ViewMode::Explorer;
+            self.focus = Focus::Explorer;
+            self.slideshow_active = false;
+            let target = self.current_dir.clone();
+            if self.event_tx.is_some() {
+                let _ = self
+                    .begin_directory_load(target, DirectoryLoadMode::Refresh, None)
+                    .await;
+            } else {
+                let _ = self.refresh().await;
+            }
+            return true;
+        }
+        false
+    }
+
     fn default_sort_direction(by: SortBy) -> SortDirection {
         match by {
             SortBy::Name => SortDirection::Ascending,
@@ -1689,6 +2116,32 @@ impl App {
             details.push_str(&format!(" Elapsed     : {}s\n", elapsed));
         }
         details.push_str(&format!(" CWD         : {}\n", task.cwd.display()));
+        match &task.kind {
+            TaskKind::BulkAction { commands, .. } => {
+                if let Some(progress) = &task.progress {
+                    if progress.total > 0 && progress.current > 0 {
+                        let idx = (progress.current - 1) as usize;
+                        if let Some(command) = commands.get(idx) {
+                            details.push_str(&format!(" Command     : {}\n", command));
+                        }
+                    }
+                }
+                details.push_str(&format!(" Commands    : {}\n", commands.len()));
+                for (idx, command) in commands.iter().take(20).enumerate() {
+                    details.push_str(&format!("   [{}] {}\n", idx + 1, command));
+                }
+                if commands.len() > 20 {
+                    details.push_str(&format!(
+                        "   ... and {} more commands\n",
+                        commands.len() - 20
+                    ));
+                }
+            }
+            TaskKind::Action { command, .. } | TaskKind::Terminal { command, .. } => {
+                details.push_str(&format!(" Command     : {}\n", command));
+            }
+            _ => {}
+        }
         if task.status == TaskStatus::Queued {
             let queue_pos = if task.kind.class() == TaskClass::Terminal {
                 self.task_manager
@@ -1898,7 +2351,29 @@ impl App {
         let _ = self.update_preview().await;
     }
 
+    pub async fn navigate_to_tasks(&mut self) {
+        if self
+            .view_history
+            .last()
+            .map(|s| s.view_mode == ViewMode::Tasks)
+            .unwrap_or(false)
+        {
+            if let Some(snapshot) = self.view_history.pop() {
+                self.restore_view_snapshot(snapshot);
+                let _ = self.update_preview().await;
+                return;
+            }
+        }
+        if self.view_mode != ViewMode::Tasks {
+            self.push_view_snapshot();
+        }
+        self.enter_tasks_view().await;
+    }
+
     pub async fn enter_search_view(&mut self, results: Vec<PathBuf>) {
+        if self.view_mode != ViewMode::Search {
+            self.push_view_snapshot();
+        }
         self.view_mode = ViewMode::Search;
         self.focus = Focus::Explorer;
         self.slideshow_active = false;
@@ -1914,23 +2389,48 @@ impl App {
         let _ = self.update_preview().await;
     }
 
-    pub async fn open_search_result_location(&mut self, path: PathBuf) -> Result<()> {
+    pub async fn enter_duplicates_view(&mut self, groups: Vec<(String, Vec<PathBuf>)>) {
+        if self.view_mode != ViewMode::Duplicates {
+            self.push_view_snapshot();
+        }
+        self.duplicates = groups;
+        self.view_mode = ViewMode::Duplicates;
+        self.focus = Focus::DuplicateGroups;
+        self.slideshow_active = false;
+        self.list_state.select(Some(0));
+        self.path_list_state.select(Some(0));
+        self.preview_last_click = None;
+        self.last_click = None;
+        let _ = self.update_preview().await;
+    }
+
+    pub async fn open_path_location(&mut self, path: PathBuf) -> Result<()> {
         let Some(parent) = path.parent() else {
             return Ok(());
         };
-        self.current_dir = parent.to_path_buf();
+        if self.view_mode != ViewMode::Explorer {
+            self.push_view_snapshot();
+        }
+        let target_dir = parent.to_path_buf();
+        let previous_dir = self.current_dir.clone();
+        self.current_dir = target_dir.clone();
         self.view_mode = ViewMode::Explorer;
         self.focus = Focus::Explorer;
         self.slideshow_active = false;
         self.menu_position = None;
         self.preview_last_click = None;
         self.last_click = None;
-        self.refresh_entries().await?;
-        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
-            self.table_state.select(Some(idx));
-        }
-        self.update_preview().await?;
-        Ok(())
+        self.begin_directory_load_from(
+            target_dir,
+            DirectoryLoadMode::Navigate,
+            Some(path),
+            previous_dir,
+        )
+        .await
+    }
+
+    pub async fn open_search_result_location(&mut self, path: PathBuf) -> Result<()> {
+        self.open_path_location(path).await
     }
 
     #[cfg(test)]
@@ -3486,12 +3986,7 @@ impl App {
         if let Some((kind, Some(data))) = task_info {
             match (kind, data) {
                 (TaskKind::DuplicateSearch { .. }, TaskData::Duplicates(d)) => {
-                    self.duplicates = d;
-                    self.view_mode = ViewMode::Duplicates;
-                    self.focus = Focus::DuplicateGroups;
-                    self.list_state.select(Some(0));
-                    self.path_list_state.select(Some(0));
-                    let _ = self.update_preview().await;
+                    self.enter_duplicates_view(d).await;
                 }
                 (TaskKind::KeywordSearch { .. }, TaskData::Search(s)) => {
                     self.enter_search_view(s).await;
@@ -3513,12 +4008,7 @@ impl App {
             TaskKind::DuplicateSearch { .. } => {
                 if status == TaskStatus::Finished {
                     if let Some(TaskData::Duplicates(d)) = result {
-                        self.duplicates = d;
-                        self.view_mode = ViewMode::Duplicates;
-                        self.focus = Focus::DuplicateGroups;
-                        self.list_state.select(Some(0));
-                        self.path_list_state.select(Some(0));
-                        let _ = self.update_preview().await;
+                        self.enter_duplicates_view(d).await;
                     }
                 } else {
                     self.notify(NotificationLevel::Error, "Task is still running");
@@ -3537,18 +4027,71 @@ impl App {
             | TaskKind::Action { path, .. }
             | TaskKind::FileOperation { privileged: true, pty_path: Some(path), .. } => {
                 if self.terminals.contains_key(&path) {
-                    self.current_dir = cwd;
+                    if self.view_mode == ViewMode::Tasks {
+                        self.terminal_origin = Some(self.make_view_snapshot());
+                    }
+                    let target_cwd = cwd.clone();
+                    let previous_dir = self.current_dir.clone();
+                    self.current_dir = target_cwd.clone();
                     self.view_mode = ViewMode::Explorer;
-                    let _ = self.refresh().await;
                     self.active_terminal = Some(path);
                     self.focus = Focus::Terminal;
+                    self.menu_position = None;
+                    self.preview_last_click = None;
+                    self.last_click = None;
+                    if self.event_tx.is_some() {
+                        let _ = self
+                            .begin_directory_load_from(
+                                target_cwd,
+                                DirectoryLoadMode::Refresh,
+                                None,
+                                previous_dir,
+                            )
+                            .await;
+                    }
                 } else {
                     self.notify(NotificationLevel::Error, "Terminal is no longer running");
                 }
             }
             TaskKind::BulkAction { .. } | TaskKind::FileOperation { .. } => {
-                self.notify(NotificationLevel::Error, "Task has no interactive terminal");
+                self.notify(
+                    NotificationLevel::Info,
+                    "Task result is shown in Task Details",
+                );
             }
+        }
+    }
+
+    pub fn detach_terminal_with_notice(&mut self) {
+        let path = self.active_terminal.clone();
+        let mut task_id = None;
+        if let Some(path) = &path {
+            if let Some(version) = self.terminals.get(path).map(|session| session.version()) {
+                if let Some(task) = self
+                    .task_manager
+                    .tasks()
+                    .iter()
+                    .rev()
+                    .find(|task| task.kind.terminal_path() == Some(path))
+                {
+                    self.terminal_output_versions.insert(task.id, version);
+                    self.interactive_attention.remove(&task.id);
+                    task_id = Some(task.id);
+                }
+            }
+        }
+        let message = match task_id {
+            Some(id) => format!("Detached; Task #{} continues in background", id),
+            None => "Detached".to_string(),
+        };
+        self.notify(NotificationLevel::Info, message);
+        self.active_terminal = None;
+        self.esc_timer = None;
+        if let Some(snapshot) = self.terminal_origin.take() {
+            self.cancel_activity();
+            self.restore_view_snapshot(snapshot);
+        } else {
+            self.focus = Focus::Explorer;
         }
     }
 
@@ -4540,7 +5083,10 @@ impl App {
             self.terminals.remove(&path);
             if was_active {
                 self.active_terminal = None;
-                if self.focus == Focus::Terminal {
+                if let Some(snapshot) = self.terminal_origin.take() {
+                    self.cancel_activity();
+                    self.restore_view_snapshot(snapshot);
+                } else if self.focus == Focus::Terminal {
                     self.focus = Focus::Explorer;
                 }
             }
@@ -4590,7 +5136,19 @@ impl App {
         }
         if self.pending_refresh {
             self.pending_refresh = false;
-            if self.refresh_current_view().await.is_ok() {
+            if self.view_mode == ViewMode::Explorer
+                && self.event_tx.is_some()
+                && self.pending_directory_load.is_none()
+            {
+                let target = self.current_dir.clone();
+                if self
+                    .begin_directory_load(target, DirectoryLoadMode::Refresh, None)
+                    .await
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            } else if self.refresh_current_view().await.is_ok() {
                 changed = true;
             }
         }

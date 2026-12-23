@@ -59,6 +59,8 @@ pub struct Config {
     pub tasks: TaskConfig,
     #[serde(default)]
     pub input: InputConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -111,6 +113,42 @@ impl Default for InputConfig {
         }
     }
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct UiConfig {
+    #[serde(default = "default_marquee_enabled")]
+    pub marquee_enabled: bool,
+    #[serde(default = "default_marquee_start_delay_ms")]
+    pub marquee_start_delay_ms: u64,
+    #[serde(default = "default_marquee_step_interval_ms")]
+    pub marquee_step_interval_ms: u64,
+    #[serde(default = "default_marquee_end_pause_ms")]
+    pub marquee_end_pause_ms: u64,
+    #[serde(default = "default_marquee_gap_columns")]
+    pub marquee_gap_columns: usize,
+    #[serde(default = "default_marquee_max_cycles")]
+    pub marquee_max_cycles: u32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            marquee_enabled: default_marquee_enabled(),
+            marquee_start_delay_ms: default_marquee_start_delay_ms(),
+            marquee_step_interval_ms: default_marquee_step_interval_ms(),
+            marquee_end_pause_ms: default_marquee_end_pause_ms(),
+            marquee_gap_columns: default_marquee_gap_columns(),
+            marquee_max_cycles: default_marquee_max_cycles(),
+        }
+    }
+}
+
+fn default_marquee_enabled() -> bool { true }
+fn default_marquee_start_delay_ms() -> u64 { 1500 }
+fn default_marquee_step_interval_ms() -> u64 { 200 }
+fn default_marquee_end_pause_ms() -> u64 { 1500 }
+fn default_marquee_gap_columns() -> usize { 4 }
+fn default_marquee_max_cycles() -> u32 { 2 }
 
 impl Default for PreviewConfig {
     fn default() -> Self {
@@ -554,6 +592,7 @@ impl Default for Config {
             extra_actions: Vec::new(),
             tasks: TaskConfig::default(),
             input: InputConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -864,6 +903,35 @@ mod tests {
         assert_eq!(remote.delay_ms, 500);
         assert_eq!(remote.prefetch_neighbors, 1);
         assert_eq!(remote.max_pixels, 16_777_216);
+    }
+
+    #[test]
+    fn test_ui_marquee_config_defaults_and_override() {
+        let config = Config::default();
+        assert!(config.ui.marquee_enabled);
+        assert_eq!(config.ui.marquee_start_delay_ms, 1500);
+        assert_eq!(config.ui.marquee_step_interval_ms, 200);
+        assert_eq!(config.ui.marquee_end_pause_ms, 1500);
+        assert_eq!(config.ui.marquee_gap_columns, 4);
+        assert_eq!(config.ui.marquee_max_cycles, 2);
+        let parsed: Config = toml::from_str(
+            r#"
+            [ui]
+            marquee_enabled = false
+            marquee_start_delay_ms = 500
+            marquee_step_interval_ms = 1500
+            marquee_end_pause_ms = 800
+            marquee_gap_columns = 2
+            marquee_max_cycles = 0
+            "#,
+        )
+        .unwrap();
+        assert!(!parsed.ui.marquee_enabled);
+        assert_eq!(parsed.ui.marquee_start_delay_ms, 500);
+        assert_eq!(parsed.ui.marquee_step_interval_ms, 1500);
+        assert_eq!(parsed.ui.marquee_end_pause_ms, 800);
+        assert_eq!(parsed.ui.marquee_gap_columns, 2);
+        assert_eq!(parsed.ui.marquee_max_cycles, 0);
     }
 
     #[test]

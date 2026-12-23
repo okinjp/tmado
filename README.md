@@ -273,6 +273,31 @@ deduplicate = true
 | `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
 | `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
 
+### ステータスバー・通知・自動スクロール
+
+- ステータスバーは主表示（通知 / ローディング / タスク進捗 / 選択情報）と
+  `Dir: <現在ディレクトリ>` を1行内に共存表示します。
+- 幅72列未満ではタスク詳細を `Tasks: N` のみに短縮し、ディレクトリ表示へ幅を回します。
+- 収まらないディレクトリパスと Files の選択中ファイル名は自動スクロールします。
+- 通知ラベルは `Info` / `OK` / `Warn` / `Err`。Success と Warning の表示時間は6秒、
+  Infoは4秒、Errorは永続です。Infoはシアン、OKは緑、Warnは黄、Errは赤で表示します。
+- Edit/Terminal を `Esc Esc` または `Ctrl+]` で明示デタッチすると Warning は出ず、
+  シアンの `Info` 通知でバックグラウンド継続を表示します。
+- Search Results / Duplicates から `t` で Task History へ移動でき、Tasks から
+  検索/重複結果を開いた場合は `Esc` で元のタスク選択へ戻ります。
+- リモートでの Tasks → Files、位置ジャンプ、履歴復帰は Directory Loader で非同期に
+  再取得するため、一覧取得中も画面が固まりません。
+
+```toml
+[ui]
+marquee_enabled = true
+marquee_start_delay_ms = 1500
+marquee_step_interval_ms = 200
+marquee_end_pause_ms = 1500
+marquee_gap_columns = 4
+marquee_max_cycles = 2
+```
+
 ### Action: Backend Operation / Shell Action / 初回サンプル
 
 既定 Action はバックエンド非依存の **Backend Operation** と、Local/SSH 向けの

@@ -12,9 +12,10 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::tui::app::{App, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
+use crate::tui::task_display::{compact_progress, compact_task_title};
 use crate::tui::tasks::TaskStatus;
 use crate::tui::ui::{
-    list_row_at, progress_bar, rect_contains, truncate_end_width, wrapped_line_count,
+    list_row_at, rect_contains, truncate_end_width, wrapped_line_count,
     LIST_WHEEL_STEP,
 };
 
@@ -89,12 +90,8 @@ impl TaskComponent {
             }
             KeyCode::Esc => {
                 app.notify_clear();
-                app.view_mode = ViewMode::Explorer;
-                app.focus = Focus::Explorer;
                 app.slideshow_active = false;
-                if let Err(e) = app.refresh().await {
-                    return Ok(Message::Error(e.to_string()));
-                }
+                let _ = app.navigate_back().await;
             }
             _ => {}
         }
@@ -183,32 +180,17 @@ impl Component for TaskComponent {
                         tty_marker,
                         ""
                     );
-                    let suffix = task
-                        .progress
-                        .as_ref()
-                        .map(|p| {
-                            if p.total > 0 {
-                                let pct = (p.current.min(p.total) as f64
-                                    / p.total as f64
-                                    * 100.0)
-                                    .round();
-                                format!(
-                                    " [{}] {:.0}% ({}/{})",
-                                    progress_bar(p.current, p.total, 8),
-                                    pct,
-                                    p.current,
-                                    p.total
-                                )
-                            } else if !p.message.is_empty() {
-                                format!(" {}", p.message)
-                            } else {
-                                String::new()
-                            }
-                        })
-                        .unwrap_or_default();
+                    let suffix = {
+                        let progress = compact_progress(task, 24);
+                        if progress.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", progress)
+                        }
+                    };
                     let desc_budget = available
                         .saturating_sub(prefix.width() + suffix.width() + 1);
-                    let desc = truncate_end_width(&task.description, desc_budget);
+                    let desc = truncate_end_width(&compact_task_title(task), desc_budget);
                     let status_style = Style::default()
                         .fg(Self::status_color(&task.status))
                         .add_modifier(Modifier::BOLD);

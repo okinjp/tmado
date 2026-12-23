@@ -16,6 +16,8 @@ mod utils;
 mod events;
 mod handler;
 mod tasks;
+mod task_display;
+mod marquee;
 mod preview_service;
 mod notifications;
 mod ui;
@@ -299,9 +301,6 @@ async fn run_app(mut app: App) -> Result<()> {
                             continue;
                         }
                     }
-                    if clear_error_on_escape(&mut app, &event) {
-                        should_redraw = true;
-                    }
                     // Exclusive modal/input layers: all events are consumed by
                     // the active layer and never fall through to underlying views.
                     if app.waiting_to_quit {
@@ -346,6 +345,12 @@ async fn run_app(mut app: App) -> Result<()> {
                         }
                         continue;
                     }
+                    if app.focus != Focus::Terminal
+                        && clear_error_on_escape(&mut app, &event)
+                    {
+                        should_redraw = true;
+                        continue;
+                    }
                     if app.focus == Focus::Terminal {
                         let msg = match &event {
                             Event::Mouse(mouse) => {
@@ -357,6 +362,20 @@ async fn run_app(mut app: App) -> Result<()> {
                             break;
                         }
                         continue;
+                    }
+
+                    // Global Tasks shortcut (not forwarded in Terminal/Edit).
+                    if let Event::Key(key) = &event {
+                        if app.input_mode == InputMode::Normal
+                            && app.focus != Focus::Terminal
+                            && key.code == KeyCode::Char('t')
+                            && !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                        {
+                            app.navigate_to_tasks().await;
+                            should_redraw = true;
+                            continue;
+                        }
                     }
 
                     // View layer: refresh shortcuts before component dispatch.
@@ -464,7 +483,20 @@ async fn run_app(mut app: App) -> Result<()> {
                             app.invalidate_preview_cache_for(&path);
                             if let Some(parent) = path.parent() {
                                 if parent == app.current_dir {
-                                    let _ = app.refresh().await;
+                                    let target = app.current_dir.clone();
+                                    if app.event_tx.is_some()
+                                        && app.pending_directory_load.is_none()
+                                    {
+                                        let _ = app
+                                            .begin_directory_load(
+                                                target,
+                                                crate::tui::app::DirectoryLoadMode::Refresh,
+                                                None,
+                                            )
+                                            .await;
+                                    } else if app.event_tx.is_none() {
+                                        let _ = app.refresh().await;
+                                    }
                                 }
                             }
                         }
@@ -487,6 +519,17 @@ async fn run_app(mut app: App) -> Result<()> {
                         } => {
                             app.apply_file_info_event(request_id, path, result);
                         }
+                        BackendEvent::DirectoryLoaded {
+                            request_id,
+                            path,
+                            mode,
+                            result,
+                        } => {
+                            app.apply_directory_loaded_event(
+                                request_id, path, mode, result,
+                            )
+                            .await;
+                        }
                     }
                 }
                 TuiEvent::Tick => {
@@ -506,6 +549,9 @@ async fn run_app(mut app: App) -> Result<()> {
                         should_redraw = true;
                     }
                     if app.loading_animation_active() {
+                        should_redraw = true;
+                    }
+                    if app.marquee_animation_active() {
                         should_redraw = true;
                     }
                 }
@@ -612,9 +658,7 @@ fn terminal_key_action(
 }
 
 fn detach_terminal(app: &mut App) {
-    app.focus = Focus::Explorer;
-    app.active_terminal = None;
-    app.esc_timer = None;
+    app.detach_terminal_with_notice();
 }
 
 fn active_input_layer(app: &App) -> InputLayer {
@@ -934,7 +978,7 @@ mod tests {
     use std::sync::Arc;
     use crate::tui::app::{App, Focus};
     use ratatui::layout::Rect;
-    use crossterm::event::{MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
     use crate::tui::tasks::TaskStatus;
 
     #[test]
@@ -1531,6 +1575,15 @@ mod tests {
             }
             BackendEvent::FileChanged(_) => {}
             BackendEvent::FileInfoLoaded { .. } => {}
+            BackendEvent::DirectoryLoaded {
+                request_id,
+                path,
+                mode,
+                result,
+            } => {
+                app.apply_directory_loaded_event(request_id, path, mode, result)
+                    .await;
+            }
         }
     }
 
@@ -2851,7 +2904,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("Error: boom"));
+        assert!(text.contains("Err: boom"));
         assert!(text.contains("Esc to clear"));
         app.focus = Focus::Terminal;
         terminal.draw(|f| {
@@ -4558,6 +4611,356 @@ mod tests {
             )?,
             "mkdir -p -- '/tmp/c'\\''d'"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_status_bar_narrow_task_count_and_directory_marquee() -> Result<()> {
+        use crate::tui::components::status_bar::StatusBarComponent;
+        use crate::tui::components::Component;
+        use crate::tui::marquee::MarqueePhase;
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskProgress, TaskUpdate};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.ui.marquee_start_delay_ms = 0;
+        app.config.ui.marquee_step_interval_ms = 1;
+        app.config.ui.marquee_max_cycles = 0;
+        app.current_dir = std::path::PathBuf::from(
+            "/very/long/directory/path/that/overflows/the/status/bar/space",
+        );
+        let (id, _) = app.task_manager.add_task(
+            TaskKind::BulkAction {
+                name: "Convert".into(),
+                commands: vec!["magick \"/very/long/a.png\" \"/very/long/a.webp\"".into()],
+            },
+            "Bulk Action: Convert (1 cmds)".into(),
+            app.current_dir.clone(),
+        );
+        app.task_manager.mark_running(id);
+        app.task_manager.apply_event(TaskEvent {
+            task_id: id,
+            update: TaskUpdate::Progress(TaskProgress {
+                phase: "Executing".into(),
+                current: 2,
+                total: 5,
+                message: "Executing: magick \"/very/long/a.png\"".into(),
+            }),
+        });
+        let mut bar = StatusBarComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(50, 1))?;
+        terminal.draw(|f| bar.draw(f, Rect::new(0, 0, 50, 1), &mut app))?;
+        let text1: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text1.contains("Tasks: 1"), "text: {}", text1);
+        assert!(text1.contains("Dir:"), "text: {}", text1);
+        assert!(!text1.contains("magick"), "text: {}", text1);
+        assert!(!text1.contains("Bulk"), "text: {}", text1);
+        assert_eq!(app.status_dir_marquee.phase(), MarqueePhase::Scrolling);
+        let offset_before = app.status_dir_marquee.offset();
+        tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+        terminal.draw(|f| bar.draw(f, Rect::new(0, 0, 50, 1), &mut app))?;
+        assert!(app.status_dir_marquee.offset() > offset_before);
+        let text2: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert_ne!(text1, text2);
+        assert!(text2.contains("Dir:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_explorer_selected_filename_marquee() -> Result<()> {
+        use crate::tui::components::explorer::ExplorerComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let long_name = format!("{}.txt", "a".repeat(70));
+        let long_path = dir.path().join(&long_name);
+        std::fs::write(&long_path, "x")?;
+        std::fs::write(dir.path().join("short.txt"), "y")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.ui.marquee_start_delay_ms = 0;
+        app.config.ui.marquee_step_interval_ms = 1;
+        app.config.ui.marquee_max_cycles = 0;
+        app.refresh().await?;
+        select_path(&mut app, &long_path);
+        let mut explorer = ExplorerComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 10))?;
+        terminal.draw(|f| explorer.draw(f, Rect::new(0, 0, 80, 10), &mut app))?;
+        assert!(app.explorer_marquee.is_animating());
+        let offset_before = app.explorer_marquee.offset();
+        tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+        terminal.draw(|f| explorer.draw(f, Rect::new(0, 0, 80, 10), &mut app))?;
+        assert!(app.explorer_marquee.offset() > offset_before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_task_details_shows_full_commands() -> Result<()> {
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskProgress, TaskUpdate};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let command = "magick \"/tmp/a b.png\" \"/tmp/a b.webp\"".to_string();
+        let (id, _) = app.task_manager.add_task(
+            TaskKind::BulkAction {
+                name: "Convert".into(),
+                commands: vec![command.clone()],
+            },
+            "Bulk Action: Convert (1 cmds)".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(id);
+        app.task_manager.apply_event(TaskEvent {
+            task_id: id,
+            update: TaskUpdate::Progress(TaskProgress {
+                phase: "Executing".into(),
+                current: 1,
+                total: 1,
+                message: format!("Executing: {}", command),
+            }),
+        });
+        app.enter_tasks_view().await;
+        app.select_task_row(0);
+        let details = app.task_details_text();
+        assert!(details.contains("Command     :"), "{}", details);
+        assert!(details.contains(&command));
+        assert!(details.contains("Commands    : 1"));
+        assert!(details.contains("Progress"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tasks_to_search_and_duplicates_return_via_history() -> Result<()> {
+        use crate::tui::components::duplicate::DuplicateComponent;
+        use crate::tui::components::search::SearchComponent;
+        use crate::tui::components::Component;
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskUpdate};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let (search_id, _) = app.task_manager.add_task(
+            TaskKind::KeywordSearch {
+                root: dir.path().to_path_buf(),
+                query: "hello".into(),
+            },
+            "Search hello".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(search_id);
+        app.task_manager.apply_event(TaskEvent {
+            task_id: search_id,
+            update: TaskUpdate::Finished {
+                message: "Found 1 matches".into(),
+                data: Some(crate::core::TaskData::Search(vec![note.clone()])),
+            },
+        });
+        let (dup_id, _) = app.task_manager.add_task(
+            TaskKind::DuplicateSearch {
+                root: dir.path().to_path_buf(),
+            },
+            "Duplicates".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(dup_id);
+        app.task_manager.apply_event(TaskEvent {
+            task_id: dup_id,
+            update: TaskUpdate::Finished {
+                message: "Found 1 groups".into(),
+                data: Some(crate::core::TaskData::Duplicates(vec![(
+                    "hash".into(),
+                    vec![note.clone()],
+                )])),
+            },
+        });
+        app.enter_tasks_view().await;
+        app.select_task_row(0);
+        assert_eq!(app.selected_task_id, Some(dup_id));
+        app.open_task_at(0).await;
+        assert_eq!(app.view_mode, ViewMode::Duplicates);
+        let mut dup = DuplicateComponent::new();
+        dup.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.selected_task_id, Some(dup_id));
+
+        app.select_task_row(1);
+        assert_eq!(app.selected_task_id, Some(search_id));
+        app.open_task_at(1).await;
+        assert_eq!(app.view_mode, ViewMode::Search);
+        assert_eq!(app.search_results, vec![note]);
+        // Direct `t` path returns to the same Tasks snapshot without duplicating history.
+        app.navigate_to_tasks().await;
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.selected_task_id, Some(search_id));
+        // Reopen search and return with Esc via SearchComponent.
+        app.open_task_at(1).await;
+        let mut search = SearchComponent::new();
+        search.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.selected_task_id, Some(search_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicates_enter_jumps_and_back_restores() -> Result<()> {
+        use crate::tui::components::duplicate::DuplicateComponent;
+        use crate::tui::components::Component;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        app.duplicates = vec![("hash".into(), vec![note.clone(), note.clone()])];
+        app.view_mode = ViewMode::Duplicates;
+        app.focus = Focus::DuplicatePaths;
+        app.list_state.select(Some(0));
+        app.path_list_state.select(Some(0));
+        let mut dup = DuplicateComponent::new();
+        dup.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.view_mode, ViewMode::Explorer);
+        assert_eq!(app.current_dir, dir.path().to_path_buf());
+        assert_eq!(
+            app.entries.get(app.table_state.selected().unwrap()).map(|e| e.path.clone()),
+            Some(note.clone())
+        );
+        assert!(app.navigate_back().await);
+        assert_eq!(app.view_mode, ViewMode::Duplicates);
+        assert_eq!(app.focus, Focus::DuplicatePaths);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_async_directory_return_and_terminal_origin() -> Result<()> {
+        use crate::tui::components::task::TaskComponent;
+        use crate::tui::components::Component;
+        use crate::tui::events::{BackendEvent, TuiEvent};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        std::fs::write(dir.path().join("a.txt"), "data")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.event_tx = Some(tx);
+
+        // Task History Esc switches to Files immediately and starts async refresh.
+        app.enter_tasks_view().await;
+        let mut task_ui = TaskComponent::new();
+        task_ui
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.view_mode, ViewMode::Explorer);
+        assert!(app.activity.is_some());
+        let event = rx.recv().await.expect("directory load event");
+        match event {
+            TuiEvent::Backend(BackendEvent::DirectoryLoaded {
+                request_id,
+                path,
+                mode,
+                result,
+            }) => {
+                assert!(result.is_ok());
+                app.apply_directory_loaded_event(request_id, path, mode, result)
+                    .await;
+            }
+            _ => panic!("unexpected event"),
+        }
+        assert!(app.activity.is_none());
+        assert!(app.entries.iter().any(|e| e.path.ends_with("a.txt")));
+
+        // Terminal attach from Tasks is immediate and returns to Tasks on detach.
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app.open_in_editor()?;
+        let task_id = app.task_manager.tasks().last().unwrap().id;
+        app.enter_tasks_view().await;
+        app.select_task_row(0);
+        app.open_task_at(0).await;
+        assert_eq!(app.focus, Focus::Terminal);
+        assert!(app.active_terminal.is_some());
+        assert!(app.activity.is_some());
+        app.detach_terminal_with_notice();
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.selected_task_id, Some(task_id));
+        assert!(app.active_terminal.is_none());
+        let notification = app.notifications.current().expect("detach info");
+        assert_eq!(notification.level, crate::tui::notifications::NotificationLevel::Info);
+        assert!(notification.message.contains("Detached"));
+        // Detaching explicitly must not emit the background interactive warning.
+        app.poll_terminal_tasks().await;
+        let notification = app.notifications.current().expect("still info");
+        assert_eq!(notification.level, crate::tui::notifications::NotificationLevel::Info);
+        app.cancel_task_by_id(task_id);
         Ok(())
     }
 

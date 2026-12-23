@@ -99,6 +99,20 @@ history_limit = 100
 # Prevent starting the same duplicate/search scan while it is already active
 deduplicate = true
 
+[ui]
+# Auto-scroll long status-bar directory paths and the selected filename in Files.
+marquee_enabled = true
+# Wait before starting to scroll (milliseconds)
+marquee_start_delay_ms = 1500
+# Time between 1-column scroll steps (200ms = 5fps; 1500 for slow steps)
+marquee_step_interval_ms = 200
+# Pause at the end before returning to the beginning
+marquee_end_pause_ms = 1500
+# Blank columns between the end and the next cycle
+marquee_gap_columns = 4
+# Stop after this many cycles (0 = scroll forever)
+marquee_max_cycles = 2
+
 # Actions
 #
 # Built-in actions (no configuration needed):

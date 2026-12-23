@@ -348,6 +348,44 @@ pub fn centered_rect_in(bounds: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
+pub fn truncate_middle_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let left_budget = budget / 2;
+    let right_budget = budget - left_budget;
+    let mut left = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > left_budget {
+            break;
+        }
+        used += w;
+        left.push(ch);
+    }
+    let mut right_chars: Vec<char> = Vec::new();
+    let mut used_right = 0usize;
+    for ch in text.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used_right + w > right_budget {
+            break;
+        }
+        used_right += w;
+        right_chars.push(ch);
+    }
+    right_chars.reverse();
+    let right: String = right_chars.into_iter().collect();
+    format!("{}…{}", left, right)
+}
+
 pub fn truncate_end_width(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();

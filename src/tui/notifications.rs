@@ -14,16 +14,18 @@ impl NotificationLevel {
         match self {
             NotificationLevel::Info => "Info",
             NotificationLevel::Success => "OK",
-            NotificationLevel::Warning => "Warning",
-            NotificationLevel::Error => "Error",
+            NotificationLevel::Warning => "Warn",
+            NotificationLevel::Error => "Err",
         }
     }
 
     pub fn default_ttl(self) -> Option<Duration> {
         match self {
             NotificationLevel::Error => None,
-            NotificationLevel::Warning => Some(Duration::from_secs(6)),
-            NotificationLevel::Success | NotificationLevel::Info => Some(Duration::from_secs(4)),
+            NotificationLevel::Warning | NotificationLevel::Success => {
+                Some(Duration::from_secs(6))
+            }
+            NotificationLevel::Info => Some(Duration::from_secs(4)),
         }
     }
 }
@@ -156,6 +158,21 @@ mod tests {
         assert_eq!(center.current_message(), Some("new error"));
         assert_eq!(center.dismiss_all(), true);
         assert!(center.current().is_none());
+    }
+
+    #[test]
+    fn test_notification_labels_and_equal_success_warning_ttl() {
+        assert_eq!(NotificationLevel::Info.label(), "Info");
+        assert_eq!(NotificationLevel::Success.label(), "OK");
+        assert_eq!(NotificationLevel::Warning.label(), "Warn");
+        assert_eq!(NotificationLevel::Error.label(), "Err");
+        assert_eq!(
+            NotificationLevel::Success.default_ttl(),
+            NotificationLevel::Warning.default_ttl()
+        );
+        assert_eq!(NotificationLevel::Success.default_ttl(), Some(Duration::from_secs(6)));
+        assert_eq!(NotificationLevel::Info.default_ttl(), Some(Duration::from_secs(4)));
+        assert_eq!(NotificationLevel::Error.default_ttl(), None);
     }
 
     #[test]

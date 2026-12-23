@@ -2,6 +2,7 @@ use crossterm::event::Event;
 use std::path::PathBuf;
 use std::sync::Arc;
 use crate::core::{FileInfo, FileMetadata};
+use crate::tui::app::DirectoryLoadMode;
 use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
 
 pub enum TuiEvent {
@@ -36,6 +37,13 @@ pub enum BackendEvent {
         request_id: u64,
         path: PathBuf,
         result: Result<FileInfo, String>,
+    },
+    /// Asynchronous directory load result for backends where listing may block.
+    DirectoryLoaded {
+        request_id: u64,
+        path: PathBuf,
+        mode: DirectoryLoadMode,
+        result: Result<Vec<FileMetadata>, String>,
     },
 }
 

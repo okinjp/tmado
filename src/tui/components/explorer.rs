@@ -6,12 +6,24 @@ use ratatui::{
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use anyhow::Result;
+use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 use crate::tui::app::{App, Focus, ViewMode, SortBy, SortDirection, InputMode};
 use crate::tui::components::{Component, Message};
+use crate::tui::marquee::MarqueeConfig;
+use crate::tui::ui::truncate_end_width;
 use crate::tui::utils::format_size;
 
+struct ExplorerRow {
+    path: std::path::PathBuf,
+    prefix: String,
+    name: String,
+    size: String,
+    date: String,
+}
+
 pub struct ExplorerComponent {
-    cached_rows: Vec<(String, String, String)>,
+    cached_rows: Vec<ExplorerRow>,
     cache_key: Option<(u64, bool, bool)>,
 }
 
@@ -52,7 +64,13 @@ impl ExplorerComponent {
                     .modified
                     .map(|m| m.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
-                (format!("{} {}{}", icon, mark, name), size, date)
+                ExplorerRow {
+                    path: e.path.clone(),
+                    prefix: format!("{} {}", icon, mark),
+                    name,
+                    size,
+                    date,
+                }
             })
             .collect();
         self.cache_key = Some(key);
@@ -107,19 +125,74 @@ impl Component for ExplorerComponent {
             offset = offset.min(total.saturating_sub(visible_height));
         }
         let end = offset.saturating_add(visible_height).min(total);
-        let rows: Vec<Row> = self.cached_rows[offset.min(total)..end]
-            .iter()
-            .map(|(name, size, date)| {
-                Row::new(vec![
-                    Cell::from(name.as_str()),
-                    Cell::from(size.as_str()),
-                    Cell::from(date.as_str()),
-                ])
-            })
-            .collect();
+        let name_col_width = if header_cols.len() == 3 {
+            header_cols[0].width as usize
+        } else {
+            ((area.width as usize * 55) / 100).saturating_sub(2)
+        };
+        let marquee_config = MarqueeConfig::from_ui(&app.config.ui);
+        let now = Instant::now();
+        let mut rows: Vec<Row> = Vec::new();
+        for (local_idx, row_data) in self.cached_rows[offset.min(total)..end].iter().enumerate() {
+            let row_idx = offset + local_idx;
+            let is_selected = row_idx == selected;
+            let name_cell = if is_selected {
+                let prefix_width = row_data.prefix.width();
+                let viewport = name_col_width.saturating_sub(prefix_width);
+                let name_width = row_data.name.width();
+                let key = format!(
+                    "explorer:{}:{}:{}:{}",
+                    row_data.path.display(),
+                    row_data.prefix,
+                    name_col_width,
+                    viewport
+                );
+                app.explorer_marquee
+                    .sync(now, &marquee_config, key, name_width, viewport);
+                app.explorer_marquee.advance(now, &marquee_config);
+                if viewport == 0 {
+                    truncate_end_width(
+                        &format!("{}{}", row_data.prefix, row_data.name),
+                        name_col_width,
+                    )
+                } else if name_width <= viewport {
+                    format!("{}{}", row_data.prefix, row_data.name)
+                } else if marquee_config.enabled {
+                    format!(
+                        "{}{}",
+                        row_data.prefix,
+                        app.explorer_marquee.visible(&row_data.name)
+                    )
+                } else {
+                    format!(
+                        "{}{}",
+                        row_data.prefix,
+                        truncate_end_width(&row_data.name, viewport)
+                    )
+                }
+            } else {
+                truncate_end_width(
+                    &format!("{}{}", row_data.prefix, row_data.name),
+                    name_col_width,
+                )
+            };
+            rows.push(Row::new(vec![
+                Cell::from(name_cell),
+                Cell::from(row_data.size.as_str()),
+                Cell::from(row_data.date.as_str()),
+            ]));
+        }
 
+        let title = if let Some(pending) = &app.pending_directory_load {
+            match pending.mode {
+                crate::tui::app::DirectoryLoadMode::Refresh => " Files [Refreshing...] ".to_string(),
+                crate::tui::app::DirectoryLoadMode::Navigate => " Files [Loading...] ".to_string(),
+            }
+        } else {
+            " Files ".to_string()
+        };
         let block = Block::default()
-            .title(" Files ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(if app.focus == Focus::Explorer { 
                 Style::default().fg(theme_color) 
@@ -210,12 +283,19 @@ impl Component for ExplorerComponent {
                 KeyCode::Char('a') => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); app.menu_position = None; return Ok(Message::Consume); }
                 KeyCode::Char('s') => { app.notify_clear(); app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
                 KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); return Ok(Message::Consume); }
-                KeyCode::Char('t') => { app.enter_tasks_view().await; return Ok(Message::Consume); }
+                KeyCode::Char('t') => { app.navigate_to_tasks().await; return Ok(Message::Consume); }
                 KeyCode::Char('d') => { app.notify_clear(); if let Err(e) = app.run_duplicate_search().await { return Ok(Message::Error(format!("Search failed: {}", e))); } return Ok(Message::Consume); }
                 KeyCode::Char('r') => { app.jump_to_last_result().await; return Ok(Message::Consume); }
                 KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
                 KeyCode::Char('q') => { if app.request_quit() { return Ok(Message::Quit); } return Ok(Message::Consume); }
-                KeyCode::Esc => { app.notify_clear(); return Ok(Message::Consume); }
+                KeyCode::Esc => {
+                    if app.cancel_activity() {
+                        return Ok(Message::Consume);
+                    }
+                    app.notify_clear();
+                    let _ = app.navigate_back().await;
+                    return Ok(Message::Consume);
+                }
                 KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
                     
                     _ => {}

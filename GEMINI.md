@@ -25,6 +25,8 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 - `src/tui/app.rs`: `App` 状態、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
 - `src/tui/components/`: Explorer / Preview / StatusBar / Duplicate / Search / ActionMenu / ActionForm / InputBox / GuideOverlay。
 - `src/tui/tasks.rs`: 並列タスク管理 (`TaskManager`、`TaskKind` (`FileOperation` を含む)、`TaskStatus`、`TaskEvent`、`spawn_core_task`)。
+- `src/tui/marquee.rs`: `MarqueeState` / `visible_marquee_slice`（表示幅対応の自動スクロール、開始待ち・周回上限）。
+- `src/tui/task_display.rs`: ステータスバー/タスク一覧向けの短縮タイトル・進捗・コマンドサマリ。
 - `src/tui/events.rs` / `src/tui/handler.rs`: TUI イベント定義、入力スレッド、`notify` によるディレクトリ監視（デバウンス付き）。
 - `src/tui/ssh_watch.rs`: SSHモードの任意リモート監視ヘルパー（`watch_mode`、現在ディレクトリのみ、デバウンスして `FileChanged` を発行）。
 - `src/rpc/mod.rs`: 改行区切り JSON の JSON-RPC 2.0 サーバー。
@@ -108,6 +110,16 @@ max_terminals = 4    # ターミナル/エディタ/アクションの同時実�
 history_limit = 100  # 完了タスク履歴の保持数
 deduplicate = true   # 同一スキャンの実行中重複を抑止
 ```
+
+## ステータスバー・通知・ビュー遷移
+
+- `NotificationLevel::label()` は `Info` / `OK` / `Warn` / `Err`。TTL は Info=4秒、Success/Warning=6秒、Error=永続。色は Info=シアン、Success=緑、Warning=黄、Error=赤。
+- ステータスバーは左領域を primary（通知 > Activity > Task > View）と `Dir:` セグメントに分割。幅100以上 Wide / 72以上 Medium / 72未満 Narrow。Narrow のタスク実行中は `Tasks: N` のみを表示し、残り幅でディレクトリパスをマーキー表示する。
+- `[ui]` 設定: `marquee_enabled=true`, `marquee_start_delay_ms=1500`, `marquee_step_interval_ms=200`, `marquee_end_pause_ms=1500`, `marquee_gap_columns=4`, `marquee_max_cycles=2`。収まらないディレクトリパスと Explorer 選択中ファイル名だけをスクロールし、画面外・モーダル中・周回上限後は tick を止める。
+- `App` に `view_history`（上限8）と `terminal_origin` を追加。ビュー遷移前に `push_view_snapshot`、Esc は通知消去を消費したうえで `navigate_back`。`t` はグローバルに Tasks へ移動（Terminal/Edit では転送）。
+- Tasks の検索/重複結果から Esc/`t` で Tasks へ復帰、Tasks から開いた Terminal/Action はデタッチ/終了で Tasks へ復帰。Duplicates の `Enter/Right` は選択パス位置へジャンプ。
+- 明示デタッチ（Esc Esc / Ctrl+]）は現在の `TerminalSession::version()` を `terminal_output_versions` に記録して直後の背景 interactive Warning を抑止し、シアンの `Info: Detached; ...` を出す。デタッチ後に新規出力が出た場合だけ `Warn` を一度出す。
+- `BackendEvent::DirectoryLoaded` / `PendingDirectoryLoad` / `ActivityState` を追加。Tasks→Files、位置ジャンプ、Terminal アタッチ、履歴復帰は表示を即時切り替え、`begin_directory_load` で `list_directory` を `tokio::spawn` し、`request_id` 照合で結果適用・古い結果破棄・失敗時は元の一覧/ディレクトリ維持を行う。Explorer タイトルは `[Refreshing...]` / `[Loading...]` を表示する。
 
 ## SSH リモートファイラーモード
 

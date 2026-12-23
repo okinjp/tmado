@@ -108,6 +108,10 @@ impl Component for SearchComponent {
                         app.toggle_guide_overlay();
                         return Ok(Message::Consume);
                     }
+                    KeyCode::Char('t') => {
+                        app.navigate_to_tasks().await;
+                        return Ok(Message::Consume);
+                    }
                     KeyCode::Char('i') => {
                         let selected = app.list_state.selected().unwrap_or(0);
                         if let Some(path) = app.search_results.get(selected).cloned() {
@@ -139,12 +143,8 @@ impl Component for SearchComponent {
                     }
                     KeyCode::Esc => {
                         app.notify_clear();
-                        app.view_mode = ViewMode::Explorer;
-                        app.focus = Focus::Explorer;
                         app.slideshow_active = false;
-                        if let Err(e) = app.refresh().await {
-                            return Ok(Message::Error(e.to_string()));
-                        }
+                        let _ = app.navigate_back().await;
                         return Ok(Message::Consume);
                     }
                     _ => {}
