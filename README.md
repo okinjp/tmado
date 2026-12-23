@@ -1,174 +1,251 @@
 # tmado File Manager
 
-tmadoは、Rustで書かれた高性能かつモジュール式のファイルマネージャーです。ローカルストレージとOneDriveのサポート、メタデータキャッシュによる重複ファイル検出、画像・テキスト・アーカイブのリッチなプレビュー、そしてモダンなTUI（Terminal UI）を特徴としています。
+tmado は Rust で実装されたターミナル向けファイルマネージャーです。ローカルディスクに加え、SSH リモートサーバー、OneDrive、rclone リモートを同じ TUI で操作できます。画像・テキスト・アーカイブのプレビュー、重複ファイル検出、キーワード検索、バックグラウンドタスク、設定可能なアクションを備えています。
 
 ## 主な機能
 
-- **マルチバックエンド対応**: ローカルディスク、OneDrive、rclone、SSHリモートサーバーを操作可能。
-- **SSHリモートファイラーモード**: OpenSSH + SFTPでリモートサーバーをtmadoのインストールなしで閲覧・プレビュー・編集・検索可能。
-- **重複ファイル検出**: ファイルサイズによるグルーピングとBLAKE3ハッシュを用いた高速検索。
-- **メタデータキャッシュ**: SQLiteベースのキャッシュにより、2回目以降の重複検索を高速化。
-- **並列タスク**: 重複検索・キーワード検索の同時実行、上限キュー、タスク単位キャンセル、履歴。
+- **ローカル / リモート対応**: ローカル、SSH（OpenSSH + SFTP）、OneDrive（Microsoft Graph）、rclone を操作できます。
+- **SSH リモートファイラーモード**: リモートサーバーに tmado をインストールせず、SFTP とリモートシェルで閲覧・プレビュー・編集・検索・ファイル操作を行えます。
 - **リッチプレビュー**:
   - 画像: Sixel / Kitty graphics / iTerm2 / Halfblocks フォールバック、ズーム・パン・スケールモード・背景切替・スライドショー
   - テキスト: シンタックスハイライト
   - アーカイブ: zip / tar / tar.gz の内容一覧
-- **モダンなTUI**: `ratatui` によるコンポーネント分割されたインターフェース。マウス操作、ガイドオーバーレイ、ホットリロード対応。
-- **ローカル JSON-RPC**: `127.0.0.1:5000` で改行区切り JSON の JSON-RPC サーバーを提供。
-- **OneDrive 認証**: CLI からデバイスフロー認証を実行可能。
+- **重複ファイル検出**: ファイルサイズによるグルーピングと BLAKE3 ハッシュによる検索。SQLite キャッシュで再検索を高速化します。
+- **キーワード検索**: 現在のディレクトリ以下のファイル内容を検索します。
+- **並列タスク**: 検索・重複検出・ファイル操作・アクション・ターミナルをバックグラウンドで管理し、進捗表示・キャンセル・履歴に対応します。
+- **ファイル情報表示**: サイズ、パーミッション、owner/group、時刻、symlink target などを表示します。
+- **設定可能なアクション**: バックエンド API を使う操作（Copy / Move / Delete / Chmod / Chown など）と、任意のシェルコマンドを実行する Shell Action を追加できます。
+- **マウス操作**: クリック選択、フォーカス切替、ダブルクリックで開く、右クリックメニュー、ホイールスクロールに対応します。
+- **OneDrive 認証**: CLI からデバイスフロー認証を実行できます。
+
+## 動作環境
+
+- Linux（主対象）
+- Rust stable（ソースビルド時）
+- 端末: 通常の TUI 操作には VT100 互換端末。画像プレビューは端末の対応プロトコルに依存します
+- 任意の外部ツール:
+  - SSH モード: `ssh`（OpenSSH、SFTP サブシステム）
+  - rclone: `rclone`
+  - SSH リモート監視: `inotifywait` または `python3`（`watch_mode` を有効にした場合）
+  - sudo 実行: `sudo`（`elevation` を有効にした Action 利用時）
+
+SQLite は bundled 機能でビルドされるため、通常は SQLite 開発用ヘッダーは不要です。
 
 ## インストール
 
-### 必須環境
-
-- Rust (最新のstable)
-- SQLite3 開発用ヘッダー (bundled機能を使用しない場合)
-- アーカイブプレビュー・通知機能は通常のクレートビルドで導入される
-
-### ビルド
+### ソースからビルド
 
 ```bash
-git clone https://github.com/youruser/tmado.git
+git clone <repository-url> tmado
 cd tmado
 cargo build --release
 ```
 
+生成されたバイナリは `target/release/tmado` です。
+
+### 補助スクリプトでインストール
+
+```bash
+# ~/.local/bin へインストール
+./build.sh install-user
+
+# /usr/local/bin へインストール（sudo 使用）
+./build.sh install-system
+
+# ビルドのみ
+./build.sh build-only
+```
+
 ## 使い方
 
-TUIを起動する:
+### 起動
 
 ```bash
-cargo run
+tmado
+tmado --path /path/to/dir
+tmado --yes --path /path/to/dir
 ```
 
-### OneDrive 認証
+主な起動オプション:
 
-OneDrive を `od://` で利用する前に、デバイスフローで認証してトークンを保存します。
+| オプション | 説明 |
+|---|---|
+| `-p, --path <PATH>` | 開始パス（既定: `.`）。`ssh://...`、`od://...`、`rc://...` も指定可能 |
+| `-y, --yes` | 終了確認をスキップする |
+| `-c, --config <PATH>` | 使用する設定ファイルを明示指定する |
+| `--onedrive-auth` | OneDrive のデバイスフロー認証を行いトークンを保存する |
+| `--ssh <DEST>` | SSH リモートファイラーモードで接続する（`[user@]host[:port]`） |
+| `--ssh-option <KEY=VALUE>` | OpenSSH の `-o` オプションを追加する（複数指定可） |
+| `--ssh-arg <ARG>` | `ssh` に渡す追加の生引数（`-` 始まり、複数指定可） |
+| `--ssh-config <PATH>` | OpenSSH の設定ファイルを指定する（`ssh -F`） |
+| `--ssh-identity <PATH>` | SSH 秘密鍵ファイルを指定する（`ssh -i`） |
+| `--ssh-jump <DEST>` | ProxyJump 先を指定する（`ssh -J`） |
+| `--debug-log <PATH>` | デバッグビルドでのみ有効なログ出力先 |
+| `-h, --help` / `-V, --version` | ヘルプ / バージョン表示 |
+
+### バックエンドの指定
+
+#### ローカル
+
+通常はカレントディレクトリ、または `--path` / `g`（Go to Path）で移動したパスを操作します。
+
+#### SSH リモートファイラー
+
+OpenSSH の鍵、ssh-agent、`~/.ssh/config` を利用します。リモートサーバー側に tmado は不要ですが、SFTP サブシステムとシェルが必要です。パスワード入力は tmado 内では行わないため、事前に `ssh <host>` で接続確認するか ssh-agent を利用してください。
 
 ```bash
-cargo run -- --onedrive-auth
-# またはインストール後:
-tmado --onedrive-auth
-```
+# URI 形式（--path または -p で指定）
+tmado --path ssh://user@host/home/user
+tmado --path ssh://user@host:2222/var/log
 
-`tmado.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` 権限で保存されます。
-
-### SSH リモートファイラーモード
-
-OpenSSHの鍵/ssh-agent/`~/.ssh/config`を使ってリモートサーバーを直接操作します。サーバー側にtmadoは不要で、SFTPサブシステムとシェルがあれば動作します。パスワードはtmado内で入力しないため、事前に `ssh <host>` で接続確認するかssh-agentを利用してください。
-
-```bash
-# URI形式
-tmado ssh://user@host/home/user
-tmado ssh://user@host:2222/var/log
-
-# --ssh 指定（パス省略時は設定の default_path、既定はリモートホーム）
+# --ssh 指定（パス省略時は [storage.ssh].default_path、既定はリモートホーム）
 tmado --ssh user@host
 tmado --ssh user@host --path /var/log
 tmado --ssh host-alias          # ~/.ssh/config の Host エイリアス
 
-# SSHオプションを追加
+# SSH オプションを追加
 tmado --ssh server --ssh-option ProxyJump=bastion \
   --ssh-option IdentityFile=~/.ssh/id_ed25519 --path /srv
-tmado ssh://server/srv --ssh-arg -4
+tmado --ssh server --ssh-arg -4
 tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 ```
 
 - `--ssh-option KEY=VALUE`（複数可）: `ssh -o KEY=VALUE`
-- `--ssh-arg ARG`（複数可）: `ssh` の追加argv（`-`始まりのみ。attached形式推奨）
+- `--ssh-arg ARG`（複数可）: `ssh` の追加 argv（`-` 始まりのみ。attached 形式推奨）
 - `--ssh-config PATH` / `--ssh-identity PATH` / `--ssh-jump DEST`: `-F` / `-i` / `-J`
-- 優先順位は CLI → `[storage.ssh].options` → tmado既定値（`BatchMode=yes`、タイムアウト、keepalive）
-- ControlMasterは必須ではなく自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
-- ファイル操作は永続SFTP、編集・端末・アクションは `ssh -tt` でリモート実行されます
+- 優先順位は CLI → `[storage.ssh].options` → tmado 既定値（`BatchMode=yes`、タイムアウト、keepalive）
+- ControlMaster は必須ではなく、自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
+- ファイル操作は永続 SFTP、編集・端末・アクションは `ssh -tt` でリモート実行されます
 - リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
-- SSHモード中の `Go to Path` は同じ接続先のリモートパスのみ。別ホスト/別バックエンドへは新しいtmadoを起動してください
+- SSH モード中の `Go to Path` は同じ接続先のリモートパスのみ指定できます。別ホスト・別バックエンドへは新しい tmado を起動してください
+
+#### OneDrive
+
+OneDrive を `od://` で利用する前に、設定ファイルの `[storage.onedrive]` に Azure AD アプリの `client_id` / `tenant_id` を設定し、デバイスフローで認証します。
+
+```bash
+tmado --onedrive-auth
+```
+
+認証に成功するとトークンが保存されます。保存先は `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）で、Unix では `0600` 権限で作成されます。
+
+認証後は `g`（Go to Path）や `--path` で `od://` 以下のパスを開けます。
+
+#### rclone
+
+`rclone` コマンドを利用して `rc://<remote>/<path>` 形式のパスを操作します。事前に `rclone config` でリモートの設定を済ませてください。
+
+```bash
+tmado --path rc://myremote/documents
+```
 
 ### キー操作
 
 #### エクスプローラー画面
-- **矢印キー**: ファイルリストの移動。
-- **Enter / 右矢印**: ディレクトリを開く / ファイルを開く（アーカイブはプレビューへ移動）。
-- **Backspace / 左矢印**: 親ディレクトリへ移動。
-- **Space**: ファイルを選択（マーク）。
-- **Tab**: フォーカスの切り替え（リスト ↔ プレビュー）。
-- **s**: ファイル内容の検索。
-- **d**: 現在のディレクトリで重複ファイル検索を開始。
-- **e**: 外部エディタで開く。
-- **i**: 選択項目のファイル情報（サイズ・権限・owner/group・timestamps等）を表示。
-- **a**: アクションメニューを表示。
-- **g**: 指定したパスへ移動。
-- **t**: タスク一覧を表示。
-- **r**: 最後の検索結果にジャンプ。
-- **x**: 選択（マーク）したファイルを削除。
-- **n / z / D**: 名前順 / サイズ順 / 日付順でソート。
-- **h / ?**: ガイドの表示切替。
-- **Esc**: ステータス/エラーバナーをクリア。
-- **q**: 終了。
+
+- **矢印キー**: ファイルリストの移動
+- **Enter / 右矢印**: ディレクトリを開く / ファイルを開く（アーカイブはプレビューへ移動）
+- **Backspace / 左矢印**: 親ディレクトリへ移動
+- **Space**: ファイルを選択（マーク）
+- **Tab**: フォーカスの切り替え（リスト ↔ プレビュー）
+- **s**: ファイル内容の検索
+- **d**: 現在のディレクトリで重複ファイル検索を開始
+- **e**: 外部エディタで開く
+- **i**: 選択項目のファイル情報を表示
+- **a**: アクションメニューを表示
+- **g**: 指定したパスへ移動
+- **t**: タスク一覧を表示
+- **r**: 最後の検索結果にジャンプ
+- **x**: 選択（マーク）したファイルを削除
+- **n / z / D**: 名前順 / サイズ順 / 日付順でソート（再指定で昇順・降順切替）
+- **h / ?**: ガイドの表示切替
+- **Esc**: ステータス/エラーバナーをクリア
+- **q**: 終了
 
 #### プレビュー画面
-- **矢印キー**: テキストスクロール / 画像パン。
-- **+ / = / z / x / -**: 画像のズームイン・ズームアウト。
-- **m**: 画像スケールモード切替（FitAll / FitWidth / FitHeight / ActualSize）。
-- **b**: 画像背景切替（Checkerboard / Gray / None）。
-- **n / p**: 次の画像 / 前の画像。
-- **s**: スライドショー開始・停止。
-- **e**: 編集 / ターミナルを開く。
-- **i**: 現在の Preview 対象のファイル情報を表示。
-- **h / ?**: ガイド表示。
-- **Tab / Esc**: エクスプローラーへ戻る。
-- **Previewペインのダブルクリック** (`double_click_to_edit = true`): テキスト/通常ファイルをEditへ（画像表示中は無効）。Filesフォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動。
+
+- **矢印キー**: テキストスクロール / 画像パン
+- **+ / = / z / x / -**: 画像のズームイン・ズームアウト
+- **m**: 画像スケールモード切替（FitAll / FitWidth / FitHeight / ActualSize）
+- **b**: 画像背景切替（Checkerboard / Gray / None）
+- **n / p**: 次の画像 / 前の画像
+- **s**: スライドショー開始・停止
+- **e**: 編集 / ターミナルを開く
+- **i**: 現在の Preview 対象のファイル情報を表示
+- **h / ?**: ガイド表示
+- **Tab / Esc**: エクスプローラーへ戻る
+- **Preview ペインのダブルクリック**（`double_click_to_edit = true`）: テキスト/通常ファイルを Edit へ（画像表示中は無効）。Files フォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動します
 
 #### エディタ / ターミナル画面
-- **Esc**: そのままエディタ/アプリへ送信（Vimのモード切替などに利用）。
-- **Esc を500ms以内に2回**: 子プロセスを残したままエクスプローラーへデタッチ。
-- **Ctrl+]**: どの画面からでも1段階戻る / ターミナルからデタッチ。
-- **Ctrl+A** など通常の制御キー: 子プロセスへそのまま送信。
-- 子プロセスがマウス入力を有効にしている場合、Terminalペイン内のクリック/ホイール等を転送します。
+
+- **Esc**: そのままエディタ/アプリへ送信（Vim のモード切替などに利用）
+- **Esc を 500ms 以内に2回**: 子プロセスを残したままエクスプローラーへデタッチ
+- **Ctrl+]**: どの画面からでも1段階戻る / ターミナルからデタッチ
+- **Ctrl+A** など通常の制御キー: 子プロセスへそのまま送信
+- 子プロセスがマウス入力を有効にしている場合、Terminal ペイン内のクリック/ホイール等を転送します
 
 #### Guide / Help
-- **h / ?**: ヘルプを開く。`[1 Files]` / `[2 Preview/Edit]` / `[3 Information]` の3セクション。
-- **Tab / Shift-Tab / 左 / 右 / 1・2・3 / タブクリック**: セクション切り替え。
-- **Up / Down / PageUp / PageDown / ホイール**: 現在セクションのスクロール。
-- Informationセクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す（セッション限定、設定ファイルへは保存しない）。
+
+- **h / ?**: ヘルプを開く。`[1 Files]` / `[2 Preview/Edit]` / `[3 Information]` の3セクション
+- **Tab / Shift-Tab / 左 / 右 / 1・2・3 / タブクリック**: セクション切り替え
+- **Up / Down / PageUp / PageDown / ホイール**: 現在セクションのスクロール
+- Information セクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す（セッション限定、設定ファイルへは保存しない）
 
 #### Search Results 画面
-- **Up / Down / Shift+Up・Down / PageUp・PageDown**: 結果選択（Previewが追従）。
-- **Enter / 右矢印 / ダブルクリック**: 結果のファイル位置へジャンプ。
-- **e**: 選択結果をEditで開く（画像表示中は不可）。
-- **Tab**: 一覧 ↔ Preview のフォーカス切替。Previewの **Esc** は一覧へ戻る。
-- **Esc（一覧）**: Explorerへ戻る。
-- Previewは通常のPreviewと同じ操作（テキストスクロール、画像ズーム/パン、`n/p`でSearch Results内の前後画像、ダブルクリックEdit、`e` Edit）。
+
+- **Up / Down / Shift+Up・Down / PageUp・PageDown**: 結果選択（Preview が追従）
+- **Enter / 右矢印 / ダブルクリック**: 結果のファイル位置へジャンプ
+- **e**: 選択結果を Edit で開く（画像表示中は不可）
+- **Tab**: 一覧 ↔ Preview のフォーカス切替。Preview の **Esc** は一覧へ戻る
+- **Esc（一覧）**: Explorer へ戻る
+- Preview は通常の Preview と同じ操作（テキストスクロール、画像ズーム/パン、`n/p` で Search Results 内の前後画像、ダブルクリック Edit、`e` Edit）
 
 #### タスク画面
-- **Up / Down / Shift+Up・Down / PageUp・PageDown**: タスク選択（右Detailsが追従）。
-- **x / c**: 選択中タスクをキャンセル。
-- **Enter / 右矢印 / ダブルクリック**: 結果へジャンプ / 実行中ターミナルを開く。
-- **Tab**: 一覧 ↔ Details のフォーカス切替。Detailsでは **Up/Down/PageUp/PageDown/Home/End** でスクロール、**Ctrl-C** で選択タスクをキャンセル。
-- **Esc**: Details → 一覧 → Explorer の順に戻る。
-- **Ctrl-C**: タスク画面では選択中タスク、それ以外では最新の実行中タスクをキャンセル。
-- タスク追加・進捗・完了に追従し、選択中タスクはTask IDで保持されます。
-- 失敗したタスクはStatusBarにエラー通知され、Task Detailsに終了コードと端末出力末尾が表示されます。
-- 対話タスクは一覧に `[TTY]` と表示され、選択して Enter で Terminal へ再アタッチできます。`sudo` 等のパスワードプロンプトは Terminal 上で直接入力します。
+
+- **Up / Down / Shift+Up・Down / PageUp・PageDown**: タスク選択（右 Details が追従）
+- **x / c**: 選択中タスクをキャンセル
+- **Enter / 右矢印 / ダブルクリック**: 結果へジャンプ / 実行中ターミナルを開く
+- **Tab**: 一覧 ↔ Details のフォーカス切替。Details では **Up/Down/PageUp/PageDown/Home/End** でスクロール、**Ctrl-C** で選択タスクをキャンセル
+- **Esc**: Details → 一覧 → Explorer の順に戻る
+- **Ctrl-C**: タスク画面では選択中タスク、それ以外では最新の実行中タスクをキャンセル
+- タスク追加・進捗・完了に追従し、選択中タスクは Task ID で保持されます
+- 失敗したタスクは StatusBar にエラー通知され、Task Details に終了コードと端末出力末尾が表示されます
+- 対話タスクは一覧に `[TTY]` と表示され、選択して Enter で Terminal へ再アタッチできます。`sudo` 等のパスワードプロンプトは Terminal 上で直接入力します
 
 #### マウス操作
-- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasksでは開く/位置へジャンプ）。
-- **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定Action）。
-- **ホイール**: 一覧は1ノッチ1行、Preview/Detailsはスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません。
-- **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックでGuide表示 / 再取得。
+
+- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ）
+- **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）
+- **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません
+- **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックで Guide 表示 / 再取得
 
 ### ファイル情報ポップアップ
-- Explorer / Search Results / Duplicates / Preview で `i`、または右クリックメニューの `Info` で表示します。
-- サイズ（bytes + IEC 単位）、パーミッション（`-rw-r--r-- (0644)`）、owner/group（名前 + uid/gid）、リンク数、inode/blocks、modified/accessed/changed、symlink target、取得済みハッシュを表示します。
-- バックエンドにより取得できない項目は省略されます（例: OneDrive は POSIX 権限/owner なし、SSH は SFTP attrs から取得できる範囲 + owner/group 名は best-effort）。
-- `Up/Down` / `PageUp/PageDown` / `Home/End` / ホイールでスクロール、`R` で再取得、`Esc` / `q` / `i` で閉じます。
+
+- Explorer / Search Results / Duplicates / Preview で `i`、または右クリックメニューの `Info` で表示します
+- サイズ（bytes + IEC 単位）、パーミッション（`-rw-r--r-- (0644)`）、owner/group（名前 + uid/gid）、リンク数、inode/blocks、modified/accessed/changed、symlink target、取得済みハッシュを表示します
+- バックエンドにより取得できない項目は省略されます（例: OneDrive は POSIX 権限/owner なし、SSH は SFTP attrs から取得できる範囲 + owner/group 名は best-effort）
+- `Up/Down` / `PageUp/PageDown` / `Home/End` / ホイールでスクロール、`R` で再取得、`Esc` / `q` / `i` で閉じます
+
+### ステータスバー・通知・自動スクロール
+
+- ステータスバーは通知 / 読み込み中表示 / タスク進捗 / 選択情報と現在ディレクトリ（`Dir:`）を1行で表示します
+- 幅が狭い端末ではタスク詳細を `Tasks: N` に短縮し、ディレクトリ表示へ幅を回します
+- 収まらないディレクトリパスと Files の選択中ファイル名は自動スクロールします
+- 通知ラベルは `Info` / `OK` / `Warn` / `Err`。表示時間は Info 4秒、Success / Warning 6秒、Error は永続です
+- Edit/Terminal を `Esc Esc` または `Ctrl+]` で明示デタッチすると、バックグラウンドで継続している旨を Info 通知で表示します
 
 ## 設定
 
-tmadoは以下の優先順位で設定ファイルを参照します。
+tmado は以下の優先順位で設定ファイルを参照します（先勝ち）。
 
 1. `--config` で指定したファイル
 2. カレントディレクトリの `tmado.toml`
 3. ユーザーワイド設定: `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時は `~/.config/tmado/config.toml`）
+4. 既定値
+
+初回起動時（`--config` 未指定、カレントディレクトリに `tmado.toml` なし、ユーザー設定なし）には、コメント化された設定サンプルが上記ユーザー設定パスへ自動生成されます。既存ファイルは上書きしません。`TMADO_NO_CONFIG_SAMPLE=1` で無効化できます。
+
+全項目のコメント付きサンプルは [`tmado.toml.sample`](tmado.toml.sample) を参照してください。
 
 ### 設定例 (`tmado.toml`)
 
@@ -219,6 +296,7 @@ max_dimension = 4096
 cache_bytes = 67108864
 encode_cache_entries = 4
 encode_delay_ms = 20
+double_click_to_edit = true
 
 [preview.remote]
 delay_ms = 350
@@ -227,6 +305,9 @@ max_pixels = 16777216
 max_dimension = 2560
 cache_bytes = 33554432
 encode_cache_entries = 2
+
+[input]
+refresh_alt_key = "F5"
 
 [tasks]
 max_concurrent = 2
@@ -237,7 +318,51 @@ deduplicate = true
 [cache]
 max_entries = 100000
 max_age_days = 90
+
+[ui]
+marquee_enabled = true
+marquee_start_delay_ms = 1500
+marquee_step_interval_ms = 200
+marquee_end_pause_ms = 1500
+marquee_gap_columns = 4
+marquee_max_cycles = 2
 ```
+
+### 一般設定
+
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `theme_color` | `"Yellow"` | アクセント色（`Yellow` / `Blue` / `Green` / `Cyan`） |
+| `confirm_quit` | `true` | 初期画面以外で終了前に確認する |
+| `reverse_scroll` | `false` | マウスホイールのスクロール方向を反転する |
+| `show_hidden` | `false` | 隠しファイルを表示する |
+| `show_dotdot` | `true` | `..` を表示する |
+| `show_current` | `true` | `.` を表示する |
+| `duplicate_preview` | `true` | 重複ビューでプレビューを表示する |
+| `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード（`FitAll` / `FitWidth` / `FitHeight` / `ActualSize`） |
+| `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
+| `editor_command` | なし | 外部エディタコマンド。未指定時は `$EDITOR` または `vim` |
+
+### ストレージ設定
+
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `storage.local.default_path` | `"."` | Local の開始パス |
+| `storage.onedrive.client_id` | - | Azure AD アプリのクライアント ID。利用時に設定必須 |
+| `storage.onedrive.tenant_id` | `"common"` | Azure AD テナント ID |
+| `storage.onedrive.redirect_uri` | `"http://localhost:8080"` | リダイレクト URI |
+| `storage.ssh.default_path` | `"."` | `--ssh` でパス省略時のリモート開始パス |
+| `storage.ssh.connect_timeout_ms` | `10000` | SSH 接続タイムアウト（ミリ秒） |
+| `storage.ssh.keepalive_interval_sec` | `15` | keepalive 間隔（秒、0 で無効） |
+| `storage.ssh.keepalive_count_max` | `3` | keepalive 失敗許容回数 |
+| `storage.ssh.pool_size` | `2` | 永続 SFTP セッション数 |
+| `storage.ssh.max_preview_download_bytes` | `33554432` | 画像プレビュー取得上限（バイト、0 で無制限） |
+| `storage.ssh.search_max_file_bytes` | `1048576` | キーワード検索で読み飛ばす上限（バイト、0 で無制限） |
+| `storage.ssh.options` | `[]` | `ssh -o KEY=VALUE` に追加するオプション |
+| `storage.ssh.editor_command` | なし | SSH 編集コマンド。未指定時はリモート `$EDITOR` |
+| `storage.ssh.shell_command` | なし | SSH 端末コマンド。未指定時はリモート `$SHELL` |
+| `storage.ssh.watch_mode` | `"off"` | リモート監視方式（`off` / `auto` / `inotify` / `python` / `poll`） |
+| `storage.ssh.watch_interval_ms` | `1000` | `poll` 監視の間隔（ミリ秒） |
 
 ### プレビュー設定
 
@@ -250,23 +375,18 @@ max_age_days = 90
 | `preview.loading_animation_ms` | `120` | スピナーの更新間隔（ミリ秒） |
 | `preview.prefetch_neighbors` | Local `1` / Remote `0` | 同一ディレクトリで前後に先読みする画像枚数 |
 | `preview.prefetch_idle_delay_ms` | `100` | アイドル後に先読みを開始するまでの待機（ミリ秒） |
-| `preview.max_pixels` | Local `67108864` / Remote `16777216` | デコード許容画素数（Localは48MP写真/8K向け、Remoteは省リソース優先）。超過時はエラー表示 |
+| `preview.max_pixels` | Local `67108864` / Remote `16777216` | デコード許容画素数。超過時はエラー表示 |
 | `preview.max_dimension` | Local `4096` / Remote `2560` | デコード後の最大辺（`0` で無効） |
 | `preview.cache_bytes` | Local `67108864` / Remote `33554432` | デコード画像キャッシュの上限バイト数 |
 | `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
-| `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する trailing delay（`0` で無効） |
-| `preview.double_click_to_edit` | `true` | PreviewペインのダブルクリックでEditへ入るか（画像表示時は常に無効） |
+| `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する遅延（ミリ秒、`0` で無効） |
+| `preview.double_click_to_edit` | `true` | Preview ペインのダブルクリックで Edit へ入るか（画像表示時は常に無効） |
 | `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone / SSH）用の上書き |
 | `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
-| `input.refresh_alt_key` | `"F5"` | `R`に加える代替リフレッシュキー。`"none"`で無効、不正値はF5へフォールバック |
-| `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード |
-| `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
 
-狭い端末ではポップアップを全画面化せず、ステータスバーを残した利用可能領域へクランプし、内部スクロール・ラベル/タブ短縮・ボタン縦配置で適応します。
+画像読み込み中はプレビュー領域にパスとスピナーを表示します。デコード・エンコード・構文ハイライトはバックグラウンドで行われ、UI をブロックしません。同一ディレクトリの前後画像はローカル時のみメモリへ先読みされ、リモートバックエンドでは既定で無効です。
 
-画像読み込み中はプレビュー領域をブランクにし、対象パスとスピナーを表示します。デコード・エンコード・構文ハイライトはバックグラウンドworkerで行い、UIスレッドをブロックしません。同一ディレクトリの前後画像はローカル時のみメモリへ先読みされ、リモートバックエンドでは既定で無効です。
-
-大きな画像は `max_pixels` でデコード上限を守りつつ、`max_dimension` へ高速縮小してからメモリキャッシュへ保持するため、常駐メモリを抑えて表示できます（Localは64MPまで対応、Remoteは16MPまで）。上限超過時は設定変更を促すメッセージを表示します。8MiBを超える画像ファイルは自動先読みの対象外です。
+大きな画像は `max_pixels` でデコード上限を守りつつ、`max_dimension` へ縮小してからメモリキャッシュへ保持します。上限超過時は設定変更を促すメッセージを表示します。8MiB を超える画像ファイルは自動先読みの対象外です。
 
 ### タスク設定
 
@@ -276,55 +396,38 @@ max_age_days = 90
 | `tasks.max_terminals` | `4` | ターミナル/エディタ/アクションの同時実行数上限 |
 | `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
 | `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
+| `input.refresh_alt_key` | `"F5"` | `R` に加える代替リフレッシュキー。`"none"` で無効 |
 
 ### キャッシュと状態データ
 
-- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）の単一 SQLite DB に保存します。削除しても次回起動時に自動再生成されます。
-- キャッシュを開けない場合は警告を出し、永続キャッシュなしで起動・処理を継続します。
-- 起動時に期限切れ削除・上限超過分の LRU 削除・`VACUUM` を実行し、実行中は1024回書き込みごとに期限切れと件数上限を整理します。`last_used` はキャッシュヒット時にも更新されます。
-- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存します。
-- 公開前のため旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません。
+- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）の単一 SQLite DB に保存します。削除しても次回起動時に自動再生成されます
+- キャッシュを開けない場合は警告を出し、永続キャッシュなしで起動・処理を継続します
+- 起動時に期限切れ削除・上限超過分の LRU 削除を行い、実行中も定期的に整理します
+- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存します
+- 旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません
 
 | キー | 既定値 | 説明 |
 |---|---:|---|
 | `cache.max_entries` | `100000` | キャッシュするハッシュ件数の上限。`0` で無制限 |
 | `cache.max_age_days` | `90` | 未使用のキャッシュを削除するまでの日数。`0` で期限なし |
 
-### ステータスバー・通知・自動スクロール
+### UI 設定
 
-- ステータスバーは主表示（通知 / ローディング / タスク進捗 / 選択情報）と
-  `Dir: <現在ディレクトリ>` を1行内に共存表示します。
-- 幅72列未満ではタスク詳細を `Tasks: N` のみに短縮し、ディレクトリ表示へ幅を回します。
-- 収まらないディレクトリパスと Files の選択中ファイル名は自動スクロールします。
-- 通知ラベルは `Info` / `OK` / `Warn` / `Err`。Success と Warning の表示時間は6秒、
-  Infoは4秒、Errorは永続です。Infoはシアン、OKは緑、Warnは黄、Errは赤で表示します。
-- Edit/Terminal を `Esc Esc` または `Ctrl+]` で明示デタッチすると Warning は出ず、
-  シアンの `Info` 通知でバックグラウンド継続を表示します。
-- Search Results / Duplicates から `t` で Task History へ移動でき、Tasks から
-  検索/重複結果を開いた場合は `Esc` で元のタスク選択へ戻ります。
-- リモートでの Tasks → Files、位置ジャンプ、履歴復帰は Directory Loader で非同期に
-  再取得するため、一覧取得中も画面が固まりません。
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `ui.marquee_enabled` | `true` | 収まらないディレクトリパス・選択中ファイル名の自動スクロール |
+| `ui.marquee_start_delay_ms` | `1500` | 自動スクロール開始までの待機（ミリ秒） |
+| `ui.marquee_step_interval_ms` | `200` | 1列スクロールする間隔（ミリ秒） |
+| `ui.marquee_end_pause_ms` | `1500` | 末尾で停止する時間（ミリ秒） |
+| `ui.marquee_gap_columns` | `4` | 周回時の空白列数 |
+| `ui.marquee_max_cycles` | `2` | 最大周回数（`0` で無制限） |
 
-```toml
-[ui]
-marquee_enabled = true
-marquee_start_delay_ms = 1500
-marquee_step_interval_ms = 200
-marquee_end_pause_ms = 1500
-marquee_gap_columns = 4
-marquee_max_cycles = 2
-```
+### Action 設定
 
-### Action: Backend Operation / Shell Action / 初回サンプル
+既定 Action は、バックエンド API を使う **Backend Operation** と、Local/SSH 向けの **Shell Action** に分かれています。
 
-既定 Action はバックエンド非依存の **Backend Operation** と、Local/SSH 向けの
-**Shell Action** に分かれています。
-
-- Backend Operation（全バックエンド、capability に応じて有効化）:
-  `Copy` / `Move` / `Delete` / `Chmod` / `Chown`。`operation` で設定します。
-- Shell Action（Local / SSH のみ）: `command` テンプレートで任意コマンドを実行します。
-  既定例は `Archive (tar.gz)` と `Create symlink`。OneDrive/rclone では
-  無効理由付きで ActionMenu に表示されます。
+- Backend Operation（全バックエンド、capability に応じて有効化）: `Copy` / `Move` / `Delete` / `Chmod` / `Chown`。`operation` で指定します
+- Shell Action（Local / SSH のみ）: `command` テンプレートで任意コマンドを実行します。既定例は `Archive (tar.gz)` と `Create symlink`。OneDrive/rclone では無効理由付きで ActionMenu に表示されます
 
 ```toml
 # 既定 Action を残したまま追加する
@@ -335,7 +438,7 @@ confirm = false
 bulk = false
 backends = ["local", "ssh"]
 
-# 共通操作を同じ定義から通常実行/sudo実行できる
+# 共通操作を同じ定義から通常実行 / sudo 実行できる
 [[extra_actions]]
 name = "Copy overwrite"
 operation = "copy"
@@ -343,21 +446,11 @@ overwrite = true
 backends = ["local", "ssh", "rclone", "onedrive"]
 ```
 
-- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"`
-  はバックエンド API を使い、`TaskKind::FileOperation` として進捗・キャンセル・
-  失敗詳細を管理します。`backends` で対象バックエンドを限定できます。
-- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で
-  共通です。`optional` は ActionForm に `Run with sudo` トグル（既定OFF）を表示し、
-  Local/SSH の通常実行ではネイティブ API、ON時は固定 POSIX コマンドを PTY 上の
-  `sudo` で実行します。パスワードは保存せず通常の端末プロンプトを使います。
-- `[[actions]]` は従来どおり Action 一覧を置き換えます。既定 Action を残して
-  追加する場合は `[[extra_actions]]` を使ってください。
-- 初回起動時（`--config` 未指定・プロジェクト `tmado.toml` なし・ユーザー設定なし）に
-  `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時は `~/.config/tmado/config.toml`）へ
-  コメント化された設定サンプルを自動生成します。既存ファイルは上書きしません。
-  `TMADO_NO_CONFIG_SAMPLE=1` で無効化できます。
-
-`[[actions]]` / `[[extra_actions]]` に指定できる Shell Action のフィールド:
+- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"` はバックエンド API を使い、進捗・キャンセル・失敗詳細を管理します。`backends` で対象バックエンドを限定できます
+- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、Local/SSH の通常実行ではネイティブ操作、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存せず、通常の端末プロンプトを使います
+- `[[actions]]` は Action 一覧を置き換えます。既定 Action を残して追加する場合は `[[extra_actions]]` を使ってください
+- Shell Action の `command` では `{0}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます
+- `interactive = true` の複数コマンドは1つの PTY で順次実行し、途中失敗で停止します。通常の複数選択アクションは非対話で stdout/stderr を捕捉します
 
 ```toml
 [[actions]]
@@ -369,24 +462,35 @@ elevation = "optional"   # none (既定) | sudo | optional
 interactive = true       # 複数コマンドでも PTY で対話実行
 ```
 
-- `elevation = "optional"`: 実行のたびに ActionForm の `Run with sudo` トグル（既定OFF）で通常実行/`sudo`実行を選択します。
-- `elevation = "sudo"`: 常に `sudo -- sh -c '<command>'` で実行します（ローカル/SSH共通）。
-- パスワードは tmado に保存せず、`sudo` の通常の端末プロンプトを Terminal ペインで入力します。`sudo` の認証キャッシュは OS/リモート側の sudoers 設定に従います。
-- `interactive = true`（または sudo 選択時）の複数コマンドは、1つの PTY で順次実行し、途中失敗で停止します。通常の BulkAction は非対話で stdout/stderr を捕捉します。
-- 端末終了時は raw mode / alternate screen / マウスモードを復元し、終了時の未読キー入力は破棄します。SIGKILL 等の捕捉不能な終了時のみ `reset` が必要です。
+### 端末終了時の復元
 
-## 開発
+通常終了・panic・SIGTERM/SIGHUP/SIGINT/SIGQUIT 時は raw mode / alternate screen / マウスモードを復元し、終了時の未読キー入力を破棄します。SIGKILL など捕捉不能な終了時のみ、端末で `reset` が必要になります。
 
-### テストの実行
+## ローカル JSON-RPC
 
-```bash
-cargo test
-```
+ローカル起動時は `127.0.0.1:5000` で改行区切り JSON の JSON-RPC 2.0 サーバーを起動します（SSH モードでは起動しません）。1リクエスト1行、1レスポンス1行です。
 
-### アーキテクチャ
+利用できるメソッド:
 
-- `src/core`: ストレージトレイト、Local / OneDrive / rclone / SSH バックエンド、重複検出、検索、アクション、アーカイブ、キャッシュ、設定、ターミナル。
-- `src/tui`: TUI状態 (`app.rs`)、コンポーネント (`components/`)、イベント/ホットリロード (`events.rs`, `handler.rs`)、並列タスク (`tasks.rs`)、プレビューworker (`preview_service.rs`)。
-- `src/rpc`: JSON-RPC インターフェース（`ping`, `get_version`, `list_directory`, `get_metadata`, `read_file`）。
-- `GEMINI.md`: 開発者向けの設計・実装メモ。
-- `tests/fixtures/visual/`: 画像プレビュー検証用フィクスチャ（出典・ライセンスは同ディレクトリの README を参照）。
+- `ping`: `"pong"` を返す
+- `get_version`: クレートバージョンを返す
+- `list_directory`（`params: {"path": "..."}`）: ローカルディレクトリのエントリ一覧を返す
+- `get_metadata`（`params: {"path": "..."}`）: ローカルパスのメタデータを返す
+- `read_file`（`params: {"path": "...", "max_bytes": 1048576}`）: UTF-8 テキスト内容を返す。上限超過・バイナリ・ディレクトリはエラー
+
+## トラブルシューティング
+
+- **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
+- **SSH 接続できない**: 事前に `ssh <host>` で接続確認してください。パスワード入力は tmado 内で行わないため、鍵や ssh-agent を設定します
+- **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` / `tenant_id` が Azure AD アプリの値になっているか確認してください
+- **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
+- **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json` を削除して `tmado --onedrive-auth` を再実行してください
+- **設定ファイルを初期状態に戻したい**: ユーザー設定ファイルを削除するか、`--config` で別ファイルを指定してください
+
+## 開発に参加する
+
+開発環境、アーキテクチャ、テスト方法、設計ドキュメントへの案内は [`AGENTS.md`](AGENTS.md) を参照してください。
+
+## ライセンス
+
+ライセンスはリリース前に確定します。

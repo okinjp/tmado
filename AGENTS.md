@@ -1,1 +1,223 @@
-@CLAUDE.md
+# tmado 開発者ガイド
+
+この文書は tmado の開発に参加する外部開発者向けの入口です。利用者向けの機能・設定・操作方法は [`README.md`](README.md)、より詳細な実装メモは [`GEMINI.md`](GEMINI.md)、設計背景は [`docs/`](docs/) を参照してください。
+
+## 開発環境
+
+### 必須
+
+- Rust stable
+- `cargo` / `rustfmt` / `clippy` を含む標準ツールチェーン
+- Linux（現在の主要検証環境）。macOS など Unix 系は未検証です
+
+### ビルドと実行
+
+```bash
+cargo build
+cargo test
+cargo run -- --path .
+cargo build --release
+```
+
+- SQLite は `rusqlite` の `bundled` 機能を使うため、通常はシステムの SQLite 開発ヘッダー不要です。
+- リリースプロファイルはサイズ最適化（`opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`）です。
+- `./build.sh install-user` / `./build.sh install-system` / `./build.sh build-only` でリリースビルドと配置ができます。
+
+### テスト・検証用の任意ツール
+
+- SSH バックエンドの実機確認: OpenSSH (`ssh`)、SFTP サブシステム
+- rclone バックエンド: `rclone`
+- ヘッドレス描画検証: `Xvfb`, `xterm`, `kitty`, `WezTerm`, `imagemagick`, `xdotool`, `tmux`
+- PTY E2E テスト: `feature/e2e-tests` ブランチに試作あり（現行名・現行キャッシュ配置への移植待ち）
+
+## リポジトリ構成
+
+```text
+src/
+  main.rs            CLI 引数解析、OneDrive 認証 CLI、RPC 起動、TUI 起動
+  core/
+    mod.rs           StorageBackend trait、共通型、バックエンド間コピー
+    local.rs         Local バックエンド
+    ssh.rs           OpenSSH + SFTP v3 バックエンド、リモート監視ヘルパー
+    onedrive.rs      Microsoft Graph バックエンド、OAuth2 デバイスフロー
+    rclone.rs        rclone CLI バックエンド
+    duplicate.rs     重複検出（サイズ + BLAKE3 + キャッシュ）
+    search.rs        キーワード検索
+    cache.rs         SQLite ハッシュキャッシュ、TTL/LRU 整理
+    paths.rs         XDG キャッシュ・状態データパス解決
+    config.rs        設定読み込み、既定値、初回サンプル生成
+    action.rs        Shell Action のプレースホルダ展開
+    archive.rs       zip / tar / tar.gz 一覧
+    file_info.rs     ファイル情報・フォーマッタ
+    terminal.rs      PTY + vt100 ターミナルセッション
+  tui/
+    mod.rs           端末初期化・復元、TUI イベントループ
+    app.rs           App 状態、ナビゲーション、タスク連携、ファイル操作
+    tasks.rs         TaskManager、TaskKind / TaskStatus / イベント
+    preview_service.rs 画像デコード/エンコード・構文ハイライトの worker
+    events.rs        TUI / Backend イベント定義
+    handler.rs       入力スレッド、ファイル監視
+    ssh_watch.rs     SSH リモート監視ヘルパー
+    marquee.rs       ステータスバー等の自動スクロール状態
+    task_display.rs  タスク表示の短縮・コマンド要約
+    notifications.rs 通知レベル・TTL
+    components/      Explorer / Preview / StatusBar / Task などの UI 部品
+  rpc/
+    mod.rs           改行区切り JSON-RPC 2.0 サーバー
+docs/                設計ドキュメント
+tests/fixtures/      画像プレビュー検証用フィクスチャ
+tmado.toml.sample    全設定のコメント付きサンプル
+```
+
+## アーキテクチャ
+
+- **単一バイナリ**: `tmado` 1つの実行ファイルで、CLI・TUI・RPC を提供します。
+- **非同期ランタイム**: `tokio` をベースにし、バックエンド I/O や検索・重複探索・アクションをバックグラウンドで実行します。
+- **TUI**: `ratatui` + `crossterm`。`Component` trait で描画と入力処理を分離し、`App` が画面状態とフォーカスを管理します。
+- **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
+- **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。
+- **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。
+- **ランタイムデータ**: キャッシュと認証状態を分離し、XDG ディレクトリ配下へ保存します（後述）。
+
+### バックエンド対応状況
+
+| バックエンド | パス形式 | 一覧・読取 | 書き込み | create_dir | rename | copy/move | 再帰削除 | chmod/chown | Shell/Action | sudo |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Local | 通常パス | ○ | ○ | ○ | ○ | ○ | ○ | ○（Unix） | ○ | optional |
+| SSH | `ssh://user@host[:port]/path` / `--ssh` | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | optional |
+| rclone | `rc://remote/path` | ○ | ○ | ○ | ○ | ○ | ○ | - | - | - |
+| OneDrive | `od://path` | ○ | ○ | ○ | ○ | ○ | ○ | - | - | - |
+
+- capability は `BackendCapabilities` で表現し、未対応操作は明示エラーにします。
+- SSH は OpenSSH バイナリと SFTP サブシステムを使い、リモートに tmado は不要です。
+
+### 設計方針・不変条件
+
+- ストレージ固有の処理を TUI に追加しない。新しい操作は `StorageBackend` / capability として設計する。
+- UI スレッドを長時間ブロックしない。時間がかかり得る処理は非同期タスク/Activity とし、キャンセルと世代 ID を扱う。
+- エラーは `anyhow::Result` で伝播し、ユーザーに影響するエラーはステータスバーやタスク失敗詳細へ反映する。
+- ファイル走査では symlink ディレクトリを辿らず、ループを避ける。
+- 設定は `serde(default = "...")` で部分指定可能にする。新しいキーには既定値を用意し、`tmado.toml.sample` と初回設定テンプレート (`src/core/config_template.toml`) を更新する。
+- キャッシュは高速化のみの disposable データとして扱い、読み書き失敗で起動・処理を止めない。
+- 旧バージョンとの設定・Action・データ互換性を維持する。公開前の名前・パス変更などは明示的に方針を決める。
+- 終了時は raw mode / alternate screen / マウスモードを復元し、未読キー入力を破棄する。
+- パスやコマンド引数はバックエンド/シェルへ渡す前に適切にクォートする。
+
+## 設定とランタイムデータ
+
+### 設定ファイル探索
+
+優先順位（先勝ち）:
+
+1. `--config PATH`
+2. カレントディレクトリの `tmado.toml`
+3. `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時 `~/.config/tmado/config.toml`）
+4. コード内の既定値
+
+初回起動時はユーザー設定がなければコメント化サンプルを自動生成します。`TMADO_NO_CONFIG_SAMPLE=1` で無効化できます。テストでは実 HOME を汚さないよう一時ディレクトリを使ってください。
+
+### 保存先
+
+| データ | パス | 扱い |
+|---|---|---|
+| ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | disposable。削除可 |
+| OneDrive トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`） | 状態データ。Unix は `0600` |
+
+- 詳細は [`docs/cache-storage-design.md`](docs/cache-storage-design.md) を参照してください。
+- 旧 `metadata.db` / `./dd4x_cache.db` / 旧トークン配置からの移行フォールバックはありません（公開前の方針）。
+- 新しい実行時ファイルを追加する場合は `src/core/paths.rs` にパス解決を追加し、キャッシュと状態データの性質を分けてください。
+
+## 拡張ガイド
+
+### 新しい StorageBackend の追加
+
+1. `src/core/` に構造体を作り `StorageBackend` を実装する:
+   - `list_directory`: ディレクトリ一覧と `FileMetadata` を返す
+   - `get_metadata`: 1ファイル/ディレクトリのメタデータを返す
+   - `calculate_hash`: コンテンツの一意ハッシュを返す
+   - `read_file` / `read_range`: 全内容・部分読み込み
+   - `write_file` / `delete_file`: 書き込み・削除。失敗ステータスは必ずエラーにする
+   - `kind` / `capabilities`: 種別と対応操作を返す
+   - `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`: 高レベル操作。`OperationContext` で進捗・キャンセルを通知し、未対応は明示エラーにする
+   - `scope_id`: キャッシュ名前空間（リモートは接続先ごとに分離）
+2. `src/core/config.rs` に必要な設定を追加し、既定値と `tmado.toml.sample` を更新する。
+3. TUI のパススキーム解析・ナビゲーション（例: `od://`, `rc://`, `ssh://`）とバックエンド生成箇所を更新する。バックエンドは `Send + Sync` であること。
+4. クラウドバックエンドでは並列タスクから共有される前提で、認証トークン更新などの共有状態を排他制御する。
+5. `wiremock` などで外部 API をモックし、通常ケースとエラーケースのテストを追加する。
+6. 実環境でのスモークテスト手順を `README.md` / 本ガイド / 設計ドキュメントに反映する。
+
+### 新しい設定キーの追加
+
+1. `src/core/config.rs` の適切な構造体に `#[serde(default = "...")]` 付きでフィールドを追加する。
+2. 既定値関数と `Default` 実装を更新する。
+3. `tmado.toml.sample` と `src/core/config_template.toml` にコメント付きで追記する。
+4. `README.md` の設定表を更新する。
+5. 既定値・部分指定・上書き・互換エイリアス（必要な場合）のテストを追加する。
+
+### 新しい機能/設計変更
+
+- 仕様が複雑な機能や挙動変更は、実装前に `docs/` に設計ドキュメントを追加する。
+- 既存の設計ドキュメントと実装がズレたら、実装更新時にドキュメントも更新する。
+- UI 変更は狭い画面・キーボード/マウス両方・リモートバックエンドでも破綻しないか検討する。
+- ユーザーに見える変更は `README.md`、開発者向け変更は `AGENTS.md` / `GEMINI.md` に反映する。
+
+## テスト・検証
+
+- 基本は `cargo test`。テストは各モジュール内の `#[cfg(test)] mod tests` に置く。
+- 一時ファイル/DB は `tempfile` の一時ディレクトリを使い、実 HOME / XDG / CWD を汚さない。
+- 外部 API（OneDrive）は `wiremock` でモックする。
+- 画像プレビューは `tests/fixtures/visual/` のフィクスチャでデコード・サイズ上限・Halfblocks 描画を検証する。出典とライセンスは同ディレクトリの `README.md` に記載する。
+- `src/tui/mod.rs` の `bench_preview_speed_comparison` は手動用の `#[ignore]` テストです。
+- カバレッジ目標は 80% 以上（`cargo-tarpaulin`）。新機能追加時はテストを追加する。
+
+### ヘッドレス環境での視覚的検証
+
+GUI や端末エミュレーターがない環境では、仮想ディスプレイ上で端末を動かしスクリーンショットを取得して検証できます。必要なツール例: `Xvfb`, `xterm`, `kitty`, `WezTerm`, `imagemagick` (`import`, `convert`), `xdotool`, `tmux`。
+
+- TUI スナップショット: `Xvfb :99 ...` → `xterm`/`kitty`/`wezterm` でビルド済みバイナリを起動 → `DISPLAY=:99 import -window root out.png` でキャプチャする
+- プロトコル別確認:
+  - Sixel: `xterm -ti vt340`（DA 応答に `4` を含む）
+  - Halfblocks: `xterm -ti vt100`
+  - Kitty: `kitty`（ソフトウェア GL 環境では `LIBGL_ALWAYS_SOFTWARE=1`）
+  - iTerm2: WezTerm（ソフトウェア GL 環境では `LIBGL_ALWAYS_SOFTWARE=1`, `libegl1` が必要）
+- tmux 内では端末クエリが外側端末へ届かず Halfblocks にフォールバックするため、Sixel/Kitty/iTerm2 の確認は tmux を挟まず直接実行する
+- キー操作は tmux の `send-keys` が安定。スクリーンショットは `tmux capture-pane -p -e` でも取得可能（ANSI 色付き、画像プロトコル本体は不可）
+
+## 開発ワークフロー
+
+- 作業単位（機能・設計・修正）ごとにブランチを分け、コミット履歴から変更内容を追えるようにする。
+- `main` / `master` へのマージはメンテナーが行う。作業ブランチから直接マージしない。
+- 仕様変更は設計ドキュメント、実装、テスト、設定サンプル、README/AGENTS を同じ変更単位で揃える。
+- 既存機能・設定・Action の後方互換を維持する。互換性を壊す変更が必要な場合は、理由と移行方針をドキュメント化する。
+- コミット前に `cargo test` と `cargo build` を実行し、可能なら `cargo build --release` も確認する。
+- ユーザー向けドキュメントと開発者向けドキュメントの責務を混在させない（ユーザー向けは `README.md`、開発者向けは本ファイルと `GEMINI.md`、設計詳細は `docs/`）。
+
+## 設計ドキュメント一覧
+
+| ドキュメント | 内容 |
+|---|---|
+| [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) | Backend Operation / Shell Action / capability / 任意 sudo の設計 |
+| [`docs/cache-storage-design.md`](docs/cache-storage-design.md) | キャッシュ DB・状態データの保存先、TTL/LRU 整理、障害時フォールバック |
+| [`docs/edit-recovery-design.md`](docs/edit-recovery-design.md) | Edit/Terminal のエスケープ、デタッチ、復帰設計 |
+| [`docs/file-info-popup-design.md`](docs/file-info-popup-design.md) | ファイル情報ポップアップと取得項目 |
+| [`docs/image-preview-performance-design.md`](docs/image-preview-performance-design.md) | 画像デコード/エンコード worker、キャッシュ、先読み設計 |
+| [`docs/loading-indicators-design.md`](docs/loading-indicators-design.md) | 非同期ディレクトリローダー、Activity、未実装の blocking 処理対策 |
+| [`docs/ssh-remote-filer-design.md`](docs/ssh-remote-filer-design.md) | SSH リモートファイラー、SFTP、監視、リモート実行 |
+| [`docs/statusbar-task-navigation-design.md`](docs/statusbar-task-navigation-design.md) | ステータスバー、通知、マーキー、ビュー履歴 |
+| [`docs/task-failure-interactive-design.md`](docs/task-failure-interactive-design.md) | タスク失敗詳細、対話 Action、終了復元 |
+| [`docs/task-search-pane-ui-design.md`](docs/task-search-pane-ui-design.md) | Search Results / Tasks のペイン操作 |
+| [`docs/ui-mouse-terminal-design.md`](docs/ui-mouse-terminal-design.md) | マウス操作、Preview/Edit、Guide、狭い画面対応 |
+
+## 既知の制約・未完了項目
+
+リリース前に確認・解消を検討している項目:
+
+- `delete_marked` / `mark_smart` はまだ UI 上で直接 await しており、`TaskKind::DeleteFiles` / `TaskKind::SmartMark` への統合が未完了（`docs/loading-indicators-design.md` §4）
+- Terminal/Edit 開始時のプレースホルダ、パス補完の非同期化、起動時 SSH 接続メッセージは未実装
+- RPC はローカル読み取り系メソッドのみで、`127.0.0.1:5000` 固定・起動時常時起動。リリース前に既定挙動/設定/無効化方法を決定する
+- 複数 SSH ホストの同時接続・ローカル↔SSH の同時切替、バックエンド間転送は対象外
+- 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
+- PTY ベース E2E テストは `feature/e2e-tests` にあり、現行 `tmado`・現行 XDG 配置への移植待ち
+- Windows は未対応。macOS など Unix 系もリリース前にビルド確認が必要
+- 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）
+- 一部の設計ドキュメントに実装状況とズレた記述が残っている（リリース前に更新する）
