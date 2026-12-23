@@ -1073,3 +1073,162 @@ Previewペインのダブルクリックでエディタ/ターミナル（Edit�
   衝突検出ルールの詳細（起動時警告＋既定F5フォールバック案）。
 - 画像Fit/Actual切替の将来ジェスチャー（Edit用ダブルクリック・画像禁止と衝突しない
   操作の決定）。
+
+## 13. 追加UI改善設計（Filesホイール量・Refreshマウス・右クリック拡張）
+
+### 13.1 Filesリストのホイール移動量
+
+現状はExplorer / Search / Tasks / Duplicatesの一覧ホイールが1ノッチあたり3行移動し、
+体感が大きすぎる。Files系の一覧は1ノッチ=1行へ統一する。
+
+| 対象 | 変更後の1ノッチ移動量 |
+|---|---:|
+| Explorerファイル一覧 | 1行 |
+| Search結果一覧 | 1行 |
+| Tasks履歴一覧 | 1行 |
+| Duplicates Groups一覧 | 1行 |
+| Duplicates Paths一覧 | 1行 |
+| ActionMenu | 1項目（現状維持） |
+| Previewテキストスクロール | 3行（現状維持） |
+| Preview画像パン | 現状維持（3ステップ） |
+| Guideスクロール | 3行（現状維持） |
+
+- `config.reverse_scroll = true` の場合は全一覧で上下方向を反転する
+  （現状Duplicatesの手動計算だけ反転が抜けているため統一する）。
+- ホイールで選択行が変わらない場合（先頭/末尾でクランプ）は `update_preview()` を
+  呼び出さず、不要な再読込・再エンコードを発生させない。
+- Shift+ホイール等の拡張移動は今回は追加しない。キーボードのPageUp/PageDown/Shift+上下は
+  現状の移動量を維持する。
+- 実装は共通ヘルパー `wheel_list_step()`（`delta = ±1`）に集約し、各コンポーネントで
+  個別に `3` をハードコードしない。
+- テスト:
+  - 各一覧で1ノッチが1行移動し、先頭/末尾でクランプされる
+  - reverse_scroll時の方向反転
+  - クランプ時に `update_preview` が呼ばれない（request_id不変）
+  - Preview/Guideのスクロール量が3のままであること
+
+### 13.2 StatusBarの `[R/F5] Refresh` クリック
+
+既存の `[h] Guide` クリックと同じ仕組みで、StatusBarのRefreshヒントをクリック可能にする。
+
+- StatusBarのヒントを `StatusHintPart { text, action: Option<StatusHintAction> }` の列へ構造化する:
+
+```rust
+enum StatusHintAction {
+    OpenGuide,
+    Refresh,
+}
+```
+
+- 表示ラベルは現在の設定に追従する:
+  - 既定: `[R/F5] Refresh `
+  - `refresh_alt_key` 変更時: `[R/F6] Refresh `
+  - 代替キー無効時: `[R] Refresh `
+  - Terminal/Editフォーカス中はRefreshヒント自体を表示しない（子プロセスへ転送されるため）
+- 描画時に最終表示文字列内のRefresh/Guide部分文字列の位置から
+  `UiLayout.status_refresh_rect` / `status_guide_rect` を計算する。
+  - 狭い画面で左側ヒントを省略しても、右端のRefreshとGuideは可能な限り残す。
+  - 両方を表示できない極端な幅ではGuide優先、RefreshはRectなし（クリック無効）。
+- マウス動作:
+  - 左クリックが `status_refresh_rect` 内 → `is_refresh_shortcut` と同じ
+    `App::refresh_current_view()` を実行する（キーボード `R` / 代替キーと完全に同一処理）
+  - Refresh失敗時は `NotificationLevel::Error` を表示
+  - 左クリックが `status_guide_rect` 内 → Guideを開く（既存）
+  - StatusBar上のその他クリックは消費して何もしない
+  - モーダル表示中は排他入力レイヤーが優先され、StatusBarクリックはモーダルに消費される
+- `StatusBarComponent::handle_mouse` は同期的な `bool` ではなく
+  `StatusBarAction::{None, Consume, OpenGuide, Refresh}` を返し、run loop側で
+  asyncなRefreshを実行する。
+- テスト:
+  - Refreshヒントクリックでディレクトリ再取得・選択保持・プレビュー更新が行われる
+  - キーボードR/F5と結果が一致する
+  - 代替キー設定変更・無効化でラベルとRectが追従する
+  - TerminalフォーカスではRefreshヒント/Rectが存在しない
+  - モーダル表示中のStatusBarクリックでRefreshが実行されない
+  - GuideヒントクリックとのRect重複がない
+
+### 13.3 右クリックメニューへのショートカット追加
+
+既存の右クリックメニューは `config.actions` のみを表示している。
+ファイル操作・アプリ操作の主要ショートカットをセクション付きで追加する。
+
+#### メニューモデル
+
+```rust
+enum ContextMenuGroup {
+    File,
+    Tools,
+    Actions,
+}
+
+struct ContextMenuItem {
+    group: ContextMenuGroup,
+    label: String,
+    shortcut: Option<String>, // 例: "Enter", "e", "R / F5"
+    enabled: bool,
+    disabled_reason: Option<String>,
+    action: ContextMenuAction,
+}
+
+enum ContextMenuAction {
+    Open,
+    Edit,
+    FocusPreview,
+    ToggleMark,
+    Refresh,
+    KeywordSearch,
+    DuplicateSearch,
+    GoToPath,
+    TaskHistory,
+    ConfiguredAction(usize),
+}
+```
+
+- メニュー項目は描画時にApp状態（選択エントリ、画像表示中か、マーク状態、
+  `refresh_alt_key`、`config.actions`）から動的に生成する。
+- 表示順（Explorerのファイル右クリック時）:
+
+| Group | ラベル | ショートカット表示 | 有効条件 / 動作 |
+|---|---|---|---|
+| File | Open | Enter | 選択エントリを開く（Dirは移動、archiveはPreview、fileは既存Enter動作） |
+| File | Edit | e | 通常ファイル。画像表示中・ディレクトリは無効（理由表示） |
+| File | Preview | Tab | Previewへフォーカス |
+| File | Mark / Unmark | Space | 選択中ファイルのマーク状態でラベル切替 |
+| Tools | Refresh | R / alt | `refresh_current_view()` |
+| Tools | Keyword Search | s | Search入力へ |
+| Tools | Duplicate Search | d | 重複検索を開始 |
+| Tools | Go to Path | g | Path入力へ |
+| Tools | Task History | t | Tasksビューへ |
+| Actions | 各 `config.actions` | 設定shortcut | 既存のAction実行/フォーム表示 |
+
+- セパレータでGroupを区切り、Action追加時は既存どおり短縮キー表示を併記する。
+- Editが無効な場合（画像表示中など）はグレー表示し、選択・実行しない。
+  クリック時は何もせず消費する（必要ならInfo通知で理由を表示）。
+- 各メニュー操作はキー処理と重複実装せず、共通のAppメソッドへ委譲する:
+  - `App::activate_selected_entry()` をExplorerのEnter処理から抽出して Open で使用
+  - Editは `open_in_editor()`（画像抑止ガードを共有）
+  - Markは `toggle_mark()` + `update_preview()`
+  - Refreshは `refresh_current_view()`
+  - Search/Path/Tasksは既存の入力モード/ビュー遷移と同一処理
+- キーボード/マウス操作:
+  - Up/Down/PageUp/PageDownとホイールは「有効な項目」だけを移動し、セパレータ/無効項目をスキップ
+  - Enter/クリックで実行。無効項目クリックは消費して何もしない
+  - 外側クリックは従来通り消費して何もしない
+  - Esc/qで閉じる
+- 見た目・レイアウト:
+  - 幅は `max(label幅) + 2 + max(shortcut幅) + 余白` から計算し、
+    端末幅へクランプ（最小25、最大は端末幅-2）
+  - 高さは行数+枠2を端末高さへクランプし、12行超はスクロールバー+タイトル範囲表示
+  - ラベルは左、ショートカットは右寄せで表示（例: ` Refresh              R / F5 `）
+  - タイトルは ` Actions & Shortcuts (start-end/total) ` のように範囲表示
+- 将来拡張:
+  - 同じ `ContextMenuItem` モデルでSearch/Tasks/Duplicatesの右クリックメニューも追加可能
+    （Search: Jump/Open location、Tasks: Open/Cancel、Duplicates: Mark All/Invert/Delete 等）
+  - 今回はExplorerの右クリックメニュー拡張を実装対象とする
+- テスト:
+  - メニュー項目の生成順・ショートカット表示・Mark/Unmarkラベル切替
+  - 画像表示中にEditが無効になりクリックで何も起きない
+  - 各項目実行が対応キー操作と同じApp状態になること
+  - セパレータ/無効項目のキーボードスキップ、ホイール移動、外側クリック無反応
+  - 狭い端末での幅/高さクランプ、スクロールバー/範囲表示、クリック座標一致
+  - 既存のAction実行・Actionフォーム遷移が壊れないこと
