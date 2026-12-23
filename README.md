@@ -493,4 +493,8 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 
 ## ライセンス
 
-ライセンスはリリース前に確定します。
+tmado は [Apache License 2.0](LICENSE) の下で配布されています。
+
+Copyright 2026 okinjp
+
+詳細は [`LICENSE`](LICENSE) および [`NOTICE`](NOTICE) を参照してください。

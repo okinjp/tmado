@@ -2,6 +2,10 @@
 name = "tmado"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+authors = ["okinjp"]
+description = "Terminal file manager for local, SSH, OneDrive, and rclone storage"
+readme = "README.md"
 
 [dependencies]
 # Async
