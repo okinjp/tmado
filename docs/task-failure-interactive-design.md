@@ -6,7 +6,7 @@
    Task Details で確実に確認できるようにする。
 2. Action / Task の実行中にパスワードプロンプト（sudo 等）、確認入力、SSH パスフレーズ、
    対話的コマンドへ応答できるようにする。
-3. Action 単位の一時的な特権昇格（`sudo`）を、パスワードを dd4x に保存せず
+3. Action 単位の一時的な特権昇格（`sudo`）を、パスワードを tmado に保存せず
    PTY 上の通常の sudo プロンプトとして実行できるようにする。
 4. 遠隔（SSH）Action/Task でも同じ体験を提供し、ローカル実行と同じ入出力経路を使う。
 5. 正常終了・エラー終了・panic・終了シグナル時に端末モード/マウス/代替画面を確実に復元し、
@@ -165,10 +165,10 @@ impl App {
 - 対話入力の表示・入力先は既存の **Terminal ペイン（PTY）** を再利用する。
   TUI 内に別の入力欄を新設して秘密情報を保持するのではなく、sudo / SSH / コマンド自身が
   制御端末を介してプロンプトを出し、ユーザーが Terminal へ直接入力する。
-- dd4x はパスワード・パスフレーズを変数・ログ・Task 説明・コマンド引数・
+- tmado はパスワード・パスフレーズを変数・ログ・Task 説明・コマンド引数・
   永続ファイルへ保存しない。
 - 特権昇格は Action 単位の明示設定で `sudo` をラップするだけに留め、
-  dd4x 全体を root 化する状態は持たない。
+  tmado 全体を root 化する状態は持たない。
 
 ### 3.2 ActionConfig 拡張
 
@@ -256,14 +256,14 @@ pub struct ActionConfig {
   sudo が `/dev/tty` に対して出す通常のパスワードプロンプトを PTY 上にそのまま表示し、
   ユーザーが Terminal へ入力する。
 - sudo の認証キャッシュ（timestamp_timeout）は OS/リモート側の sudoers 設定に従う。
-  dd4x は `sudo -k` を自動実行しない（ユーザーの他作業の認証状態を壊さないため）。
-  「一時的」は dd4x が資格情報や root シェル状態を保持しないことを意味する。
+  tmado は `sudo -k` を自動実行しない（ユーザーの他作業の認証状態を壊さないため）。
+  「一時的」は tmado が資格情報や root シェル状態を保持しないことを意味する。
   キャッシュを無効化したい場合は sudoers 側で `timestamp_timeout=0` を設定する旨を
   README/Guide に記載する。
 - SSH モード:
   - 既存 `SshConnectionSpec` の `BatchMode=yes` は SSH 自体の認証を非対話にするが、
     リモートで起動した `sudo` のプロンプトは `ssh -tt` の PTY 上で動作する。
-  - dd4x の追加オプション次第でリモート sudo の設定に従う。
+  - tmado の追加オプション次第でリモート sudo の設定に従う。
 - 将来の `doas` / `pkexec` 等は `ElevationMode` の追加で拡張可能にする。
 - 失敗時は §2 の failure summary/detail に終了コードと端末出力末尾を保存する
   （sudo のプロンプト表示は含まれ得るが、入力したパスワードは端末エコーされない）。
@@ -325,9 +325,9 @@ pub struct ActionConfig {
   パスワードは sudo 等の TTY プロンプトで入力する。
 - 入力キーをログに残さない。Terminal フォーカス中のキー入力は既存どおり
   PTY へ送るだけで `input_value` 等へ保持しない。
-- TTY のエコー無効は sudo / ssh / 子プログラムに任せる。dd4x は表示文字を
+- TTY のエコー無効は sudo / ssh / 子プログラムに任せる。tmado は表示文字を
   マスクする処理を持たず、子がエコーしない入力は画面にも残らない。
-- 失敗時の端末出力末尾は Task 詳細でのみ表示し、ログ・`dd4x.toml`・キャッシュ DB へ
+- 失敗時の端末出力末尾は Task 詳細でのみ表示し、ログ・`tmado.toml`・キャッシュ DB へ
   永続化しない。Task 履歴の保持上限で消える。
 - Terminal 出力の表示・保存時も制御文字をそのまま画面へ再注入しないよう、
   取得した文字列は vt100 が解釈済みのセル内容由来にする。
@@ -351,7 +351,7 @@ pub struct ActionConfig {
   - 既存 `remote_command_in_dir` に elevation ラッパーを追加できるようにする。
 - `TaskComponent`:
   - `[TTY]` マーカー、Details の Interaction/Error Detail 表示。
-- Guide / README / GEMINI / `dd4x.toml.sample`:
+- Guide / README / GEMINI / `tmado.toml.sample`:
   - 対話入力・sudo 昇格・パスワード非保存・Task 失敗詳細の説明を追加。
 
 ## 4. 異常終了時の端末復元・入力残滓対策
@@ -496,7 +496,7 @@ pub struct ActionConfig {
 
 ## 7. 対象外 / 将来
 
-- dd4x 内でのパスワード保存・キーチェーン連携・askpass GUI
+- tmado 内でのパスワード保存・キーチェーン連携・askpass GUI
 - sudo 以外の昇格（doas / pkexec / su）は `ElevationMode` 追加で対応
 - 複数対話タスクを同時表示するタブ/分割画面（Tasks から 1 つずつアタッチ）
 - PTY 出力を解析した厳密な「入力待ち」自動判定（通知は対話タスクの存在/更新のみ）

@@ -22,7 +22,7 @@ pub struct TokenData {
 }
 
 pub fn default_token_path() -> PathBuf {
-    crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/onedrive_token.json"))
+    crate::core::expand_path(&PathBuf::from("~/.cache/tmado/onedrive_token.json"))
 }
 
 pub fn save_token(path: &std::path::Path, token: &TokenData) -> Result<()> {

@@ -54,7 +54,7 @@ pub async fn run_tui(
     config_path: Option<PathBuf>,
     ssh_cli: SshCliOptions,
 ) -> Result<()> {
-    let db_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/metadata.db"));
+    let db_path = crate::core::expand_path(&PathBuf::from("~/.cache/tmado/metadata.db"));
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1235,7 +1235,7 @@ mod tests {
         let dir = tempdir()?;
         let db_dir = tempdir()?;
         let db_path = db_dir.path().join("test.db");
-        let config_path = db_dir.path().join("dd4x.toml");
+        let config_path = db_dir.path().join("tmado.toml");
         std::fs::write(&config_path, "[tasks]\nmax_concurrent = 1\n")?;
         std::fs::write(dir.path().join("a.txt"), "needle one")?;
 
@@ -2608,7 +2608,7 @@ mod tests {
         assert!(text.contains("Information"));
         assert!(text.contains("Image protocol"));
         assert!(text.contains("Halfblocks"));
-        assert!(text.contains("dd4x"));
+        assert!(text.contains("tmado"));
 
         let cycle = Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
         guide.handle_event(&cycle, &mut app).await?;

@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn test_parse_onedrive_auth_flag() {
-        let args = Args::try_parse_from(["dd4x", "--onedrive-auth"]).unwrap();
+        let args = Args::try_parse_from(["tmado", "--onedrive-auth"]).unwrap();
         assert!(args.onedrive_auth);
         assert_eq!(args.path, PathBuf::from("."));
     }
@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn test_parse_ssh_flags() {
         let args = Args::try_parse_from([
-            "dd4x",
+            "tmado",
             "--ssh",
             "alice@example.com:2222",
             "--ssh-option",
@@ -155,6 +155,6 @@ mod tests {
         assert_eq!(args.ssh_identity, Some(PathBuf::from("/tmp/key")));
         assert_eq!(args.ssh_jump.as_deref(), Some("jump"));
         assert_eq!(args.path, PathBuf::from("/srv"));
-        assert!(Args::try_parse_from(["dd4x", "--ssh", "host", "--onedrive-auth"]).is_err());
+        assert!(Args::try_parse_from(["tmado", "--ssh", "host", "--onedrive-auth"]).is_err());
     }
 }

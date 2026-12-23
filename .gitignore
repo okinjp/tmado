@@ -4,7 +4,7 @@
 
 # --- Project Specific ---
 .env
-dd4x.toml
+tmado.toml
 *.db
 *.db-journal
 *.log

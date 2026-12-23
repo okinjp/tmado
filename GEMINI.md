@@ -1,10 +1,10 @@
-# DD4X Developer Notes
+# tmado Developer Notes
 
-DD4X は Rust で実装されたモジュール式ファイルマネージャーです。この文書は外部開発者向けの実装メモです。利用者向けの機能・設定方法は `README.md` を参照してください。
+tmado は Rust で実装されたモジュール式ファイルマネージャーです。この文書は外部開発者向けの実装メモです。利用者向けの機能・設定方法は `README.md` を参照してください。
 
 ## アーキテクチャ
 
-Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同期処理には `tokio` を使用します。
+Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同期処理には `tokio` を使用します。
 
 ### モジュール構成
 
@@ -19,7 +19,7 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
 - `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、一括/個別コマンド生成）。
 - `src/core/archive.rs`: zip / tar / tar.gz の内容一覧（`StorageBackend::read_range` を使用）。
-- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`DD4X_NO_CONFIG_SAMPLE=1` で無効化)。
+- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
 - `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
 - `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
 - `src/tui/app.rs`: `App` 状態、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
@@ -59,12 +59,12 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 読み込み優先順位（先勝ち）:
 
 1. `--config` で明示指定されたファイル
-2. カレントディレクトリの `dd4x.toml`
-3. ユーザーワイド設定: `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）
+2. カレントディレクトリの `tmado.toml`
+3. ユーザーワイド設定: `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時は `~/.config/tmado/config.toml`）
 4. デフォルト値
 
 - `serde` の `#[serde(default = "...")]` により部分指定を可能にする。新しいキーには必ずデフォルト値を用意する。
-- `dd4x.toml.sample` にサンプルを追記する。
+- `tmado.toml.sample` にサンプルを追記する。
 - 互換性のため旧トップレベル `preview_max_size` も受け付ける（`[preview] max_size` を推奨）。
 
 ### プレビュー設定（既定値）
@@ -123,8 +123,8 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
 
 ## SSH リモートファイラーモード
 
-- dd4x はローカルで動作し、OpenSSH の `ssh` バイナリと SFTP サブシステム経由でリモートを操作する。リモートに dd4x は不要。
-- 起動: `dd4x ssh://[user@]host[:port]/path` または `dd4x --ssh [user@]host[:port] [--path PATH]`。`App::new_with_options` に `SshCliOptions` を渡し、`run_tui` は接続検証を alternate screen 前に済ませる。
+- tmado はローカルで動作し、OpenSSH の `ssh` バイナリと SFTP サブシステム経由でリモートを操作する。リモートに tmado は不要。
+- 起動: `tmado ssh://[user@]host[:port]/path` または `tmado --ssh [user@]host[:port] [--path PATH]`。`App::new_with_options` に `SshCliOptions` を渡し、`run_tui` は接続検証を alternate screen 前に済ませる。
 - ファイル操作 (`SshBackend`): `ssh -T ... -s <dest> sftp` 上の最小 SFTP v3 クライアント。`SftpPool` は `pool_size`（既定2）の永続セッションを持ち、冪等操作は transport error 時に1回再接続、write/delete は自動再試行しない。attrs から `FileMetadata` を生成し、symlink のみ `stat` を追加。`preview_policy=Remote`, `supports_local_watch=false`, `scope_id=ssh://user@host:port`。
 - SSHオプション: `--ssh-option KEY=VALUE`（`-o`）、`--ssh-arg ARG`（`-`始まりの1トークン）、`--ssh-config`/`--ssh-identity`/`--ssh-jump`（`-F`/`-i`/`-J`）。優先順位は CLI → `[storage.ssh].options` → 既定値（OpenSSHの先勝ちを利用）。全サブプロセスで同じ解決済み引数を使う。ControlMasterは必須・自動管理せず、ユーザー設定を尊重。
 - パス: SSHモードでは相対/`~`/絶対をリモート基準で解決し `std::fs` を使わない。`Go to Path` は同一接続先のリモートパスのみ許可（別ホスト/別スキームはエラー）。ローカルモードから `ssh://` への切替は可。
@@ -195,7 +195,7 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
 - `src/core/file_info.rs`: `FileInfo` / `FileKind` / サイズ・mode・時刻フォーマッタ・制御文字サニタイズ。`StorageBackend::get_file_info` はデフォルトで `get_metadata` から変換し、Local は Unix stat + `getpwuid_r`/`getgrgid_r` + `readlink`、SSH は SFTP attrs + `READLINK` + `getent` による best-effort 名前解決（キャッシュ付き）。
 - `src/tui/components/file_info.rs`: `i` で開く排他ポップアップ (`InputLayer::FileInfo`)。非同期 `BackendEvent::FileInfoLoaded`、request_id 照合、`R` 再取得、スクロール、狭い画面クランプ。Explorer/Search/Duplicates/Preview の `i` と右クリック `Info` から開く。
 - 失敗情報: `TaskFailure { summary, detail }`、`TaskUpdate::Failed(TaskFailure)`、`TaskRecord.failure`。`process_task_events`/`apply_task_event` で Error 通知（`Task #id (description) failed: summary`）を一元化。Terminal 終了時はセッション削除前に `TerminalSession::screen_tail` で出力末尾を取得し Task Details に表示、BulkAction は stdout/stderr を末尾 8KiB 捕捉する。
-- Action 設定: `ElevationMode::{None,Sudo,Optional}` と `interactive: bool`。`elevation="optional"` は ActionForm の `Run with sudo` トグル（既定OFF、実行/キャンセル後リセット）。`sudo -- sh -c '<cmd>'` をローカル/SSHで実行し、パスワードは PTY 上の通常プロンプトで入力（dd4xは保存しない）。
+- Action 設定: `ElevationMode::{None,Sudo,Optional}` と `interactive: bool`。`elevation="optional"` は ActionForm の `Run with sudo` トグル（既定OFF、実行/キャンセル後リセット）。`sudo -- sh -c '<cmd>'` をローカル/SSHで実行し、パスワードは PTY 上の通常プロンプトで入力（tmadoは保存しない）。
 - 対話 Task: Terminal/Action は `[TTY]` 表示・Task Details の Interaction 行・detached 時の一度だけの Warning 通知。`TerminalSession::screen_tail` とプロセスグループ kill を追加。`interactive=true`/sudo の複数コマンドは 1 つの PTY スクリプトとして順次実行。
 - 終了復元: `TerminalGuard` が raw mode / マウス全モード / カーソル / 色 / alternate screen を復元し、panic hook（`panic="abort"` でも実行）と SIGTERM/SIGHUP/SIGINT/SIGQUIT の tokio signal で通常終了経路へ合流。`EventHandler::shutdown` で入力スレッド停止＋キュー破棄し、`tcflush(TCIFLUSH)` で type-ahead を除去。
 
@@ -235,8 +235,8 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 ## OneDrive 認証
 
-- CLI からデバイスフロー認証を実行できる: `dd4x --onedrive-auth`。
-- トークンは `~/.cache/dd4x/onedrive_token.json` に保存され、`od://` パスを開く際に読み込まれる。
+- CLI からデバイスフロー認証を実行できる: `tmado --onedrive-auth`。
+- トークンは `~/.cache/tmado/onedrive_token.json` に保存され、`od://` パスを開く際に読み込まれる。
 - 認証には `[storage.onedrive]` の `client_id` / `tenant_id` / `redirect_uri` 設定を使用する。
 
 ## 既知の課題

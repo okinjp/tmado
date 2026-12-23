@@ -1,11 +1,11 @@
-# DD4X File Manager
+# tmado File Manager
 
-DD4Xは、Rustで書かれた高性能かつモジュール式のファイルマネージャーです。ローカルストレージとOneDriveのサポート、メタデータキャッシュによる重複ファイル検出、画像・テキスト・アーカイブのリッチなプレビュー、そしてモダンなTUI（Terminal UI）を特徴としています。
+tmadoは、Rustで書かれた高性能かつモジュール式のファイルマネージャーです。ローカルストレージとOneDriveのサポート、メタデータキャッシュによる重複ファイル検出、画像・テキスト・アーカイブのリッチなプレビュー、そしてモダンなTUI（Terminal UI）を特徴としています。
 
 ## 主な機能
 
 - **マルチバックエンド対応**: ローカルディスク、OneDrive、rclone、SSHリモートサーバーを操作可能。
-- **SSHリモートファイラーモード**: OpenSSH + SFTPでリモートサーバーをdd4xのインストールなしで閲覧・プレビュー・編集・検索可能。
+- **SSHリモートファイラーモード**: OpenSSH + SFTPでリモートサーバーをtmadoのインストールなしで閲覧・プレビュー・編集・検索可能。
 - **重複ファイル検出**: ファイルサイズによるグルーピングとBLAKE3ハッシュを用いた高速検索。
 - **メタデータキャッシュ**: SQLiteベースのキャッシュにより、2回目以降の重複検索を高速化。
 - **並列タスク**: 重複検索・キーワード検索の同時実行、上限キュー、タスク単位キャンセル、履歴。
@@ -28,8 +28,8 @@ DD4Xは、Rustで書かれた高性能かつモジュール式のファイルマ
 ### ビルド
 
 ```bash
-git clone https://github.com/youruser/dd4x.git
-cd dd4x
+git clone https://github.com/youruser/tmado.git
+cd tmado
 cargo build --release
 ```
 
@@ -48,40 +48,40 @@ OneDrive を `od://` で利用する前に、デバイスフローで認証し�
 ```bash
 cargo run -- --onedrive-auth
 # またはインストール後:
-dd4x --onedrive-auth
+tmado --onedrive-auth
 ```
 
-`dd4x.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `~/.cache/dd4x/onedrive_token.json` に保存されます。
+`tmado.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `~/.cache/tmado/onedrive_token.json` に保存されます。
 
 ### SSH リモートファイラーモード
 
-OpenSSHの鍵/ssh-agent/`~/.ssh/config`を使ってリモートサーバーを直接操作します。サーバー側にdd4xは不要で、SFTPサブシステムとシェルがあれば動作します。パスワードはdd4x内で入力しないため、事前に `ssh <host>` で接続確認するかssh-agentを利用してください。
+OpenSSHの鍵/ssh-agent/`~/.ssh/config`を使ってリモートサーバーを直接操作します。サーバー側にtmadoは不要で、SFTPサブシステムとシェルがあれば動作します。パスワードはtmado内で入力しないため、事前に `ssh <host>` で接続確認するかssh-agentを利用してください。
 
 ```bash
 # URI形式
-dd4x ssh://user@host/home/user
-dd4x ssh://user@host:2222/var/log
+tmado ssh://user@host/home/user
+tmado ssh://user@host:2222/var/log
 
 # --ssh 指定（パス省略時は設定の default_path、既定はリモートホーム）
-dd4x --ssh user@host
-dd4x --ssh user@host --path /var/log
-dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
+tmado --ssh user@host
+tmado --ssh user@host --path /var/log
+tmado --ssh host-alias          # ~/.ssh/config の Host エイリアス
 
 # SSHオプションを追加
-dd4x --ssh server --ssh-option ProxyJump=bastion \
+tmado --ssh server --ssh-option ProxyJump=bastion \
   --ssh-option IdentityFile=~/.ssh/id_ed25519 --path /srv
-dd4x ssh://server/srv --ssh-arg -4
-dd4x --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
+tmado ssh://server/srv --ssh-arg -4
+tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 ```
 
 - `--ssh-option KEY=VALUE`（複数可）: `ssh -o KEY=VALUE`
 - `--ssh-arg ARG`（複数可）: `ssh` の追加argv（`-`始まりのみ。attached形式推奨）
 - `--ssh-config PATH` / `--ssh-identity PATH` / `--ssh-jump DEST`: `-F` / `-i` / `-J`
-- 優先順位は CLI → `[storage.ssh].options` → dd4x既定値（`BatchMode=yes`、タイムアウト、keepalive）
+- 優先順位は CLI → `[storage.ssh].options` → tmado既定値（`BatchMode=yes`、タイムアウト、keepalive）
 - ControlMasterは必須ではなく自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
 - ファイル操作は永続SFTP、編集・端末・アクションは `ssh -tt` でリモート実行されます
 - リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
-- SSHモード中の `Go to Path` は同じ接続先のリモートパスのみ。別ホスト/別バックエンドへは新しいdd4xを起動してください
+- SSHモード中の `Go to Path` は同じ接続先のリモートパスのみ。別ホスト/別バックエンドへは新しいtmadoを起動してください
 
 ### キー操作
 
@@ -164,13 +164,13 @@ dd4x --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 
 ## 設定
 
-DD4Xは以下の優先順位で設定ファイルを参照します。
+tmadoは以下の優先順位で設定ファイルを参照します。
 
 1. `--config` で指定したファイル
-2. カレントディレクトリの `dd4x.toml`
-3. ユーザーワイド設定: `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）
+2. カレントディレクトリの `tmado.toml`
+3. ユーザーワイド設定: `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時は `~/.config/tmado/config.toml`）
 
-### 設定例 (`dd4x.toml`)
+### 設定例 (`tmado.toml`)
 
 ```toml
 theme_color = "Yellow"
@@ -335,10 +335,10 @@ backends = ["local", "ssh", "rclone", "onedrive"]
   `sudo` で実行します。パスワードは保存せず通常の端末プロンプトを使います。
 - `[[actions]]` は従来どおり Action 一覧を置き換えます。既定 Action を残して
   追加する場合は `[[extra_actions]]` を使ってください。
-- 初回起動時（`--config` 未指定・プロジェクト `dd4x.toml` なし・ユーザー設定なし）に
-  `$XDG_CONFIG_HOME/dd4x/config.toml`（未設定時は `~/.config/dd4x/config.toml`）へ
+- 初回起動時（`--config` 未指定・プロジェクト `tmado.toml` なし・ユーザー設定なし）に
+  `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時は `~/.config/tmado/config.toml`）へ
   コメント化された設定サンプルを自動生成します。既存ファイルは上書きしません。
-  `DD4X_NO_CONFIG_SAMPLE=1` で無効化できます。
+  `TMADO_NO_CONFIG_SAMPLE=1` で無効化できます。
 
 `[[actions]]` / `[[extra_actions]]` に指定できる Shell Action のフィールド:
 
@@ -354,7 +354,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 
 - `elevation = "optional"`: 実行のたびに ActionForm の `Run with sudo` トグル（既定OFF）で通常実行/`sudo`実行を選択します。
 - `elevation = "sudo"`: 常に `sudo -- sh -c '<command>'` で実行します（ローカル/SSH共通）。
-- パスワードは dd4x に保存せず、`sudo` の通常の端末プロンプトを Terminal ペインで入力します。`sudo` の認証キャッシュは OS/リモート側の sudoers 設定に従います。
+- パスワードは tmado に保存せず、`sudo` の通常の端末プロンプトを Terminal ペインで入力します。`sudo` の認証キャッシュは OS/リモート側の sudoers 設定に従います。
 - `interactive = true`（または sudo 選択時）の複数コマンドは、1つの PTY で順次実行し、途中失敗で停止します。通常の BulkAction は非対話で stdout/stderr を捕捉します。
 - 端末終了時は raw mode / alternate screen / マウスモードを復元し、終了時の未読キー入力は破棄します。SIGKILL 等の捕捉不能な終了時のみ `reset` が必要です。
 

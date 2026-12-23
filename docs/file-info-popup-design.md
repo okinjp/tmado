@@ -202,7 +202,7 @@ async fn get_file_info(&self, path: &PathBuf) -> Result<FileInfo> {
 
 - **Type**:
   - 基本種別: `Regular file` / `Directory` / `Symbolic link` / `Other`
-  - dd4x の拡張子判定による補助ラベル（`image`, `archive` 等）を括弧で付加。
+  - tmado の拡張子判定による補助ラベル（`image`, `archive` 等）を括弧で付加。
 - **Size**:
   - 数値は 3 桁区切り + bytes、併記で IEC 単位（KiB/MiB/GiB/TiB、小数 2 桁）。
   - ディレクトリは実サイズを `None` として `-` または非表示。

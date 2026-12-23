@@ -428,8 +428,8 @@ elevation = "optional"   # none | sudo | optional
 - Local はローカル PTY、SSH は `ssh -tt` 経由の PTY で実行し、既存の
   `sudo` プロンプト表示・キー入力・出力末尾取得・TaskFailure 詳細・
   プロセスグループ kill をそのまま利用する。
-- パスワードは dd4x が保持・引数渡し・ログ出力しない（既存 §対話 Action と同じ）。
-  sudo の timestamp キャッシュは OS / リモート sudoers に従い、dd4x は `sudo -k` を
+- パスワードは tmado が保持・引数渡し・ログ出力しない（既存 §対話 Action と同じ）。
+  sudo の timestamp キャッシュは OS / リモート sudoers に従い、tmado は `sudo -k` を
   自動実行しない。`elevation = "optional"` の通常実行では sudo を呼ばないため、
   毎回パスワードを要求しない。
 - 特権アダプタの進捗は外部コマンドの出力からはファイル単位で取れないため、
@@ -469,7 +469,7 @@ OneDrive/rclone では ActionMenu に無効理由付きで表示されるよう�
 #### 設定サンプルにコメントで載せる応用例
 
 `Convert to WebP` は外部ツール依存があるため既定有効にせず、生成される設定サンプル
-（§4.6）および `dd4x.toml.sample` にコメント例として載せる。
+（§4.6）および `tmado.toml.sample` にコメント例として載せる。
 
 ```toml
 # [[extra_actions]]   # 既定 Action を残したまま追加
@@ -491,7 +491,7 @@ OneDrive/rclone では ActionMenu に無効理由付きで表示される。
 
 ### 4.6 初回起動時のユーザー設定サンプル生成
 
-ユーザー設定ファイルがまだ無い初回起動時に、ユーザー設定（XDG または `~/.config/dd4x/config.toml`）
+ユーザー設定ファイルがまだ無い初回起動時に、ユーザー設定（XDG または `~/.config/tmado/config.toml`）
 へサンプルを自動生成できるようにする。ユーザーが各設定項目と Action の書き方を
 すぐ確認できるようにすることが目的。
 
@@ -499,27 +499,27 @@ OneDrive/rclone では ActionMenu に無効理由付きで表示される。
 
 - 通常の TUI 起動時（`--onedrive-auth` 等の補助 CLI では行わない）。
 - `--config` が明示されていない。
-- カレントにプロジェクト設定 `dd4x.toml` が存在しない。
+- カレントにプロジェクト設定 `tmado.toml` が存在しない。
 - ユーザー設定ファイルが存在しない。
 - ユーザー設定パスが解決できる（XDG_CONFIG_HOME または HOME がある）。
 - 上記条件を満たさない場合・作成失敗時は何も上書きせず、起動を継続する
   （権限エラー等は warning ログのみ。設定が無くてもデフォルトで動作する）。
 - 既存ファイルは絶対に上書きしない。書き込みは一時ファイル + `create_new`/rename で
   原子的に行い、途中失敗で壊れたファイルを残さない。
-- テスト・CI で実 HOME を汚さないよう、環境変数 `DD4X_NO_CONFIG_SAMPLE=1` で無効化可能にする。
+- テスト・CI で実 HOME を汚さないよう、環境変数 `TMADO_NO_CONFIG_SAMPLE=1` で無効化可能にする。
   生成ロジックはパスを引数に取る純粋な関数としてテストする。
 
 #### ファイル内容: 初期値+コメント化サンプル
 
 **推奨は「全設定をコメントで初期値表示し、動作はコード既定のまま」**とする。
-アクティブな初期値を大量に書き出すと、将来の dd4x 更新で既定値・既定 Action が
+アクティブな初期値を大量に書き出すと、将来の tmado 更新で既定値・既定 Action が
 変わってもユーザーファイル側が固定されてしまうため。ファイルヘッダーで
 「`#` を外した項目だけが有効。コメント中の値は現在の既定値」と明記する。
 
 ```toml
-# dd4x user configuration sample (generated on first launch)
+# tmado user configuration sample (generated on first launch)
 # Uncomment a line to override the built-in default.
-# Existing file is never overwritten by dd4x.
+# Existing file is never overwritten by tmado.
 
 # --- General ---
 # theme_color = "Yellow"
@@ -571,7 +571,7 @@ OneDrive/rclone では ActionMenu に無効理由付きで表示される。
 - `[[extra_actions]]` をコメント解除すると既定 Action を残したまま追加できる。
 - `[[actions]]` をコメント解除した場合は従来どおり Action 一覧を置き換えるため、
   テンプレートのコメントで明示する。
-- `dd4x.toml.sample` と生成テンプレートは同じ内容を維持する（埋め込みテンプレート
+- `tmado.toml.sample` と生成テンプレートは同じ内容を維持する（埋め込みテンプレート
   ファイルをバイナリへ `include_str!` し、テストで主要項目・初期値の一致を確認）。
 
 #### テスト
@@ -579,7 +579,7 @@ OneDrive/rclone では ActionMenu に無効理由付きで表示される。
 - 一時 HOME/XDG で未作成時に期待パスへ生成され、主要セクション・コメント例・
   ヘッダーが含まれること。
 - 2回目の起動で既存ファイルが上書きされないこと（内容変更後も不変）。
-- `--config` 指定・プロジェクト `dd4x.toml` あり・既存ユーザー設定あり・
+- `--config` 指定・プロジェクト `tmado.toml` あり・既存ユーザー設定あり・
   HOME/XDG なし・書き込み不可では生成されず、起動エラーにならないこと。
 - 生成ファイルがそのまま `Config::load` でデフォルト設定として解釈できること。
 - `[[extra_actions]]` を有効にすると既定 Action が残ったまま追加されること。

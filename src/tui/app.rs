@@ -338,7 +338,7 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         let token_data = if token_path.exists() {
             crate::core::onedrive::load_token(&token_path)?
         } else {
-            anyhow::bail!("OneDrive not authenticated. Run `dd4x --onedrive-auth` first.")
+            anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
         };
         let auth_client = crate::core::onedrive::auth::create_client(
             &config.storage.onedrive.client_id,
@@ -798,7 +798,7 @@ impl App {
                     || dest.port != current.port
                 {
                     anyhow::bail!(
-                        "SSH mode cannot switch hosts; start a new dd4x for {}",
+                        "SSH mode cannot switch hosts; start a new tmado for {}",
                         path_str
                     );
                 }
@@ -807,7 +807,7 @@ impl App {
                     None => home,
                 }
             } else if path_str.starts_with("od://") || path_str.starts_with("rc://") {
-                anyhow::bail!("SSH mode cannot switch to another backend; start a new dd4x");
+                anyhow::bail!("SSH mode cannot switch to another backend; start a new tmado");
             } else {
                 ssh::resolve_remote_path(path_str, &self.current_dir, &home)
             };
@@ -848,7 +848,7 @@ impl App {
             let token_data = if token_path.exists() {
                 crate::core::onedrive::load_token(&token_path)?
             } else {
-                anyhow::bail!("OneDrive not authenticated. Run `dd4x --onedrive-auth` first.")
+                anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
             };
             let auth_client = crate::core::onedrive::auth::create_client(
                 &self.config.storage.onedrive.client_id,
@@ -1059,7 +1059,7 @@ impl App {
 
     /// Cancel and join the background terminal protocol challenge before the
     /// terminal is restored. This prevents late query output/response bytes
-    /// from leaking into the shell after dd4x exits.
+    /// from leaking into the shell after tmado exits.
     pub async fn shutdown_background(&mut self) {
         self.protocol_challenge_cancel.store(true, Ordering::SeqCst);
         if let Some(handle) = self.protocol_challenge_handle.take() {

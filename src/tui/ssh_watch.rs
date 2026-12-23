@@ -80,7 +80,7 @@ impl SshWatcher {
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
-                        if line.starts_with("DD4X_WATCH_ERROR") || line.starts_with("ERR\t") {
+                        if line.starts_with("TMADO_WATCH_ERROR") || line.starts_with("ERR\t") {
                             log::warn!("ssh watcher error: {}", line);
                             continue;
                         }

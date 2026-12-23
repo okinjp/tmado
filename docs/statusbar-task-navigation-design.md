@@ -348,7 +348,7 @@ pub struct MarqueeState {
 }
 ```
 
-設定は `[ui]` に追加し、`config_template.toml` / `dd4x.toml.sample` / README /
+設定は `[ui]` に追加し、`config_template.toml` / `tmado.toml.sample` / README /
 GEMINI に反映する。
 
 ```toml
@@ -765,4 +765,4 @@ Tasks から Files へ戻る操作や位置ジャンプが遅く感じる。
    Terminal アタッチ / 履歴復帰を非同期 Refresh 化 + 遅延モックテスト
    （`docs/loading-indicators-design.md` の実装と同時に行う）
 7. Guide / status hints / README / GEMINI / `config_template.toml` /
-   `dd4x.toml.sample` 更新、狭い画面・回帰テスト
+   `tmado.toml.sample` 更新、狭い画面・回帰テスト

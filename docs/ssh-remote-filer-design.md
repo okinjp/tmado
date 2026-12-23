@@ -2,19 +2,19 @@
 
 ## 目的
 
-- dd4x をローカル端末で起動したまま、SSH 越しにリモートサーバーの
+- tmado をローカル端末で起動したまま、SSH 越しにリモートサーバーの
   ファイルツリーを閲覧・プレビュー・編集・検索・重複検索・アクション実行できる
   「SSH リモートファイラーモード」を追加する。
-- リモートサーバーには **dd4x のインストールを要求しない**。
+- リモートサーバーには **tmado のインストールを要求しない**。
   OpenSSH サーバーが提供する SFTP サブシステムと通常のシェルだけを使う。
 - ローカルモードの既存機能・OneDrive / rclone バックエンドを壊さず、
   可能な限り既存の `StorageBackend` / TUI / タスク / Preview の仕組みを再利用する。
 - 認証・鍵・`~/.ssh/config`・ProxyJump・known_hosts はシステムの OpenSSH に任せ、
-  dd4x 自体はパスワードや秘密鍵を保持・入力しない。
+  tmado 自体はパスワードや秘密鍵を保持・入力しない。
 
 ### 前提
 
-- dd4x はクライアント側（ローカル）で動作する。
+- tmado はクライアント側（ローカル）で動作する。
 - リモートは POSIX パスを持つ Unix 系サーバー（Linux / macOS / BSD）を対象とする。
 - クライアントにも OpenSSH の `ssh` バイナリがあり、リモートに SFTP があること。
 - 初期実装では **1 プロセスにつき 1 つのリモート接続先** を扱う。
@@ -45,7 +45,7 @@
 | A. `ssh` コマンドを操作ごとに実行 | `ssh host ls/cat/...` を都度実行 | 実装は軽いがプロセス起動・クォート・バイナリ転送・性能・エラー処理が辛い。却下 |
 | B. SFTP バッチ CLI | `sftp -b -` でコマンド列を実行 | メタデータ取得や部分読み込み、エラー判定が不安定。却下 |
 | C. sshfs マウント | ローカルにマウントして既存ローカル処理を使う | fuse/マウント権限・外部依存・パス空間の汚染・切断時の挙動が環境依存。却下 |
-| D. リモートに dd4x を配置して RPC | リモートで `dd4x --rpc` を動かす | サーバーに dd4x の導入が必要。今回の「インストール不要」に反する。将来の拡張候補 |
+| D. リモートに tmado を配置して RPC | リモートで `tmado --rpc` を動かす | サーバーに tmado の導入が必要。今回の「インストール不要」に反する。将来の拡張候補 |
 | **E. システム OpenSSH + 永続 SFTP** | ファイル操作は `ssh -s host sftp` 上の SFTP v3、編集/端末/アクションは `ssh -tt` PTY | 認証・config・ProxyJump・known_hosts を OpenSSH に委譲でき、サーバー側は標準 SFTP のみ。**採用** |
 
 ### 2.2 採用構成
@@ -84,13 +84,13 @@
 
 ```bash
 # URI 形式（Go to Path の入力でも同じ形式を受け付ける）
-dd4x ssh://user@host/home/user
-dd4x ssh://user@host:2222/var/log
+tmado ssh://user@host/home/user
+tmado ssh://user@host:2222/var/log
 
 # SSH モード指定（パス省略時はリモートホーム）
-dd4x --ssh user@host
-dd4x --ssh user@host --path /var/log
-dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
+tmado --ssh user@host
+tmado --ssh user@host --path /var/log
+tmado --ssh host-alias          # ~/.ssh/config の Host エイリアス
 ```
 
 - `--ssh <destination>` は `[user@]host[:port]` を受け付ける。
@@ -111,12 +111,12 @@ dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
 `ProxyJump` / `IdentityFile` 等を CLI から渡せるようにする。
 
 ```bash
-dd4x --ssh server --ssh-option ProxyJump=bastion \
+tmado --ssh server --ssh-option ProxyJump=bastion \
   --ssh-option IdentityFile=~/.ssh/id_ed25519 --path /srv
 
-dd4x ssh://server/srv --ssh-option ConnectTimeout=5 --ssh-arg -4
+tmado ssh://server/srv --ssh-option ConnectTimeout=5 --ssh-arg -4
 
-dd4x --ssh server --ssh-option "ProxyCommand=ssh bastion nc %h %p"
+tmado --ssh server --ssh-option "ProxyCommand=ssh bastion nc %h %p"
 ```
 
 #### CLI 引数
@@ -160,7 +160,7 @@ OpenSSH の `-o` は「最初に得られた値が優先」されるため、次
 1. CLI の `--ssh-identity` / `--ssh-jump` / `--ssh-config` / `--ssh-option` /
    `--ssh-arg`（指定順。CLI は設定を上書き）
 2. 設定ファイル `[storage.ssh].options`
-3. dd4x の安全既定値（`BatchMode=yes`, `ConnectTimeout=<connect_timeout_ms>`,
+3. tmado の安全既定値（`BatchMode=yes`, `ConnectTimeout=<connect_timeout_ms>`,
    `ServerAliveInterval=<keepalive_interval_sec>`,
    `ServerAliveCountMax=<keepalive_count_max>`）
 
@@ -173,7 +173,7 @@ destination を追加できないよう検証する。
 
 #### ControlMaster / 接続共有
 
-**dd4x は ControlMaster を必須とせず、MVP では自動管理しない。**
+**tmado は ControlMaster を必須とせず、MVP では自動管理しない。**
 
 - ファイル操作は永続 SFTP セッションを使い回すため、1 操作ごとに `ssh` を
   起動し直すことはない（主な接続は SFTP プールと任意の監視ヘルパーのみ）。
@@ -181,10 +181,10 @@ destination を追加できないよう検証する。
   公開鍵 + ssh-agent の通常環境では、ControlMaster なしでも実用的に動く。
 - ユーザーが `~/.ssh/config` や `--ssh-option` / `--ssh-arg` で
   `ControlMaster=auto`, `ControlPath=...`, `ControlPersist=...` を設定した場合は、
-  その設定をそのまま利用する（dd4x 側で打ち消さない）。
-- dd4x が独自に ControlMaster を起動・管理すると、ソケットの配置/権限/掃除、
-  異常終了時の残骸、`ControlPersist` で dd4x 終了後も master が残る問題、
-  複数 dd4x インスタンスとの衝突、プラットフォーム差への対応が必要になるため、
+  その設定をそのまま利用する（tmado 側で打ち消さない）。
+- tmado が独自に ControlMaster を起動・管理すると、ソケットの配置/権限/掃除、
+  異常終了時の残骸、`ControlPersist` で tmado 終了後も master が残る問題、
+  複数 tmado インスタンスとの衝突、プラットフォーム差への対応が必要になるため、
   MVP では行わない。
 - ControlMaster が特に有効なのは、次のような環境:
   - 高遅延の踏み台/ProxyJump 越しで、認証や TCP/SSH ハンドシェイクの往復を減らしたい
@@ -193,12 +193,12 @@ destination を追加できないよう検証する。
 - 逆に、`BatchMode=yes` ではパスワード入力や対話的 OTP は前提にできないため、
   OTP 必須環境ではユーザーが ControlMaster を事前確立しておく運用を案内する。
 - 将来の最適化として、ユーザー設定に応じて SFTP/監視/端末間で認証を共有する
-  dd4x 管理の任意モード（`connection_sharing = "managed"` 等）を検討できるが、
+  tmado 管理の任意モード（`connection_sharing = "managed"` 等）を検討できるが、
   MVP は `ssh_config` 尊重・自動管理なしとする。
 
 ### 3.3 設定
 
-`~/.ssh/config` を主な接続設定とし、dd4x 固有の挙動だけを `[storage.ssh]` に置く。
+`~/.ssh/config` を主な接続設定とし、tmado 固有の挙動だけを `[storage.ssh]` に置く。
 
 ```toml
 [storage.ssh]
@@ -377,7 +377,7 @@ fn open_location(spec: &LocationSpec, config: &Config) -> Result<OpenedLocation>
   - 例: `Cache::get_hash(scope, path, size, modified)`、内部キーは
     `scope_id + path`（Local は既存キーと互換）。
   - これによりローカル `/home/user/a` と SSH `/home/user/a`、別ホストの同一パスが
-    衝突しない。キャッシュ DB は既存 `~/.cache/dd4x/metadata.db` を共用するが
+    衝突しない。キャッシュ DB は既存 `~/.cache/tmado/metadata.db` を共用するが
     スコープで分離する。
 
 ## 7. 編集・ターミナル・アクション（リモート実行）
@@ -450,7 +450,7 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
 
 - `watch_mode = "auto"` は `inotify` → `python` → `poll` → `off` の順に
   利用可能なものを選ぶ。検出できない場合は通知を1回出して `off` に落とす。
-- ヘルパーはリモートにファイルを配置しない。dd4x に固定埋め込みのスクリプトを
+- ヘルパーはリモートにファイルを配置しない。tmado に固定埋め込みのスクリプトを
   `ssh -T <dest> -- sh -s -- '<watch_dir>'` の stdin へ流して実行し、
   終了時に SSH チャネルごと終了する（デーモン・常駐なし）。
 - 取得するイベントは作成 / 変更 / 削除 / 移動（rename）程度の粗い種別と相対パス。
@@ -488,14 +488,14 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
 - `Go to Path` 入力では:
   - SSH モード: 絶対/相対リモートパス、`~`、同一接続先の `ssh://` URI を受け付ける。
   - 別スキーム/別ホストはエラー通知（「SSH モードでは別ホストへ切替できません。
-    新しい dd4x を起動してください」）。
+    新しい tmado を起動してください」）。
 - 起動時のタイトル/ステータスやタスク説明で SSH 接続先が分かるようにする。
 - 既存のキー操作（`e`, `Enter`, `R`, タスク画面, マウス, Guide 等）は変更しない。
   SSH モードでも同じ操作感でリモートを操作できることを重視する。
 
 ## 10. セキュリティ
 
-- パスワード・秘密鍵・エージェント転送の設定を dd4x 内に持たない。
+- パスワード・秘密鍵・エージェント転送の設定を tmado 内に持たない。
   OpenSSH の設定と agent をそのまま使う。`StrictHostKeyChecking` を
   自動で無効化しない。`BatchMode=yes` で TUI 内の対話認証を禁止する。
 - 接続先文字列は空白や `-` 始まりを検証し、`ssh` のオプションとして解釈されないようにする。
@@ -592,10 +592,10 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
 ### 将来拡張（今回対象外）
 
 - 複数 SSH ホストの同時接続・セッション切替、ローカル↔SSH の同時切替。
-- リモートサーバー上の dd4x デーモン/RPC モード。
+- リモートサーバー上の tmado デーモン/RPC モード。
 - ファイルのダウンロード/アップロード進捗 UI、ストリーミングコピー、
   再帰削除、mkdir/rename/chmod/chown。
 - 再帰的なリモート監視、ローカル `notify` と同等のきめ細かなイベント、
   inotify を利用できない環境向けの専用バイナリアップロード。
-- ControlMaster の dd4x 自動管理、ポートフォワーディング UI、SFTP 以外の転送方式。
+- ControlMaster の tmado 自動管理、ポートフォワーディング UI、SFTP 以外の転送方式。
 - プロファイル管理 UI、TUI 内パスワード入力。

@@ -240,7 +240,7 @@ struct TerminalInfo {
 |---|---|---|
 | `Files` | ファイル一覧・一覧系ビューの操作 | 現在の `view_mode` に応じた操作説明を表示する。Explorer（移動/開く/マーク/検索/重複探索/アクション/パス移動/ソート/タスク/ガイド）、Duplicates（Groups/Paths選択、マーク、スマートマーク、削除）、Search（結果移動/ジャンプ/Previewフォーカス）、Tasks（履歴移動/キャンセル/結果・ターミナルを開く）を吸収する |
 | `Preview/Edit` | Previewペインの閲覧/編集操作 | 現在の `PreviewPaneMode` とプレビュー内容に応じて切り替える。Preview画像（ズーム/パン/前後画像/スライドショー/背景/スケール）、Previewテキスト（スクロール/編集）、ディレクトリ/アーカイブ/ローディング/エラー、Edit（ターミナル/エディタ: `Esc`送信、`Esc Esc`/`Ctrl+]`デタッチ、`Ctrl+A`等の転送、マウス転送、`Esc`でバナーを消さない注意）を吸収する |
-| `Information` | 端末・バージョン情報 | 端末環境、画像プロトコル/判定ソース（一時切替UIを含む）、セルサイズ、画面サイズ、バックエンド、dd4xバージョン、取得済みTerminal version |
+| `Information` | 端末・バージョン情報 | 端末環境、画像プロトコル/判定ソース（一時切替UIを含む）、セルサイズ、画面サイズ、バックエンド、tmadoバージョン、取得済みTerminal version |
 
 - セクション切り替え操作:
   - キーボード: `Tab` / `Shift-Tab`、`Left` / `Right`、`1` / `2` / `3`
@@ -271,12 +271,12 @@ struct TerminalInfo {
                    [p] Next  [Shift-p] Prev  [Backspace] Reset
                    [Halfblocks] [Sixel] [Kitty*] [iTerm2]
  Backend         : Local
- dd4x            : 0.1.0
+ tmado            : 0.1.0
  Terminal version: WezTerm 20240203-... (or -)
 ```
 
 - プロトコルの表示例: `Kitty (config)` / `iTerm2 (env)` / `Halfblocks (auto)` など。
-- `dd4x` は `env!("CARGO_PKG_VERSION")` を表示する。
+- `tmado` は `env!("CARGO_PKG_VERSION")` を表示する。
 - `Terminal version` は起動時に取得できた場合のみ表示し、ヘルプを開いた際に
   追加の端末クエリは送らない。
 - 情報は簡潔に保ち、環境変数やパスの秘匿情報（トークン等）は出さない。
@@ -297,7 +297,7 @@ struct ImageProtocolState {
 ```
 
 - `detected` は起動時の自動判定/設定値。`current` は現在使用中のプロトコル。
-- 一時切替はメモリ上のみで、設定ファイル（`dd4x.toml` 等）には書き込まない。
+- 一時切替はメモリ上のみで、設定ファイル（`tmado.toml` 等）には書き込まない。
 - アプリ再起動時は `detected` に戻る。
 - `current != detected` の間は `temporary = true` とし、Informationに
   `Kitty (temporary; detected: Halfblocks [config])` のように表示する。
@@ -427,7 +427,7 @@ struct ImageProtocolState {
 - TerminalInfo / Guide:
   - 起動時にプロトコル/ソース/フォントサイズ/バージョン情報が記録される
   - Guideの `Files` / `Preview/Edit` / `Information` が現在のビュー/モードに応じた
-    説明を表示し、`Information` に端末情報・dd4xバージョンが表示される
+    説明を表示し、`Information` に端末情報・tmadoバージョンが表示される
   - セクション切り替え（`Tab`/矢印/数字/タブクリック）とスクロールが動作する
   - Informationの画像プロトコル一時切替（p/Shift-p/Backspace/チップ/Reset）と
     再エンコード・キャッシュ無効化が動作する
@@ -887,7 +887,7 @@ struct MatrixCase {
   - Previewフォーカス（現在のディレクトリ一覧と選択中プレビューを再取得）
   - Guide / ActionMenu / ActionForm / InputBox / Quit確認などのモーダル表示中は
     各モーダルが消費し、リフレッシュを実行しない
-  - Terminal/Editフォーカス中は dd4x が奪わず子プロセスへ転送する
+  - Terminal/Editフォーカス中は tmado が奪わず子プロセスへ転送する
     （`key_to_bytes` に `F5` = `ESC [ 1 5 ~` 等のFキー列を追加。`R` は通常の文字として転送）
 - ステータスバーのヒントは `[R/F5] Refresh`（代替キー設定に追従。無効時は `[R] Refresh`）とし、
   既存のヒント幅が足りない場合は左側から省略する（`[h] Guide` は残す）。
@@ -919,7 +919,7 @@ struct MatrixCase {
   保持される。
 - 選択中ファイルが削除されていた場合、クランプされた有効な選択になる。
 - Previewフォーカスで `R` / 代替キーを押すとプレビューが再読込される。
-- Terminalフォーカスでは `R`/代替キーが子PTYへ転送され、dd4xのリフレッシュは走らない。
+- Terminalフォーカスでは `R`/代替キーが子PTYへ転送され、tmadoのリフレッシュは走らない。
 - `R` と代替キーが同じ最終状態（再一覧・選択保持・プレビュー更新）になる。
 - Explorerの `r` が従来通り最後の検索結果ジャンプとして動作する。
 - `[input] refresh_alt_key` の変更・`"none"` 無効化・不正値フォールバックが動作する。

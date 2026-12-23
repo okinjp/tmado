@@ -187,7 +187,7 @@ impl GuideOverlayComponent {
             "                   [Halfblocks] [Sixel] [Kitty*] [iTerm2] [Reset]".to_string(),
             "                   [p] Next  [Shift-p] Prev  [Backspace] Reset".to_string(),
             format!(" Backend         : {}", info.backend),
-            format!(" dd4x            : {}", info.app_version),
+            format!(" tmado            : {}", info.app_version),
             format!(
                 " Terminal version: {}",
                 info.terminal_version.as_deref().unwrap_or("-")

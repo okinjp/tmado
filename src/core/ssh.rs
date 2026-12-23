@@ -2167,7 +2167,7 @@ pub fn build_ssh_watch_command(
     match mode {
         "inotify" => {
             let script = format!(
-                "#!/bin/sh\ncommand -v inotifywait >/dev/null 2>&1 || {{ echo 'DD4X_WATCH_ERROR inotifywait not found' >&2; exit 127; }}\nexec inotifywait -m -q -e modify,attrib,create,delete,move --format '%e\t%w%f' -- {}\n",
+                "#!/bin/sh\ncommand -v inotifywait >/dev/null 2>&1 || {{ echo 'TMADO_WATCH_ERROR inotifywait not found' >&2; exit 127; }}\nexec inotifywait -m -q -e modify,attrib,create,delete,move --format '%e\t%w%f' -- {}\n",
                 dir
             );
             Ok((spec.non_tty_args("sh -s"), script))
@@ -2244,7 +2244,7 @@ if stat -c '%n	%Y	%s' / >/dev/null 2>&1; then
 elif stat -f '%N	%m	%z' / >/dev/null 2>&1; then
   STAT_FMT='-f'
 else
-  echo 'DD4X_WATCH_ERROR stat not supported' >&2
+  echo 'TMADO_WATCH_ERROR stat not supported' >&2
   exit 127
 fi
 snapshot() {{
@@ -2310,7 +2310,7 @@ fi
 /// (or a path joined with `watch_dir` for relative names).
 pub fn parse_watch_line(line: &str, watch_dir: &Path) -> Option<PathBuf> {
     let line = line.trim_end_matches(['\r', '\n']);
-    if line.is_empty() || line.starts_with("DD4X_WATCH_ERROR") || line.starts_with("ERR\t") {
+    if line.is_empty() || line.starts_with("TMADO_WATCH_ERROR") || line.starts_with("ERR\t") {
         return None;
     }
     let (kind, rest) = line.split_once('\t')?;
@@ -2451,7 +2451,7 @@ mod tests {
             Some(PathBuf::from("/srv/a b.txt"))
         );
         assert!(parse_watch_line("ERR\tdir gone", Path::new("/srv")).is_none());
-        assert!(parse_watch_line("DD4X_WATCH_ERROR x", Path::new("/srv")).is_none());
+        assert!(parse_watch_line("TMADO_WATCH_ERROR x", Path::new("/srv")).is_none());
         let config = SshConfig {
             watch_mode: "auto".to_string(),
             ..SshConfig::default()

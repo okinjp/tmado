@@ -1,4 +1,4 @@
-# Sample Configuration for DD4X
+# Sample Configuration for tmado
 
 # Accent color used by the TUI: "Yellow", "Blue", "Green", "Cyan"
 theme_color = "Yellow"

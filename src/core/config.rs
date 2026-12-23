@@ -602,10 +602,10 @@ pub const CONFIG_SAMPLE_TEMPLATE: &str = include_str!("config_template.toml");
 /// Create a commented user config sample on first launch when no explicit or
 /// project config and no existing user config are present.
 pub fn ensure_user_config_sample() -> Option<PathBuf> {
-    let disabled = std::env::var("DD4X_NO_CONFIG_SAMPLE")
+    let disabled = std::env::var("TMADO_NO_CONFIG_SAMPLE")
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
-    let project_exists = std::path::Path::new("dd4x.toml").exists();
+    let project_exists = std::path::Path::new("tmado.toml").exists();
     let user_path = Config::user_config_path();
     match ensure_user_config_sample_with(false, project_exists, user_path.as_deref(), disabled) {
         Ok(path) => path,
@@ -676,7 +676,7 @@ impl Config {
 
         // Project-local configuration overrides the user-wide configuration.
         let candidates = [
-            Some(PathBuf::from("dd4x.toml")),
+            Some(PathBuf::from("tmado.toml")),
             user_path,
         ];
         for candidate in candidates.into_iter().flatten() {
@@ -709,7 +709,7 @@ impl Config {
     }
 
     /// Returns the user-wide config path:
-    /// `$XDG_CONFIG_HOME/dd4x/config.toml`, or `~/.config/dd4x/config.toml`.
+    /// `$XDG_CONFIG_HOME/tmado/config.toml`, or `~/.config/tmado/config.toml`.
     pub fn user_config_path() -> Option<PathBuf> {
         Self::user_config_path_from(
             std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
@@ -719,13 +719,13 @@ impl Config {
 
     fn user_config_path_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
         if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(xdg).join("dd4x").join("config.toml"));
+            return Some(PathBuf::from(xdg).join("tmado").join("config.toml"));
         }
         if let Some(home) = home.filter(|s| !s.is_empty()) {
             return Some(
                 PathBuf::from(home)
                     .join(".config")
-                    .join("dd4x")
+                    .join("tmado")
                     .join("config.toml"),
             );
         }
@@ -821,9 +821,9 @@ mod tests {
     #[test]
     fn test_user_config_path_prefers_xdg() {
         let path = Config::user_config_path_from(Some("/tmp/xdg"), Some("/home/user"));
-        assert_eq!(path, Some(PathBuf::from("/tmp/xdg/dd4x/config.toml")));
+        assert_eq!(path, Some(PathBuf::from("/tmp/xdg/tmado/config.toml")));
         let path = Config::user_config_path_from(None, Some("/home/user"));
-        assert_eq!(path, Some(PathBuf::from("/home/user/.config/dd4x/config.toml")));
+        assert_eq!(path, Some(PathBuf::from("/home/user/.config/tmado/config.toml")));
         assert_eq!(Config::user_config_path_from(Some(""), Some("")), None);
     }
 
@@ -831,8 +831,8 @@ mod tests {
     fn test_load_user_config_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let xdg = dir.path().join("xdg");
-        std::fs::create_dir_all(xdg.join("dd4x")).unwrap();
-        let user_config = xdg.join("dd4x").join("config.toml");
+        std::fs::create_dir_all(xdg.join("tmado")).unwrap();
+        let user_config = xdg.join("tmado").join("config.toml");
         std::fs::write(&user_config, "[tasks]\nmax_terminals = 7\n").unwrap();
         let config = Config::load_with_user_path(None, Some(user_config));
         assert_eq!(config.tasks.max_terminals, 7);

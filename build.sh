@@ -4,7 +4,7 @@
 set -e
 
 # Configuration
-APP_NAME="dd4x"
+APP_NAME="tmado"
 USER_BIN_DIR="$HOME/.local/bin"
 SYSTEM_BIN_DIR="/usr/local/bin"
 
