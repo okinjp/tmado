@@ -27,6 +27,30 @@ struct Args {
     /// Authenticate with OneDrive using the device flow and save the token
     #[arg(long)]
     onedrive_auth: bool,
+
+    /// SSH remote filer mode: connect to [user@]host[:port]
+    #[arg(long, conflicts_with = "onedrive_auth")]
+    ssh: Option<String>,
+
+    /// Additional OpenSSH option as KEY=VALUE (repeatable, passed as -o)
+    #[arg(long = "ssh-option", value_name = "KEY=VALUE", action = clap::ArgAction::Append)]
+    ssh_option: Vec<String>,
+
+    /// Additional raw ssh option token (repeatable, must start with '-')
+    #[arg(long = "ssh-arg", value_name = "ARG", action = clap::ArgAction::Append, allow_hyphen_values = true)]
+    ssh_arg: Vec<String>,
+
+    /// Custom OpenSSH config file (passed as -F)
+    #[arg(long = "ssh-config", value_name = "PATH")]
+    ssh_config: Option<PathBuf>,
+
+    /// SSH identity file (passed as -i)
+    #[arg(long = "ssh-identity", value_name = "PATH")]
+    ssh_identity: Option<PathBuf>,
+
+    /// SSH jump host (passed as -J)
+    #[arg(long = "ssh-jump", value_name = "DEST")]
+    ssh_jump: Option<String>,
 }
 
 #[cfg(debug_assertions)]
@@ -62,15 +86,27 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Start RPC server in background
-    tokio::spawn(async {
-        if let Err(e) = rpc::start_server("127.0.0.1", 5000).await {
-            log::error!("RPC server error: {:?}", e);
-        }
-    });
+    let ssh_cli = core::ssh::SshCliOptions {
+        destination: args.ssh.clone(),
+        options: args.ssh_option.clone(),
+        args: args.ssh_arg.clone(),
+        config_file: args.ssh_config.clone(),
+        identity_file: args.ssh_identity.clone(),
+        jump_host: args.ssh_jump.clone(),
+    };
+    let ssh_start = ssh_cli.destination.is_some()
+        || args.path.to_string_lossy().starts_with("ssh://");
 
-    // We can pass these args down to run_tui
-    if let Err(e) = tui::run_tui(args.path, args.yes, args.config).await {
+    // The local RPC server is not exposed in SSH remote filer mode.
+    if !ssh_start {
+        tokio::spawn(async {
+            if let Err(e) = rpc::start_server("127.0.0.1", 5000).await {
+                log::error!("RPC server error: {:?}", e);
+            }
+        });
+    }
+
+    if let Err(e) = tui::run_tui(args.path, args.yes, args.config, ssh_cli).await {
         log::error!("Application error: {:?}", e);
         return Err(e);
     }
@@ -88,5 +124,37 @@ mod tests {
         let args = Args::try_parse_from(["dd4x", "--onedrive-auth"]).unwrap();
         assert!(args.onedrive_auth);
         assert_eq!(args.path, PathBuf::from("."));
+    }
+
+    #[test]
+    fn test_parse_ssh_flags() {
+        let args = Args::try_parse_from([
+            "dd4x",
+            "--ssh",
+            "alice@example.com:2222",
+            "--ssh-option",
+            "ProxyJump=bastion",
+            "--ssh-option",
+            "ConnectTimeout=5",
+            "--ssh-arg",
+            "-4",
+            "--ssh-config",
+            "/tmp/ssh_config",
+            "--ssh-identity",
+            "/tmp/key",
+            "--ssh-jump",
+            "jump",
+            "--path",
+            "/srv",
+        ])
+        .unwrap();
+        assert_eq!(args.ssh.as_deref(), Some("alice@example.com:2222"));
+        assert_eq!(args.ssh_option, vec!["ProxyJump=bastion", "ConnectTimeout=5"]);
+        assert_eq!(args.ssh_arg, vec!["-4"]);
+        assert_eq!(args.ssh_config, Some(PathBuf::from("/tmp/ssh_config")));
+        assert_eq!(args.ssh_identity, Some(PathBuf::from("/tmp/key")));
+        assert_eq!(args.ssh_jump.as_deref(), Some("jump"));
+        assert_eq!(args.path, PathBuf::from("/srv"));
+        assert!(Args::try_parse_from(["dd4x", "--ssh", "host", "--onedrive-auth"]).is_err());
     }
 }

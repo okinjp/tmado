@@ -96,13 +96,19 @@ impl PreviewImage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImageCacheKey {
+    pub scope: String,
     pub path: PathBuf,
     pub size: u64,
     pub modified_ns: i64,
 }
 
 impl ImageCacheKey {
+    #[allow(dead_code)]
     pub fn new(path: PathBuf, size: u64, modified: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+        Self::new_scoped(String::new(), path, size, modified)
+    }
+
+    pub fn new_scoped(scope: String, path: PathBuf, size: u64, modified: Option<chrono::DateTime<chrono::Utc>>) -> Self {
         let modified_ns = modified
             .and_then(|m| m.timestamp_nanos_opt())
             .unwrap_or_else(|| {
@@ -110,7 +116,7 @@ impl ImageCacheKey {
                     .map(|m| m.timestamp_millis().saturating_mul(1_000_000))
                     .unwrap_or(0)
             });
-        Self { path, size, modified_ns }
+        Self { scope, path, size, modified_ns }
     }
 }
 

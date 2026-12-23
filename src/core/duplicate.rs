@@ -21,6 +21,7 @@ impl DuplicateDetector {
         progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
     ) -> Result<HashMap<String, Vec<PathBuf>>> {
+        let scope = backend.scope_id();
         let mut size_map: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         let mut duplicates: HashMap<String, Vec<PathBuf>> = HashMap::new();
 
@@ -74,11 +75,11 @@ impl DuplicateDetector {
             for path in paths {
                 if cancel_token.is_cancelled() { return Ok(HashMap::new()); }
                 let meta = backend.get_metadata(path).await?;
-                let hash = if let Some(cached_hash) = self.cache.get_hash(path, meta.size, meta.modified)? {
+                let hash = if let Some(cached_hash) = self.cache.get_hash_scoped(&scope, path, meta.size, meta.modified)? {
                     cached_hash
                 } else {
                     let new_hash = backend.calculate_hash(path).await?;
-                    self.cache.update_hash(path, meta.size, meta.modified, &new_hash)?;
+                    self.cache.update_hash_scoped(&scope, path, meta.size, meta.modified, &new_hash)?;
                     new_hash
                 };
                 duplicates.entry(hash).or_default().push(path.clone());

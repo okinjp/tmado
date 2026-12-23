@@ -4,7 +4,8 @@ DD4Xは、Rustで書かれた高性能かつモジュール式のファイルマ
 
 ## 主な機能
 
-- **マルチバックエンド対応**: ローカルディスクとOneDriveをシームレスに操作可能。
+- **マルチバックエンド対応**: ローカルディスク、OneDrive、rclone、SSHリモートサーバーを操作可能。
+- **SSHリモートファイラーモード**: OpenSSH + SFTPでリモートサーバーをdd4xのインストールなしで閲覧・プレビュー・編集・検索可能。
 - **重複ファイル検出**: ファイルサイズによるグルーピングとBLAKE3ハッシュを用いた高速検索。
 - **メタデータキャッシュ**: SQLiteベースのキャッシュにより、2回目以降の重複検索を高速化。
 - **並列タスク**: 重複検索・キーワード検索の同時実行、上限キュー、タスク単位キャンセル、履歴。
@@ -51,6 +52,36 @@ dd4x --onedrive-auth
 ```
 
 `dd4x.toml`（またはユーザーワイド設定）の `[storage.onedrive]` に `client_id` / `tenant_id` を設定してから実行してください。認証情報は `~/.cache/dd4x/onedrive_token.json` に保存されます。
+
+### SSH リモートファイラーモード
+
+OpenSSHの鍵/ssh-agent/`~/.ssh/config`を使ってリモートサーバーを直接操作します。サーバー側にdd4xは不要で、SFTPサブシステムとシェルがあれば動作します。パスワードはdd4x内で入力しないため、事前に `ssh <host>` で接続確認するかssh-agentを利用してください。
+
+```bash
+# URI形式
+dd4x ssh://user@host/home/user
+dd4x ssh://user@host:2222/var/log
+
+# --ssh 指定（パス省略時は設定の default_path、既定はリモートホーム）
+dd4x --ssh user@host
+dd4x --ssh user@host --path /var/log
+dd4x --ssh host-alias          # ~/.ssh/config の Host エイリアス
+
+# SSHオプションを追加
+dd4x --ssh server --ssh-option ProxyJump=bastion \
+  --ssh-option IdentityFile=~/.ssh/id_ed25519 --path /srv
+dd4x ssh://server/srv --ssh-arg -4
+dd4x --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
+```
+
+- `--ssh-option KEY=VALUE`（複数可）: `ssh -o KEY=VALUE`
+- `--ssh-arg ARG`（複数可）: `ssh` の追加argv（`-`始まりのみ。attached形式推奨）
+- `--ssh-config PATH` / `--ssh-identity PATH` / `--ssh-jump DEST`: `-F` / `-i` / `-J`
+- 優先順位は CLI → `[storage.ssh].options` → dd4x既定値（`BatchMode=yes`、タイムアウト、keepalive）
+- ControlMasterは必須ではなく自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
+- ファイル操作は永続SFTP、編集・端末・アクションは `ssh -tt` でリモート実行されます
+- リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
+- SSHモード中の `Go to Path` は同じ接続先のリモートパスのみ。別ホスト/別バックエンドへは新しいdd4xを起動してください
 
 ### キー操作
 
@@ -150,6 +181,21 @@ client_id = "your-microsoft-client-id"
 tenant_id = "common"
 redirect_uri = "http://localhost:8080"
 
+[storage.ssh]
+default_path = "."
+connect_timeout_ms = 10000
+keepalive_interval_sec = 15
+keepalive_count_max = 3
+pool_size = 2
+max_preview_download_bytes = 33554432
+search_max_file_bytes = 1048576
+# options = ["ProxyJump=bastion", "IdentitiesOnly=yes"]
+# editor_command = "vim"
+# shell_command = "$SHELL"
+# off | auto | inotify | python | poll
+watch_mode = "off"
+watch_interval_ms = 1000
+
 [preview]
 max_size = 1048576
 protocol = "auto"
@@ -196,7 +242,7 @@ deduplicate = true
 | `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
 | `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する trailing delay（`0` で無効） |
 | `preview.double_click_to_edit` | `true` | PreviewペインのダブルクリックでEditへ入るか（画像表示時は常に無効） |
-| `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone）用の上書き |
+| `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone / SSH）用の上書き |
 | `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
 | `input.refresh_alt_key` | `"F5"` | `R`に加える代替リフレッシュキー。`"none"`で無効、不正値はF5へフォールバック |
 | `image_scale_mode` | `"FitAll"` | 画像の初期スケールモード |
@@ -227,7 +273,7 @@ cargo test
 
 ### アーキテクチャ
 
-- `src/core`: ストレージトレイト、Local / OneDrive / rclone バックエンド、重複検出、検索、アクション、アーカイブ、キャッシュ、設定、ターミナル。
+- `src/core`: ストレージトレイト、Local / OneDrive / rclone / SSH バックエンド、重複検出、検索、アクション、アーカイブ、キャッシュ、設定、ターミナル。
 - `src/tui`: TUI状態 (`app.rs`)、コンポーネント (`components/`)、イベント/ホットリロード (`events.rs`, `handler.rs`)、並列タスク (`tasks.rs`)、プレビューworker (`preview_service.rs`)。
 - `src/rpc`: JSON-RPC インターフェース（`ping`, `get_version`, `list_directory`, `get_metadata`, `read_file`）。
 - `GEMINI.md`: 開発者向けの設計・実装メモ。

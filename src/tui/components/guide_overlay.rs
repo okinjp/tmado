@@ -142,15 +142,20 @@ impl GuideOverlayComponent {
         } else {
             "Back to Explorer"
         };
+        let ssh_note = if app.ssh_connection.is_some() {
+            "\n Note: SSH remote preview uses [preview.remote] settings.\n       R/F5 refreshes and reconnects as needed.\n"
+        } else {
+            ""
+        };
         if app.is_image_preview_active() {
             return format!(
-                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n {}               : Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n",
-                refresh, back
+                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n {}               : Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n{}",
+                refresh, back, ssh_note
             );
         }
         format!(
-            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n",
-            refresh, back
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
+            refresh, back, ssh_note
         )
     }
 

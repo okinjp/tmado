@@ -147,6 +147,10 @@ impl OneDriveBackend {
 
 #[async_trait]
 impl StorageBackend for OneDriveBackend {
+    fn scope_id(&self) -> String {
+        "od://".to_string()
+    }
+
     fn preview_policy(&self) -> super::PreviewPolicy {
         super::PreviewPolicy::Remote
     }

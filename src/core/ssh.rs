@@ -1,0 +1,2017 @@
+use crate::core::config::SshConfig;
+use crate::core::{expand_path, FileMetadata, PreviewPolicy, StorageBackend};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
+
+const SFTP_VERSION: u32 = 3;
+const SFTP_READ_CHUNK: usize = 32 * 1024;
+const MAX_SFTP_PACKET: usize = 32 * 1024 * 1024;
+
+// SFTP v3 packet types
+const FXP_INIT: u8 = 1;
+const FXP_VERSION: u8 = 2;
+const FXP_OPEN: u8 = 3;
+const FXP_CLOSE: u8 = 4;
+const FXP_READ: u8 = 5;
+const FXP_WRITE: u8 = 6;
+const FXP_LSTAT: u8 = 7;
+const FXP_OPENDIR: u8 = 11;
+const FXP_READDIR: u8 = 12;
+const FXP_REMOVE: u8 = 13;
+const FXP_REALPATH: u8 = 16;
+const FXP_STAT: u8 = 17;
+const FXP_STATUS: u8 = 101;
+const FXP_HANDLE: u8 = 102;
+const FXP_DATA: u8 = 103;
+const FXP_NAME: u8 = 104;
+const FXP_ATTRS: u8 = 105;
+
+const FX_OK: u32 = 0;
+const FX_EOF: u32 = 1;
+
+const FXF_READ: u32 = 0x0000_0001;
+const FXF_WRITE: u32 = 0x0000_0002;
+const FXF_CREAT: u32 = 0x0000_0008;
+const FXF_TRUNC: u32 = 0x0000_0010;
+
+const ATTR_SIZE: u32 = 0x0000_0001;
+const ATTR_UIDGID: u32 = 0x0000_0002;
+const ATTR_PERMISSIONS: u32 = 0x0000_0004;
+const ATTR_ACMODTIME: u32 = 0x0000_0008;
+const ATTR_EXTENDED: u32 = 0x8000_0000;
+
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+
+#[derive(Clone, Debug, Default)]
+pub struct SshCliOptions {
+    /// Destination passed with `--ssh [user@]host[:port]`.
+    pub destination: Option<String>,
+    /// `--ssh-option KEY=VALUE` (repeatable, maps to `-o KEY=VALUE`).
+    pub options: Vec<String>,
+    /// `--ssh-arg ARG` (repeatable, single raw ssh argv token).
+    pub args: Vec<String>,
+    /// `--ssh-config PATH` (maps to `-F PATH`).
+    pub config_file: Option<PathBuf>,
+    /// `--ssh-identity PATH` (maps to `-i PATH`).
+    pub identity_file: Option<PathBuf>,
+    /// `--ssh-jump DEST` (maps to `-J DEST`).
+    pub jump_host: Option<String>,
+}
+
+impl SshCliOptions {
+    pub fn has_extra_options(&self) -> bool {
+        !self.options.is_empty()
+            || !self.args.is_empty()
+            || self.config_file.is_some()
+            || self.identity_file.is_some()
+            || self.jump_host.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshDestination {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshConnectionSpec {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    /// Resolved ssh argv tokens before the destination (options/config/defaults).
+    pub extra_args: Vec<String>,
+}
+
+impl SshConnectionSpec {
+    pub fn from_destination(
+        dest: SshDestination,
+        cli: &SshCliOptions,
+        config: &SshConfig,
+    ) -> Result<Self> {
+        let mut extra_args = Vec::new();
+        if let Some(path) = &cli.config_file {
+            let path = expand_path(path);
+            let value = path.to_string_lossy().to_string();
+            validate_local_ssh_value(&value, "ssh config path")?;
+            extra_args.push("-F".to_string());
+            extra_args.push(value);
+        }
+        if let Some(path) = &cli.identity_file {
+            let path = expand_path(path);
+            let value = path.to_string_lossy().to_string();
+            validate_local_ssh_value(&value, "ssh identity path")?;
+            extra_args.push("-i".to_string());
+            extra_args.push(value);
+        }
+        if let Some(jump) = &cli.jump_host {
+            validate_ssh_jump(jump)?;
+            extra_args.push("-J".to_string());
+            extra_args.push(jump.clone());
+        }
+        for option in &cli.options {
+            validate_ssh_option(option)?;
+            extra_args.push("-o".to_string());
+            extra_args.push(option.clone());
+        }
+        for arg in &cli.args {
+            validate_ssh_raw_arg(arg)?;
+            extra_args.push(arg.clone());
+        }
+        for option in &config.options {
+            validate_ssh_option(option)?;
+            extra_args.push("-o".to_string());
+            extra_args.push(option.clone());
+        }
+        // OpenSSH uses the first value obtained for a keyword, so defaults are
+        // appended after user/config options and only take effect if unset.
+        extra_args.push("-o".to_string());
+        extra_args.push("BatchMode=yes".to_string());
+        let connect_secs = ((config.connect_timeout_ms.max(1) + 999) / 1000).max(1);
+        extra_args.push("-o".to_string());
+        extra_args.push(format!("ConnectTimeout={}", connect_secs));
+        if config.keepalive_interval_sec > 0 {
+            extra_args.push("-o".to_string());
+            extra_args.push(format!(
+                "ServerAliveInterval={}",
+                config.keepalive_interval_sec
+            ));
+        }
+        if config.keepalive_count_max > 0 {
+            extra_args.push("-o".to_string());
+            extra_args.push(format!(
+                "ServerAliveCountMax={}",
+                config.keepalive_count_max
+            ));
+        }
+        Ok(Self {
+            host: dest.host,
+            user: dest.user,
+            port: dest.port,
+            extra_args,
+        })
+    }
+
+    pub fn destination(&self) -> String {
+        match &self.user {
+            Some(user) => format!("{}@{}", user, self.host),
+            None => self.host.clone(),
+        }
+    }
+
+    pub fn display_destination(&self) -> String {
+        let host = match &self.user {
+            Some(user) => format!("{}@{}", user, self.host),
+            None => self.host.clone(),
+        };
+        match self.port {
+            Some(port) => format!("{}:{}", host, port),
+            None => host,
+        }
+    }
+
+    pub fn scope_id(&self) -> String {
+        format!(
+            "ssh://{}@{}:{}",
+            self.user.as_deref().unwrap_or(""),
+            self.host,
+            self.port.unwrap_or(22)
+        )
+    }
+
+    fn port_args(&self) -> Vec<String> {
+        match self.port {
+            Some(port) => vec!["-p".to_string(), port.to_string()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Arguments for `ssh` itself, excluding the executable name.
+    pub fn sftp_args(&self) -> Vec<String> {
+        let mut args = vec!["-T".to_string()];
+        args.extend(self.port_args());
+        args.extend(self.extra_args.iter().cloned());
+        args.push("-s".to_string());
+        args.push(self.destination());
+        args.push("sftp".to_string());
+        args
+    }
+
+    pub fn tty_args(&self, remote_command: &str) -> Vec<String> {
+        let mut args = vec!["-tt".to_string()];
+        args.extend(self.port_args());
+        args.extend(self.extra_args.iter().cloned());
+        args.push(self.destination());
+        args.push(remote_command.to_string());
+        args
+    }
+
+    pub fn non_tty_args(&self, remote_command: &str) -> Vec<String> {
+        let mut args = vec!["-T".to_string()];
+        args.extend(self.port_args());
+        args.extend(self.extra_args.iter().cloned());
+        args.push(self.destination());
+        args.push(remote_command.to_string());
+        args
+    }
+
+    pub fn local_pty_command(&self, remote_command: &str) -> String {
+        let mut argv = vec!["ssh".to_string()];
+        argv.extend(self.tty_args(remote_command));
+        argv.iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn validate_local_ssh_value(value: &str, label: &str) -> Result<()> {
+    if value.is_empty() || value.contains('\0') || value.contains('\n') || value.contains('\r') {
+        anyhow::bail!("Invalid {}: empty or contains control characters", label);
+    }
+    Ok(())
+}
+
+pub fn validate_ssh_option(option: &str) -> Result<()> {
+    if option.contains('\0') || option.contains('\n') || option.contains('\r') {
+        anyhow::bail!("Invalid --ssh-option: control characters are not allowed");
+    }
+    let Some((key, _value)) = option.split_once('=') else {
+        anyhow::bail!(
+            "Invalid --ssh-option '{}': expected KEY=VALUE (e.g. ProxyJump=bastion)",
+            option
+        );
+    };
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphabetic()) {
+        anyhow::bail!(
+            "Invalid --ssh-option key '{}': expected an OpenSSH option keyword (letters only)",
+            key
+        );
+    }
+    Ok(())
+}
+
+fn validate_ssh_jump(value: &str) -> Result<()> {
+    validate_local_ssh_value(value, "ssh jump host")?;
+    if value.starts_with('-') || value.chars().any(|c| c.is_whitespace()) {
+        anyhow::bail!("Invalid --ssh-jump '{}'", value);
+    }
+    Ok(())
+}
+
+pub fn validate_ssh_raw_arg(arg: &str) -> Result<()> {
+    if arg.is_empty()
+        || !arg.starts_with('-')
+        || arg == "--"
+        || arg.contains('\0')
+        || arg.contains('\n')
+        || arg.contains('\r')
+    {
+        anyhow::bail!(
+            "Invalid --ssh-arg '{}': expected a single option token starting with '-' (use attached form for values)",
+            arg
+        );
+    }
+    const SEPARATE_VALUE_FLAGS: &[&str] = &[
+        "-o", "-i", "-F", "-J", "-l", "-p", "-L", "-R", "-D", "-W", "-b", "-c", "-E", "-e",
+        "-I", "-m", "-O", "-Q", "-S", "-w", "-B",
+    ];
+    if SEPARATE_VALUE_FLAGS.contains(&arg) {
+        anyhow::bail!(
+            "Invalid --ssh-arg '{}': this flag requires a value; use attached form (e.g. -i/path) or --ssh-option KEY=VALUE",
+            arg
+        );
+    }
+    Ok(())
+}
+
+pub fn parse_ssh_destination(raw: &str) -> Result<SshDestination> {
+    if raw.is_empty() {
+        anyhow::bail!("SSH destination is empty");
+    }
+    if raw.starts_with('-') {
+        anyhow::bail!("SSH destination must not start with '-'");
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("SSH destination contains whitespace or control characters");
+    }
+    let (user, host_port) = match raw.split_once('@') {
+        Some((user, rest)) => {
+            if user.is_empty() || user.contains('@') {
+                anyhow::bail!("Invalid SSH user '{}'", user);
+            }
+            (Some(user.to_string()), rest)
+        }
+        None => (None, raw),
+    };
+    if host_port.is_empty() || host_port.starts_with('-') {
+        anyhow::bail!("Invalid SSH host '{}'", host_port);
+    }
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            anyhow::bail!("Invalid bracketed SSH host '{}'", host_port);
+        };
+        let host = rest[..end].to_string();
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(parse_port(p)?)
+        } else {
+            anyhow::bail!("Invalid SSH host '{}'", host_port);
+        };
+        (host, port)
+    } else if host_port.matches(':').count() == 1 {
+        let (host, port) = host_port.split_once(':').expect("colon exists");
+        (host.to_string(), Some(parse_port(port)?))
+    } else {
+        (host_port.to_string(), None)
+    };
+    if host.is_empty() || host.contains('/') {
+        anyhow::bail!("Invalid SSH host '{}'", host);
+    }
+    Ok(SshDestination { host, user, port })
+}
+
+fn parse_port(raw: &str) -> Result<u16> {
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| anyhow!("Invalid SSH port '{}'", raw))?;
+    if port == 0 {
+        anyhow::bail!("Invalid SSH port '{}'", raw);
+    }
+    Ok(port)
+}
+
+pub fn percent_decode_path(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                anyhow::bail!("Invalid percent escape in SSH path");
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| anyhow!("Invalid percent escape in SSH path"))?;
+            let value = u8::from_str_radix(hex, 16)
+                .map_err(|_| anyhow!("Invalid percent escape in SSH path"))?;
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| anyhow!("SSH path is not valid UTF-8"))
+}
+
+/// Parse `ssh://[user@]host[:port][/path]`.
+/// Returns the destination and an optional percent-decoded POSIX path.
+pub fn parse_ssh_uri(raw: &str) -> Result<(SshDestination, Option<String>)> {
+    let Some(rest) = raw.strip_prefix("ssh://") else {
+        anyhow::bail!("Not an ssh:// URI");
+    };
+    if rest.is_empty() {
+        anyhow::bail!("SSH URI has no host");
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(percent_decode_path(&rest[idx..])?)),
+        None => (rest, None),
+    };
+    let dest = parse_ssh_destination(authority)?;
+    Ok((dest, path))
+}
+
+pub fn resolve_remote_path(input: &str, base: &Path, home: &Path) -> PathBuf {
+    if input == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = input.strip_prefix("~/") {
+        home.join(rest)
+    } else if input.starts_with('/') {
+        PathBuf::from(input)
+    } else if input.is_empty() || input == "." {
+        base.to_path_buf()
+    } else {
+        base.join(input)
+    }
+}
+
+pub fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn path_for_remote(path: &Path) -> String {
+    let value = path.to_string_lossy().replace('\\', "/");
+    if value.is_empty() {
+        ".".to_string()
+    } else {
+        value
+    }
+}
+
+pub fn remote_command_in_dir(cwd: &Path, command: &str) -> String {
+    format!("cd -- {} && {}", shell_quote(&path_for_remote(cwd)), command)
+}
+
+pub fn remote_shell_command(cwd: &Path, shell_config: Option<&str>) -> String {
+    let shell = shell_config.unwrap_or("\"${SHELL:-/bin/sh}\"");
+    format!(
+        "cd -- {} && exec {}",
+        shell_quote(&path_for_remote(cwd)),
+        shell
+    )
+}
+
+pub fn remote_editor_command(
+    cwd: &Path,
+    editor_config: Option<&str>,
+    target: &Path,
+) -> String {
+    let editor = editor_config.unwrap_or("\"${EDITOR:-vim}\"");
+    format!(
+        "cd -- {} && {} {}",
+        shell_quote(&path_for_remote(cwd)),
+        editor,
+        shell_quote(&path_for_remote(target))
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Minimal SFTP v3 client over OpenSSH `ssh -s <dest> sftp`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum SftpError {
+    #[error("SSH/SFTP transport error: {0}")]
+    Transport(String),
+    #[error("SFTP protocol error: {0}")]
+    Protocol(String),
+    #[error("SFTP error ({code}): {message}")]
+    Status { code: u32, message: String },
+}
+
+impl SftpError {
+    fn is_transport(&self) -> bool {
+        matches!(self, SftpError::Transport(_) | SftpError::Protocol(_))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SftpAttrs {
+    pub size: Option<u64>,
+    pub permissions: Option<u32>,
+    pub mtime: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpDirEntry {
+    pub name: String,
+    pub attrs: SftpAttrs,
+}
+
+#[derive(Debug)]
+enum SftpResult {
+    Status,
+    Eof,
+    Handle(Vec<u8>),
+    Data(Vec<u8>),
+    Entries(Vec<SftpDirEntry>),
+    Attrs(SftpAttrs),
+    Text(String),
+}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+enum SftpCommand {
+    RealPath(String),
+    List(String),
+    Lstat(String),
+    Stat(String),
+    Read(String),
+    ReadRange(String, u64, u64),
+    Write(String, Vec<u8>),
+    Remove(String),
+    Hash(String),
+}
+
+impl SftpCommand {
+    fn retry_clone(&self) -> Option<Self> {
+        match self {
+            SftpCommand::RealPath(p) => Some(SftpCommand::RealPath(p.clone())),
+            SftpCommand::List(p) => Some(SftpCommand::List(p.clone())),
+            SftpCommand::Lstat(p) => Some(SftpCommand::Lstat(p.clone())),
+            SftpCommand::Stat(p) => Some(SftpCommand::Stat(p.clone())),
+            SftpCommand::Read(p) => Some(SftpCommand::Read(p.clone())),
+            SftpCommand::ReadRange(p, o, l) => Some(SftpCommand::ReadRange(p.clone(), *o, *l)),
+            SftpCommand::Hash(p) => Some(SftpCommand::Hash(p.clone())),
+            SftpCommand::Write(_, _) | SftpCommand::Remove(_) => None,
+        }
+    }
+}
+
+#[async_trait]
+pub trait RemoteSftp: Send + Sync {
+    async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError>;
+    async fn list_dir(&self, path: &str) -> std::result::Result<Vec<SftpDirEntry>, SftpError>;
+    async fn lstat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError>;
+    async fn stat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError>;
+    async fn read_file(&self, path: &str) -> std::result::Result<Vec<u8>, SftpError>;
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Vec<u8>, SftpError>;
+    async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError>;
+    async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError>;
+    async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError>;
+}
+
+struct SftpReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SftpReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> std::result::Result<&'a [u8], SftpError> {
+        if self.pos + n > self.bytes.len() {
+            return Err(SftpError::Protocol("truncated SFTP packet".to_string()));
+        }
+        let out = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> std::result::Result<u32, SftpError> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> std::result::Result<u64, SftpError> {
+        let b = self.take(8)?;
+        Ok(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn string(&mut self) -> std::result::Result<Vec<u8>, SftpError> {
+        let len = self.u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn string_lossy(&mut self) -> std::result::Result<String, SftpError> {
+        Ok(String::from_utf8_lossy(&self.string()?).to_string())
+    }
+
+    fn attrs(&mut self) -> std::result::Result<SftpAttrs, SftpError> {
+        let flags = self.u32()?;
+        let mut attrs = SftpAttrs::default();
+        if flags & ATTR_SIZE != 0 {
+            attrs.size = Some(self.u64()?);
+        }
+        if flags & ATTR_UIDGID != 0 {
+            attrs.uid = Some(self.u32()?);
+            attrs.gid = Some(self.u32()?);
+        }
+        if flags & ATTR_PERMISSIONS != 0 {
+            attrs.permissions = Some(self.u32()?);
+        }
+        if flags & ATTR_ACMODTIME != 0 {
+            let _atime = self.u32()?;
+            attrs.mtime = Some(self.u32()?);
+        }
+        if flags & ATTR_EXTENDED != 0 {
+            let count = self.u32()?;
+            for _ in 0..count {
+                let _kind = self.string()?;
+                let _data = self.string()?;
+            }
+        }
+        Ok(attrs)
+    }
+}
+
+fn put_u32(buf: &mut Vec<u8>, value: u32) {
+    buf.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_u64(buf: &mut Vec<u8>, value: u64) {
+    buf.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_string(buf: &mut Vec<u8>, value: &[u8]) {
+    put_u32(buf, value.len() as u32);
+    buf.extend_from_slice(value);
+}
+
+fn parse_sftp_packet(packet: &[u8]) -> std::result::Result<SftpResult, SftpError> {
+    if packet.is_empty() {
+        return Err(SftpError::Protocol("empty SFTP packet".to_string()));
+    }
+    let typ = packet[0];
+    let mut reader = SftpReader::new(&packet[1..]);
+    let _id = reader.u32()?;
+    match typ {
+        FXP_STATUS => {
+            let code = reader.u32()?;
+            let message = reader.string_lossy().unwrap_or_default();
+            let _lang = reader.string_lossy().unwrap_or_default();
+            match code {
+                FX_OK => Ok(SftpResult::Status),
+                FX_EOF => Ok(SftpResult::Eof),
+                _ => Err(SftpError::Status { code, message }),
+            }
+        }
+        FXP_HANDLE => Ok(SftpResult::Handle(reader.string()?)),
+        FXP_DATA => Ok(SftpResult::Data(reader.string()?)),
+        FXP_NAME => {
+            let count = reader.u32()?;
+            let mut entries = Vec::with_capacity(count.min(4096) as usize);
+            for _ in 0..count {
+                let name = reader.string_lossy()?;
+                let _longname = reader.string_lossy()?;
+                let attrs = reader.attrs()?;
+                entries.push(SftpDirEntry { name, attrs });
+            }
+            Ok(SftpResult::Entries(entries))
+        }
+        FXP_ATTRS => Ok(SftpResult::Attrs(reader.attrs()?)),
+        _ => Err(SftpError::Protocol(format!(
+            "unexpected SFTP response type {}",
+            typ
+        ))),
+    }
+}
+
+struct SftpClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
+    next_id: u32,
+}
+
+impl SftpClient {
+    async fn connect(spec: &SshConnectionSpec) -> std::result::Result<Self, SftpError> {
+        let mut command = Command::new("ssh");
+        command
+            .args(spec.sftp_args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|e| {
+            SftpError::Transport(format!("failed to start ssh: {}", e))
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SftpError::Transport("ssh stdin unavailable".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SftpError::Transport("ssh stdout unavailable".to_string()))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| SftpError::Transport("ssh stderr unavailable".to_string()))?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let tail_clone = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        log::debug!("ssh stderr: {}", text.trim());
+                        if let Ok(mut tail) = tail_clone.lock() {
+                            tail.push_str(&text);
+                            if tail.len() > 4096 {
+                                let split = tail.len() - 4096;
+                                let _ = tail.drain(..split);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            stderr_tail,
+            next_id: 1,
+        };
+        client.handshake().await?;
+        Ok(client)
+    }
+
+    fn stderr_summary(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn transport_error(&self, message: impl Into<String>) -> SftpError {
+        let tail = self.stderr_summary();
+        if tail.is_empty() {
+            SftpError::Transport(message.into())
+        } else {
+            SftpError::Transport(format!("{} ({})", message.into(), tail))
+        }
+    }
+
+    async fn write_frame(&mut self, payload: &[u8]) -> std::result::Result<(), SftpError> {
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        put_u32(&mut frame, payload.len() as u32);
+        frame.extend_from_slice(payload);
+        if let Err(e) = self.stdin.write_all(&frame).await {
+            return Err(self.transport_error(format!("write failed: {}", e)));
+        }
+        if let Err(e) = self.stdin.flush().await {
+            return Err(self.transport_error(format!("flush failed: {}", e)));
+        }
+        Ok(())
+    }
+
+    async fn read_packet(&mut self) -> std::result::Result<Vec<u8>, SftpError> {
+        let mut len_buf = [0u8; 4];
+        if let Err(e) = self.stdout.read_exact(&mut len_buf).await {
+            return Err(self.transport_error(format!("read failed: {}", e)));
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_SFTP_PACKET {
+            return Err(SftpError::Protocol(format!(
+                "invalid SFTP packet length {}",
+                len
+            )));
+        }
+        let mut packet = vec![0u8; len];
+        if let Err(e) = self.stdout.read_exact(&mut packet).await {
+            return Err(self.transport_error(format!("read packet failed: {}", e)));
+        }
+        Ok(packet)
+    }
+
+    async fn handshake(&mut self) -> std::result::Result<(), SftpError> {
+        let mut payload = Vec::new();
+        payload.push(FXP_INIT);
+        put_u32(&mut payload, SFTP_VERSION);
+        self.write_frame(&payload).await?;
+        let packet = self.read_packet().await?;
+        if packet.len() < 5 || packet[0] != FXP_VERSION {
+            return Err(SftpError::Protocol(
+                "unexpected SFTP handshake response".to_string(),
+            ));
+        }
+        let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+        if version != SFTP_VERSION {
+            return Err(SftpError::Protocol(format!(
+                "unsupported SFTP version {}",
+                version
+            )));
+        }
+        Ok(())
+    }
+
+    async fn request(
+        &mut self,
+        typ: u8,
+        body: &[u8],
+    ) -> std::result::Result<(u8, Vec<u8>), SftpError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let mut payload = Vec::with_capacity(5 + body.len());
+        payload.push(typ);
+        put_u32(&mut payload, id);
+        payload.extend_from_slice(body);
+        self.write_frame(&payload).await?;
+        let packet = self.read_packet().await?;
+        let mut reader = SftpReader::new(&packet);
+        let response_type = reader
+            .take(1)
+            .map_err(|_| SftpError::Protocol("empty SFTP response".to_string()))?[0];
+        let response_id = reader.u32()?;
+        if response_id != id {
+            return Err(SftpError::Protocol(format!(
+                "SFTP response id mismatch: expected {}, got {}",
+                id, response_id
+            )));
+        }
+        let body = packet[5..].to_vec();
+        Ok((response_type, body))
+    }
+
+    async fn request_result(
+        &mut self,
+        typ: u8,
+        body: &[u8],
+    ) -> std::result::Result<SftpResult, SftpError> {
+        let (response_type, response_body) = self.request(typ, body).await?;
+        let mut packet = Vec::with_capacity(1 + 4 + response_body.len());
+        packet.push(response_type);
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(&response_body);
+        parse_sftp_packet(&packet)
+    }
+
+    async fn open_handle(
+        &mut self,
+        path: &str,
+        flags: u32,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        let mut body = Vec::new();
+        put_string(&mut body, path.as_bytes());
+        put_u32(&mut body, flags);
+        put_u32(&mut body, 0); // empty attrs
+        match self.request_result(FXP_OPEN, &body).await? {
+            SftpResult::Handle(handle) => Ok(handle),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected OPEN response: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn close_handle(&mut self, handle: &[u8]) {
+        let mut body = Vec::new();
+        put_string(&mut body, handle);
+        let _ = self.request_result(FXP_CLOSE, &body).await;
+    }
+
+    async fn read_chunk(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        length: u32,
+    ) -> std::result::Result<Option<Vec<u8>>, SftpError> {
+        let mut body = Vec::new();
+        put_string(&mut body, handle);
+        put_u64(&mut body, offset);
+        put_u32(&mut body, length);
+        match self.request_result(FXP_READ, &body).await? {
+            SftpResult::Data(data) => {
+                if data.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(data))
+                }
+            }
+            SftpResult::Eof => Ok(None),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected READ response: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn read_all_from_handle(
+        &mut self,
+        handle: &[u8],
+        mut offset: u64,
+        mut remaining: Option<u64>,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        let mut out = Vec::new();
+        loop {
+            let request_len = match remaining {
+                Some(0) => break,
+                Some(rem) => rem.min(SFTP_READ_CHUNK as u64) as u32,
+                None => SFTP_READ_CHUNK as u32,
+            };
+            match self.read_chunk(handle, offset, request_len).await? {
+                Some(data) => {
+                    offset = offset.saturating_add(data.len() as u64);
+                    if let Some(rem) = remaining.as_mut() {
+                        *rem = rem.saturating_sub(data.len() as u64);
+                    }
+                    out.extend_from_slice(&data);
+                }
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn command(&mut self, cmd: SftpCommand) -> std::result::Result<SftpResult, SftpError> {
+        match cmd {
+            SftpCommand::RealPath(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                match self.request_result(FXP_REALPATH, &body).await? {
+                    SftpResult::Entries(entries) => entries
+                        .into_iter()
+                        .next()
+                        .map(|e| SftpResult::Text(e.name))
+                        .ok_or_else(|| SftpError::Protocol("empty REALPATH response".to_string())),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected REALPATH response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::List(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                let handle = match self.request_result(FXP_OPENDIR, &body).await? {
+                    SftpResult::Handle(handle) => handle,
+                    other => {
+                        return Err(SftpError::Protocol(format!(
+                            "unexpected OPENDIR response: {:?}",
+                            other
+                        )))
+                    }
+                };
+                let mut entries = Vec::new();
+                loop {
+                    let mut read_body = Vec::new();
+                    put_string(&mut read_body, &handle);
+                    match self.request_result(FXP_READDIR, &read_body).await {
+                        Ok(SftpResult::Entries(mut batch)) => entries.append(&mut batch),
+                        Ok(SftpResult::Eof) => break,
+                        Ok(other) => {
+                            self.close_handle(&handle).await;
+                            return Err(SftpError::Protocol(format!(
+                                "unexpected READDIR response: {:?}",
+                                other
+                            )));
+                        }
+                        Err(e) => {
+                            self.close_handle(&handle).await;
+                            return Err(e);
+                        }
+                    }
+                }
+                self.close_handle(&handle).await;
+                Ok(SftpResult::Entries(entries))
+            }
+            SftpCommand::Lstat(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                match self.request_result(FXP_LSTAT, &body).await? {
+                    SftpResult::Attrs(attrs) => Ok(SftpResult::Attrs(attrs)),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected LSTAT response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::Stat(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                match self.request_result(FXP_STAT, &body).await? {
+                    SftpResult::Attrs(attrs) => Ok(SftpResult::Attrs(attrs)),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected STAT response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::Read(path) => {
+                let handle = self.open_handle(&path, FXF_READ).await?;
+                let result = self.read_all_from_handle(&handle, 0, None).await;
+                self.close_handle(&handle).await;
+                result.map(SftpResult::Data)
+            }
+            SftpCommand::ReadRange(path, offset, length) => {
+                let handle = self.open_handle(&path, FXF_READ).await?;
+                let result = self
+                    .read_all_from_handle(&handle, offset, Some(length))
+                    .await;
+                self.close_handle(&handle).await;
+                result.map(SftpResult::Data)
+            }
+            SftpCommand::Write(path, data) => {
+                let handle = self
+                    .open_handle(&path, FXF_WRITE | FXF_CREAT | FXF_TRUNC)
+                    .await?;
+                let mut offset = 0u64;
+                let mut result = Ok(SftpResult::Status);
+                for chunk in data.chunks(SFTP_READ_CHUNK) {
+                    let mut body = Vec::new();
+                    put_string(&mut body, &handle);
+                    put_u64(&mut body, offset);
+                    put_string(&mut body, chunk);
+                    match self.request_result(FXP_WRITE, &body).await {
+                        Ok(SftpResult::Status) => offset += chunk.len() as u64,
+                        Ok(other) => {
+                            result = Err(SftpError::Protocol(format!(
+                                "unexpected WRITE response: {:?}",
+                                other
+                            )));
+                            break;
+                        }
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                self.close_handle(&handle).await;
+                result
+            }
+            SftpCommand::Remove(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                match self.request_result(FXP_REMOVE, &body).await? {
+                    SftpResult::Status => Ok(SftpResult::Status),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected REMOVE response: {:?}",
+                        other
+                    ))),
+                }
+            }
+            SftpCommand::Hash(path) => {
+                let handle = self.open_handle(&path, FXF_READ).await?;
+                let mut hasher = blake3::Hasher::new();
+                let mut offset = 0u64;
+                let mut result = Ok(());
+                loop {
+                    match self
+                        .read_chunk(&handle, offset, SFTP_READ_CHUNK as u32)
+                        .await
+                    {
+                        Ok(Some(data)) => {
+                            offset = offset.saturating_add(data.len() as u64);
+                            hasher.update(&data);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                self.close_handle(&handle).await;
+                result.map(|_| SftpResult::Text(hasher.finalize().to_string()))
+            }
+        }
+    }
+
+    async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+#[derive(Clone)]
+struct SftpPool {
+    spec: SshConnectionSpec,
+    slots: Arc<Vec<AsyncMutex<Option<SftpClient>>>>,
+    next: Arc<AtomicUsize>,
+}
+
+impl SftpPool {
+    fn new(spec: SshConnectionSpec, pool_size: usize) -> Self {
+        let size = pool_size.max(1);
+        let mut slots = Vec::with_capacity(size);
+        for _ in 0..size {
+            slots.push(AsyncMutex::new(None));
+        }
+        Self {
+            spec,
+            slots: Arc::new(slots),
+            next: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    async fn execute(&self, cmd: SftpCommand) -> std::result::Result<SftpResult, SftpError> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let mut slot = self.slots[idx].lock().await;
+        if slot.is_none() {
+            *slot = Some(SftpClient::connect(&self.spec).await?);
+        }
+        let retry = cmd.retry_clone();
+        let res = slot
+            .as_mut()
+            .expect("session initialized")
+            .command(cmd)
+            .await;
+        match res {
+            Ok(result) => Ok(result),
+            Err(error) if error.is_transport() => {
+                if let Some(client) = slot.as_mut() {
+                    client.kill().await;
+                }
+                *slot = None;
+                if let Some(retry) = retry {
+                    let mut client = SftpClient::connect(&self.spec).await?;
+                    let retried = client.command(retry).await;
+                    match retried {
+                        Ok(result) => {
+                            *slot = Some(client);
+                            Ok(result)
+                        }
+                        Err(error) => {
+                            client.kill().await;
+                            Err(error)
+                        }
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[async_trait]
+impl RemoteSftp for SftpPool {
+    async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
+        match self.execute(SftpCommand::RealPath(path.to_string())).await? {
+            SftpResult::Text(text) => Ok(text),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected REALPATH result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn list_dir(&self, path: &str) -> std::result::Result<Vec<SftpDirEntry>, SftpError> {
+        match self.execute(SftpCommand::List(path.to_string())).await? {
+            SftpResult::Entries(entries) => Ok(entries),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected LIST result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn lstat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError> {
+        match self.execute(SftpCommand::Lstat(path.to_string())).await? {
+            SftpResult::Attrs(attrs) => Ok(attrs),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected LSTAT result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn stat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError> {
+        match self.execute(SftpCommand::Stat(path.to_string())).await? {
+            SftpResult::Attrs(attrs) => Ok(attrs),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected STAT result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn read_file(&self, path: &str) -> std::result::Result<Vec<u8>, SftpError> {
+        match self.execute(SftpCommand::Read(path.to_string())).await? {
+            SftpResult::Data(data) => Ok(data),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected READ result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        match self
+            .execute(SftpCommand::ReadRange(
+                path.to_string(),
+                offset,
+                length,
+            ))
+            .await?
+        {
+            SftpResult::Data(data) => Ok(data),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected READ RANGE result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError> {
+        match self
+            .execute(SftpCommand::Write(path.to_string(), data.to_vec()))
+            .await?
+        {
+            SftpResult::Status => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected WRITE result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError> {
+        match self.execute(SftpCommand::Remove(path.to_string())).await? {
+            SftpResult::Status => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected REMOVE result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError> {
+        match self.execute(SftpCommand::Hash(path.to_string())).await? {
+            SftpResult::Text(text) => Ok(text),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected HASH result: {:?}",
+                other
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StorageBackend implementation
+// ---------------------------------------------------------------------------
+
+pub struct SshBackend {
+    spec: SshConnectionSpec,
+    ops: Arc<dyn RemoteSftp>,
+    search_max_file_bytes: u64,
+}
+
+impl SshBackend {
+    pub async fn connect(spec: SshConnectionSpec, config: &SshConfig) -> Result<(Self, PathBuf)> {
+        let ops: Arc<dyn RemoteSftp> = Arc::new(SftpPool::new(spec.clone(), config.pool_size));
+        let backend = Self {
+            spec,
+            ops: Arc::clone(&ops),
+            search_max_file_bytes: config.search_max_file_bytes,
+        };
+        let home = ops
+            .realpath(".")
+            .await
+            .map_err(|e| anyhow!("Failed to connect SSH/SFTP: {}", e))?;
+        let home = if home.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(home)
+        };
+        Ok((backend, home))
+    }
+
+    #[cfg(test)]
+    pub fn with_ops(
+        spec: SshConnectionSpec,
+        ops: Arc<dyn RemoteSftp>,
+        search_max_file_bytes: u64,
+    ) -> Self {
+        Self {
+            spec,
+            ops,
+            search_max_file_bytes,
+        }
+    }
+
+    fn metadata_from_attrs(&self, path: &Path, attrs: &SftpAttrs) -> FileMetadata {
+        let mode = attrs.permissions.unwrap_or(0);
+        let file_type = mode & S_IFMT;
+        let is_symlink = file_type == S_IFLNK;
+        let is_dir = file_type == S_IFDIR;
+        let modified = attrs
+            .mtime
+            .and_then(|sec| DateTime::<Utc>::from_timestamp(sec as i64, 0));
+        FileMetadata {
+            path: path.to_path_buf(),
+            size: if is_dir {
+                0
+            } else {
+                attrs.size.unwrap_or(0)
+            },
+            is_dir,
+            is_symlink,
+            modified,
+            hash: None,
+        }
+    }
+
+    async fn metadata_for_entry(
+        &self,
+        path: &Path,
+        attrs: &SftpAttrs,
+    ) -> std::result::Result<FileMetadata, SftpError> {
+        let mut meta = self.metadata_from_attrs(path, attrs);
+        if meta.is_symlink {
+            if let Ok(target) = self.ops.stat(&path_for_remote(path)).await {
+                let target_is_dir = (target.permissions.unwrap_or(0) & S_IFMT) == S_IFDIR;
+                meta.is_dir = target_is_dir;
+                if target_is_dir {
+                    meta.size = 0;
+                } else {
+                    if let Some(size) = target.size {
+                        meta.size = size;
+                    }
+                    if let Some(mtime) = target.mtime {
+                        meta.modified =
+                            DateTime::<Utc>::from_timestamp(mtime as i64, 0);
+                    }
+                }
+            }
+        }
+        Ok(meta)
+    }
+}
+
+#[async_trait]
+impl StorageBackend for SshBackend {
+    fn preview_policy(&self) -> PreviewPolicy {
+        PreviewPolicy::Remote
+    }
+
+    fn scope_id(&self) -> String {
+        self.spec.scope_id()
+    }
+
+    fn supports_local_watch(&self) -> bool {
+        false
+    }
+
+    fn max_search_file_bytes(&self) -> Option<u64> {
+        if self.search_max_file_bytes == 0 {
+            None
+        } else {
+            Some(self.search_max_file_bytes)
+        }
+    }
+
+    async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
+        let entries = self
+            .ops
+            .list_dir(&path_for_remote(path))
+            .await
+            .map_err(anyhow::Error::from)?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
+                continue;
+            }
+            let child = path.join(&entry.name);
+            match self.metadata_for_entry(&child, &entry.attrs).await {
+                Ok(meta) => out.push(meta),
+                Err(error) => {
+                    log::warn!("Skipping SSH entry {:?}: {}", child, error);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
+        let attrs = self
+            .ops
+            .lstat(&path_for_remote(path))
+            .await
+            .map_err(anyhow::Error::from)?;
+        self.metadata_for_entry(path, &attrs)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn calculate_hash(&self, path: &PathBuf) -> Result<String> {
+        self.ops
+            .hash_file(&path_for_remote(path))
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
+        self.ops
+            .read_file(&path_for_remote(path))
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        self.ops
+            .read_range(&path_for_remote(path), offset, length)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
+        self.ops
+            .write_file(&path_for_remote(path), data)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn delete_file(&self, path: &PathBuf) -> Result<()> {
+        self.ops
+            .remove_file(&path_for_remote(path))
+            .await
+            .map_err(anyhow::Error::from)
+    }
+}
+
+pub fn build_ssh_watch_command(
+    spec: &SshConnectionSpec,
+    mode: &str,
+    watch_dir: &Path,
+    interval_ms: u64,
+) -> Result<(Vec<String>, String)> {
+    let dir = shell_quote(&path_for_remote(watch_dir));
+    let interval = interval_ms.max(100);
+    match mode {
+        "inotify" => {
+            let script = format!(
+                "#!/bin/sh\ncommand -v inotifywait >/dev/null 2>&1 || {{ echo 'DD4X_WATCH_ERROR inotifywait not found' >&2; exit 127; }}\nexec inotifywait -m -q -e modify,attrib,create,delete,move --format '%e\t%w%f' -- {}\n",
+                dir
+            );
+            Ok((spec.non_tty_args("sh -s"), script))
+        }
+        "python" => {
+            let remote = format!(
+                "python3 - {} {}",
+                dir,
+                interval
+            );
+            Ok((spec.non_tty_args(&remote), python_watch_script().to_string()))
+        }
+        "poll" => {
+            let script = poll_watch_script(&dir, interval);
+            Ok((spec.non_tty_args("sh -s"), script))
+        }
+        "auto" => {
+            let script = auto_watch_script(&dir, interval);
+            Ok((spec.non_tty_args("sh -s"), script))
+        }
+        other => anyhow::bail!("Unsupported SSH watch mode '{}'", other),
+    }
+}
+
+fn python_watch_script() -> &'static str {
+    r#"import os
+import sys
+import time
+
+root = sys.argv[1]
+interval = max(0.1, int(sys.argv[2]) / 1000.0)
+
+def snapshot():
+    out = {}
+    try:
+        with os.scandir(root) as it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                    out[e.name] = (st.st_mtime_ns, st.st_size, st.st_mode)
+                except OSError:
+                    pass
+    except OSError as err:
+        print("ERR\t" + str(err), flush=True)
+        return None
+    return out
+
+prev = snapshot()
+if prev is None:
+    sys.exit(1)
+while True:
+    time.sleep(interval)
+    cur = snapshot()
+    if cur is None:
+        sys.exit(1)
+    for name, meta in cur.items():
+        if name not in prev or prev[name][:2] != meta[:2]:
+            print("C\t" + name, flush=True)
+    for name in prev:
+        if name not in cur:
+            print("D\t" + name, flush=True)
+    prev = cur
+"#
+}
+
+fn poll_watch_script(dir: &str, interval_ms: u64) -> String {
+    let interval = (interval_ms as f64 / 1000.0).max(0.1);
+    format!(
+        r#"#!/bin/sh
+D={dir}
+INTERVAL={interval}
+if stat -c '%n	%Y	%s' / >/dev/null 2>&1; then
+  STAT_FMT='-c'
+elif stat -f '%N	%m	%z' / >/dev/null 2>&1; then
+  STAT_FMT='-f'
+else
+  echo 'DD4X_WATCH_ERROR stat not supported' >&2
+  exit 127
+fi
+snapshot() {{
+  if [ "$STAT_FMT" = '-c' ]; then
+    find "$D" -mindepth 1 -maxdepth 1 -exec stat -c '%n	%Y	%s' {{}} + 2>/dev/null | sort
+  else
+    find "$D" -mindepth 1 -maxdepth 1 -exec stat -f '%N	%m	%z' {{}} + 2>/dev/null | sort
+  fi
+}}
+prev="$(snapshot)"
+while sleep "$INTERVAL"; do
+  if [ ! -d "$D" ]; then echo 'ERR	directory gone' >&2; exit 1; fi
+  cur="$(snapshot)"
+  if [ "$cur" != "$prev" ]; then
+    printf '%s\n' "$cur" | while IFS= read -r line; do
+      case "$prev" in
+        *"$line"*) ;;
+        *) [ -n "$line" ] && printf 'C\t%s\n' "${{line%%	*}}" ;;
+      esac
+    done
+    printf '%s\n' "$prev" | while IFS= read -r line; do
+      case "$cur" in
+        *"$line"*) ;;
+        *) [ -n "$line" ] && printf 'D\t%s\n' "${{line%%	*}}" ;;
+      esac
+    done
+    prev="$cur"
+  fi
+done
+"#,
+        dir = dir,
+        interval = interval
+    )
+}
+
+fn auto_watch_script(dir: &str, interval_ms: u64) -> String {
+    let py = python_watch_script().replace('\'', "'\\''");
+    let poll = poll_watch_script(dir, interval_ms);
+    let poll_body = poll
+        .lines()
+        .skip_while(|line| line.starts_with("#!"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"#!/bin/sh
+D={dir}
+if command -v inotifywait >/dev/null 2>&1; then
+  exec inotifywait -m -q -e modify,attrib,create,delete,move --format '%e	%w%f' -- "$D"
+fi
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '{py}' "$D" {interval_ms}
+fi
+{poll_body}
+"#,
+        dir = dir,
+        py = py,
+        interval_ms = interval_ms.max(100),
+        poll_body = poll_body
+    )
+}
+
+/// Parse one line emitted by the watch helper. Returns the absolute path
+/// (or a path joined with `watch_dir` for relative names).
+pub fn parse_watch_line(line: &str, watch_dir: &Path) -> Option<PathBuf> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.starts_with("DD4X_WATCH_ERROR") || line.starts_with("ERR\t") {
+        return None;
+    }
+    let (kind, rest) = line.split_once('\t')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if kind == "C" || kind == "D" || kind == "M" {
+        let path = PathBuf::from(rest);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            Some(watch_dir.join(path))
+        }
+    } else {
+        // inotifywait: %e is comma-separated event list, %w%f is an absolute path.
+        let path = PathBuf::from(rest);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            Some(watch_dir.join(path))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::SshConfig;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_parse_ssh_destination_and_uri() {
+        let d = parse_ssh_destination("alice@example.com:2222").unwrap();
+        assert_eq!(d.user.as_deref(), Some("alice"));
+        assert_eq!(d.host, "example.com");
+        assert_eq!(d.port, Some(2222));
+        assert!(parse_ssh_destination("-oProxyCommand=x").is_err());
+        assert!(parse_ssh_destination("host:0").is_err());
+        let (d, path) = parse_ssh_uri("ssh://alice@example.com:22/a%20b/c").unwrap();
+        assert_eq!(d.host, "example.com");
+        assert_eq!(path.as_deref(), Some("/a b/c"));
+        let (_, path) = parse_ssh_uri("ssh://example.com").unwrap();
+        assert!(path.is_none());
+        let (_, path) = parse_ssh_uri("ssh://example.com/").unwrap();
+        assert_eq!(path.as_deref(), Some("/"));
+        let (d, _) = parse_ssh_uri("ssh://[::1]:2200/x").unwrap();
+        assert_eq!(d.host, "::1");
+        assert_eq!(d.port, Some(2200));
+        assert!(parse_ssh_uri("ssh://host/%ZZ").is_err());
+    }
+
+    #[test]
+    fn test_ssh_option_arguments_and_precedence() {
+        let mut config = SshConfig::default();
+        config.options = vec!["ProxyJump=bastion".to_string()];
+        let cli = SshCliOptions {
+            destination: Some("host".to_string()),
+            options: vec!["ConnectTimeout=5".to_string()],
+            args: vec!["-4".to_string()],
+            config_file: Some(PathBuf::from("/tmp/ssh_config")),
+            identity_file: Some(PathBuf::from("/tmp/key")),
+            jump_host: Some("jump".to_string()),
+        };
+        let dest = parse_ssh_destination("alice@example.com:2222").unwrap();
+        let spec = SshConnectionSpec::from_destination(dest, &cli, &config).unwrap();
+        let sftp = spec.sftp_args();
+        assert_eq!(&sftp[..2], ["-T", "-p"]);
+        assert!(sftp.contains(&"-F".to_string()));
+        assert!(sftp.contains(&"/tmp/ssh_config".to_string()));
+        assert!(sftp.contains(&"-i".to_string()));
+        assert!(sftp.contains(&"/tmp/key".to_string()));
+        assert!(sftp.contains(&"-J".to_string()));
+        assert!(sftp.contains(&"jump".to_string()));
+        assert!(sftp.contains(&"-4".to_string()));
+        // CLI option appears before config option and defaults.
+        let cli_pos = sftp
+            .iter()
+            .position(|a| a == "ConnectTimeout=5")
+            .unwrap();
+        let cfg_pos = sftp
+            .iter()
+            .position(|a| a == "ProxyJump=bastion")
+            .unwrap();
+        let default_pos = sftp
+            .iter()
+            .position(|a| a == "BatchMode=yes")
+            .unwrap();
+        assert!(cli_pos < cfg_pos && cfg_pos < default_pos);
+        assert!(sftp.contains(&"-s".to_string()));
+        assert_eq!(spec.destination(), "alice@example.com");
+        assert_eq!(spec.display_destination(), "alice@example.com:2222");
+        assert_eq!(spec.scope_id(), "ssh://alice@example.com:2222");
+    }
+
+    #[test]
+    fn test_ssh_option_validation_and_shell_quoting() {
+        assert!(validate_ssh_option("ProxyJump=bastion").is_ok());
+        assert!(validate_ssh_option("ProxyJump").is_err());
+        assert!(validate_ssh_option("1Bad=value").is_err());
+        assert!(validate_ssh_option("Bad key=value").is_err());
+        assert!(validate_ssh_option("Key=a\nb").is_err());
+        assert!(validate_ssh_raw_arg("-4").is_ok());
+        assert!(validate_ssh_raw_arg("-i/tmp/key").is_ok());
+        assert!(validate_ssh_raw_arg("-i").is_err());
+        assert!(validate_ssh_raw_arg("host").is_err());
+        assert!(validate_ssh_raw_arg("--").is_err());
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        let cmd = remote_command_in_dir(Path::new("/tmp/a b"), "echo hi");
+        assert_eq!(cmd, "cd -- '/tmp/a b' && echo hi");
+        let cwd = Path::new("/srv");
+        let editor = remote_editor_command(cwd, Some("vim -f"), Path::new("/srv/a b"));
+        assert_eq!(editor, "cd -- '/srv' && vim -f '/srv/a b'");
+    }
+
+    #[test]
+    fn test_shell_quote_blocks_command_injection() {
+        let quoted = shell_quote("x'; touch /tmp/pwn; echo '");
+        assert!(!quoted.contains("; touch unquoted"));
+        assert_eq!(
+            quoted,
+            "'x'\\''; touch /tmp/pwn; echo '\\'''"
+        );
+    }
+
+    #[test]
+    fn test_watch_line_parsing_and_scripts() {
+        assert_eq!(
+            parse_watch_line("C\tfile.txt", Path::new("/srv")),
+            Some(PathBuf::from("/srv/file.txt"))
+        );
+        assert_eq!(
+            parse_watch_line("MODIFY\t/srv/a b.txt", Path::new("/srv")),
+            Some(PathBuf::from("/srv/a b.txt"))
+        );
+        assert!(parse_watch_line("ERR\tdir gone", Path::new("/srv")).is_none());
+        assert!(parse_watch_line("DD4X_WATCH_ERROR x", Path::new("/srv")).is_none());
+        let config = SshConfig {
+            watch_mode: "auto".to_string(),
+            ..SshConfig::default()
+        };
+        let dest = parse_ssh_destination("host").unwrap();
+        let spec =
+            SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config).unwrap();
+        let (args, script) = build_ssh_watch_command(&spec, "auto", Path::new("/srv/x"), 1000).unwrap();
+        assert!(args.contains(&"-T".to_string()));
+        assert!(args.contains(&"sh -s".to_string()));
+        assert!(script.contains("inotifywait"));
+        assert!(script.contains("python3"));
+    }
+
+    struct MockSftp {
+        files: Mutex<HashMap<String, (Vec<u8>, Option<u32>)>>,
+        dirs: Mutex<HashMap<String, Vec<String>>>,
+        symlinks: Mutex<HashMap<String, String>>,
+    }
+
+    impl MockSftp {
+        fn new() -> Self {
+            Self {
+                files: Mutex::new(HashMap::new()),
+                dirs: Mutex::new(HashMap::new()),
+                symlinks: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    fn attrs_for_file(len: usize) -> SftpAttrs {
+        SftpAttrs {
+            size: Some(len as u64),
+            permissions: Some(0o100644),
+            mtime: Some(1_700_000_000),
+            uid: None,
+            gid: None,
+        }
+    }
+
+    fn attrs_for_dir() -> SftpAttrs {
+        SftpAttrs {
+            size: Some(0),
+            permissions: Some(0o040755),
+            mtime: Some(1_700_000_000),
+            uid: None,
+            gid: None,
+        }
+    }
+
+    #[async_trait]
+    impl RemoteSftp for MockSftp {
+        async fn realpath(&self, _path: &str) -> std::result::Result<String, SftpError> {
+            Ok("/home/test".to_string())
+        }
+        async fn list_dir(&self, path: &str) -> std::result::Result<Vec<SftpDirEntry>, SftpError> {
+            let dirs = self.dirs.lock().unwrap();
+            let mut out = Vec::new();
+            if let Some(names) = dirs.get(path) {
+                for name in names {
+                    if let Some((data, _)) = self.files.lock().unwrap().get(&format!("{}/{}", path.trim_end_matches('/'), name)) {
+                        out.push(SftpDirEntry {
+                            name: name.clone(),
+                            attrs: attrs_for_file(data.len()),
+                        });
+                    } else if dirs.contains_key(&format!("{}/{}", path.trim_end_matches('/'), name)) {
+                        out.push(SftpDirEntry {
+                            name: name.clone(),
+                            attrs: attrs_for_dir(),
+                        });
+                    } else if self.symlinks.lock().unwrap().contains_key(&format!("{}/{}", path.trim_end_matches('/'), name)) {
+                        let mut attrs = attrs_for_file(7);
+                        attrs.permissions = Some(0o120777);
+                        out.push(SftpDirEntry { name: name.clone(), attrs });
+                    }
+                }
+            } else {
+                return Err(SftpError::Status {
+                    code: 2,
+                    message: "No such file".to_string(),
+                });
+            }
+            out.push(SftpDirEntry {
+                name: ".".to_string(),
+                attrs: attrs_for_dir(),
+            });
+            out.push(SftpDirEntry {
+                name: "..".to_string(),
+                attrs: attrs_for_dir(),
+            });
+            Ok(out)
+        }
+        async fn lstat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError> {
+            if let Some((data, _)) = self.files.lock().unwrap().get(path) {
+                return Ok(attrs_for_file(data.len()));
+            }
+            if self.dirs.lock().unwrap().contains_key(path) {
+                return Ok(attrs_for_dir());
+            }
+            if self.symlinks.lock().unwrap().contains_key(path) {
+                let mut attrs = attrs_for_file(7);
+                attrs.permissions = Some(0o120777);
+                return Ok(attrs);
+            }
+            Err(SftpError::Status {
+                code: 2,
+                message: "No such file".to_string(),
+            })
+        }
+        async fn stat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError> {
+            let path = if let Some(target) = self.symlinks.lock().unwrap().get(path).cloned() {
+                target
+            } else {
+                path.to_string()
+            };
+            self.lstat(&path).await
+        }
+        async fn read_file(&self, path: &str) -> std::result::Result<Vec<u8>, SftpError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|(d, _)| d.clone())
+                .ok_or_else(|| SftpError::Status {
+                    code: 2,
+                    message: "No such file".to_string(),
+                })
+        }
+        async fn read_range(
+            &self,
+            path: &str,
+            offset: u64,
+            length: u64,
+        ) -> std::result::Result<Vec<u8>, SftpError> {
+            let data = self.read_file(path).await?;
+            let start = offset as usize;
+            if start >= data.len() {
+                return Ok(Vec::new());
+            }
+            let end = (start + length as usize).min(data.len());
+            Ok(data[start..end].to_vec())
+        }
+        async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError> {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), (data.to_vec(), None));
+            Ok(())
+        }
+        async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError> {
+            self.files
+                .lock()
+                .unwrap()
+                .remove(path)
+                .map(|_| ())
+                .ok_or_else(|| SftpError::Status {
+                    code: 2,
+                    message: "No such file".to_string(),
+                })
+        }
+        async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError> {
+            let data = self.read_file(path).await?;
+            Ok(blake3::hash(&data).to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ssh_backend_mapping_with_mock_sftp() -> Result<()> {
+        let mock = Arc::new(MockSftp::new());
+        mock.files.lock().unwrap().insert(
+            "/home/test/a.txt".to_string(),
+            (b"hello".to_vec(), None),
+        );
+        mock.files.lock().unwrap().insert(
+            "/home/test/link_target".to_string(),
+            (b"0123456789".to_vec(), None),
+        );
+        mock.dirs
+            .lock()
+            .unwrap()
+            .insert("/home/test".to_string(), vec!["a.txt".to_string(), "sub".to_string(), "link".to_string()]);
+        mock.dirs
+            .lock()
+            .unwrap()
+            .insert("/home/test/sub".to_string(), vec![]);
+        mock.symlinks.lock().unwrap().insert(
+            "/home/test/link".to_string(),
+            "/home/test/link_target".to_string(),
+        );
+        let config = SshConfig::default();
+        let dest = parse_ssh_destination("host").unwrap();
+        let spec =
+            SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config).unwrap();
+        let backend = SshBackend::with_ops(spec, mock.clone(), 1024 * 1024);
+        assert_eq!(backend.preview_policy(), PreviewPolicy::Remote);
+        assert!(!backend.supports_local_watch());
+        assert_eq!(backend.scope_id(), "ssh://@host:22");
+
+        let entries = backend.list_directory(&PathBuf::from("/home/test")).await?;
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|e| e.path != Path::new("/home/test/.")));
+        let sub = entries.iter().find(|e| e.path.ends_with("sub")).unwrap();
+        assert!(sub.is_dir);
+        assert_eq!(sub.size, 0);
+        let link = entries.iter().find(|e| e.path.ends_with("link")).unwrap();
+        assert!(link.is_symlink);
+        assert!(!link.is_dir);
+        assert_eq!(link.size, 10);
+
+        let meta = backend.get_metadata(&PathBuf::from("/home/test/a.txt")).await?;
+        assert_eq!(meta.size, 5);
+        assert!(!meta.is_dir);
+        assert!(meta.modified.is_some());
+
+        let range = backend
+            .read_range(&PathBuf::from("/home/test/a.txt"), 1, 3)
+            .await?;
+        assert_eq!(range, b"ell");
+        backend
+            .write_file(&PathBuf::from("/home/test/new.txt"), b"new")
+            .await?;
+        assert_eq!(
+            backend.read_file(&PathBuf::from("/home/test/new.txt")).await?,
+            b"new"
+        );
+        assert_eq!(
+            backend
+                .calculate_hash(&PathBuf::from("/home/test/new.txt"))
+                .await?,
+            blake3::hash(b"new").to_string()
+        );
+        backend.delete_file(&PathBuf::from("/home/test/new.txt")).await?;
+        assert!(backend.read_file(&PathBuf::from("/home/test/new.txt")).await.is_err());
+        assert_eq!(backend.max_search_file_bytes(), Some(1024 * 1024));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sftp_response_attribute_parsing() {
+        // STATUS OK packet
+        let mut p = vec![FXP_STATUS];
+        put_u32(&mut p, 7);
+        put_u32(&mut p, FX_OK);
+        put_string(&mut p, b"ok");
+        put_string(&mut p, b"en");
+        let res = parse_sftp_packet(&p).unwrap();
+        assert!(matches!(res, SftpResult::Status));
+
+        // ATTRS packet with size, permissions, mtime
+        let mut p = vec![FXP_ATTRS];
+        put_u32(&mut p, 8);
+        put_u32(&mut p, ATTR_SIZE | ATTR_PERMISSIONS | ATTR_ACMODTIME);
+        put_u64(&mut p, 123);
+        put_u32(&mut p, 0o100644);
+        put_u32(&mut p, 1000);
+        put_u32(&mut p, 2000);
+        match parse_sftp_packet(&p).unwrap() {
+            SftpResult::Attrs(a) => {
+                assert_eq!(a.size, Some(123));
+                assert_eq!(a.permissions, Some(0o100644));
+                assert_eq!(a.mtime, Some(2000));
+            }
+            _ => panic!("expected attrs"),
+        }
+
+        // NAME packet with dot entries
+        let mut p = vec![FXP_NAME];
+        put_u32(&mut p, 9);
+        put_u32(&mut p, 1);
+        put_string(&mut p, b"a.txt");
+        put_string(&mut p, b"-rw-r--r-- 1 0 0 5 Jan 1 a.txt");
+        put_u32(&mut p, ATTR_SIZE | ATTR_PERMISSIONS);
+        put_u64(&mut p, 5);
+        put_u32(&mut p, 0o100644);
+        match parse_sftp_packet(&p).unwrap() {
+            SftpResult::Entries(e) => {
+                assert_eq!(e.len(), 1);
+                assert_eq!(e[0].name, "a.txt");
+                assert_eq!(e[0].attrs.size, Some(5));
+            }
+            _ => panic!("expected entries"),
+        }
+    }
+}

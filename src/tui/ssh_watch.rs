@@ -1,0 +1,199 @@
+use crate::core::ssh::{build_ssh_watch_command, parse_watch_line, SshConnectionSpec};
+use crate::tui::events::{BackendEvent, TuiEvent};
+use anyhow::Result;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+const WATCH_DEBOUNCE_MS: u64 = 200;
+
+pub struct SshWatcher {
+    handle: JoinHandle<()>,
+}
+
+impl SshWatcher {
+    pub async fn start(
+        spec: SshConnectionSpec,
+        mode: &str,
+        interval_ms: u64,
+        watch_dir: &Path,
+        tx: mpsc::Sender<TuiEvent>,
+    ) -> Result<Self> {
+        let (args, script) = build_ssh_watch_command(&spec, mode, watch_dir, interval_ms)?;
+        let mut command = Command::new("ssh");
+        command.args(args);
+        Self::spawn_command(command, Some(script), watch_dir.to_path_buf(), tx, WATCH_DEBOUNCE_MS).await
+    }
+
+    async fn spawn_command(
+        mut command: Command,
+        script: Option<String>,
+        watch_dir: PathBuf,
+        tx: mpsc::Sender<TuiEvent>,
+        debounce_ms: u64,
+    ) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        if let Some(script) = script {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("watcher stdin unavailable"))?;
+            stdin.write_all(script.as_bytes()).await?;
+            stdin.flush().await?;
+            drop(stdin);
+        } else if let Some(stdin) = child.stdin.take() {
+            drop(stdin);
+        }
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("watcher stdout unavailable"))?;
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            log::debug!("ssh watcher stderr: {}", text.trim());
+                        }
+                    }
+                }
+            });
+        }
+
+        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<PathBuf>();
+        let reader_dir = watch_dir.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if line.starts_with("DD4X_WATCH_ERROR") || line.starts_with("ERR\t") {
+                            log::warn!("ssh watcher error: {}", line);
+                            continue;
+                        }
+                        if let Some(path) = parse_watch_line(&line, &reader_dir) {
+                            if line_tx.send(path).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        let handle = tokio::spawn(async move {
+            let _child: Child = child;
+            let mut pending: HashSet<PathBuf> = HashSet::new();
+            let mut deadline: Option<tokio::time::Instant> = None;
+            let debounce = Duration::from_millis(debounce_ms.max(1));
+            loop {
+                if let Some(when) = deadline {
+                    tokio::select! {
+                        item = line_rx.recv() => {
+                            match item {
+                                Some(path) => {
+                                    pending.insert(path);
+                                }
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(when) => {
+                            for path in pending.drain() {
+                                if tx.send(TuiEvent::Backend(BackendEvent::FileChanged(path))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            deadline = None;
+                        }
+                    }
+                } else {
+                    match line_rx.recv().await {
+                        Some(path) => {
+                            pending.insert(path);
+                            deadline = Some(tokio::time::Instant::now() + debounce);
+                        }
+                        None => break,
+                    }
+                }
+            }
+            for path in pending.drain() {
+                let _ = tx.send(TuiEvent::Backend(BackendEvent::FileChanged(path))).await;
+            }
+        });
+        Ok(Self { handle })
+    }
+
+    #[cfg(test)]
+    pub async fn start_test_command(
+        command: Command,
+        watch_dir: PathBuf,
+        tx: mpsc::Sender<TuiEvent>,
+        debounce_ms: u64,
+    ) -> Result<Self> {
+        Self::spawn_command(command, None, watch_dir, tx, debounce_ms).await
+    }
+}
+
+impl Drop for SshWatcher {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn test_ssh_watcher_debounces_events_and_maps_paths() -> Result<()> {
+        let dir = tempdir()?;
+        let watch_dir = dir.path().to_path_buf();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            "printf 'C\\tfirst.txt\\nC\\tsecond.txt\\n'; sleep 0.05; printf 'MODIFY\\t/tmp/abs.txt\\n'",
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let watcher = SshWatcher::start_test_command(
+            command,
+            watch_dir.clone(),
+            tx,
+            30,
+        )
+        .await?;
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            let event = timeout(Duration::from_secs(3), rx.recv()).await?
+                .ok_or_else(|| anyhow::anyhow!("watch channel closed"))?;
+            match event {
+                TuiEvent::Backend(BackendEvent::FileChanged(path)) => {
+                    seen.insert(path);
+                }
+                _ => {}
+            }
+            if seen.len() >= 3 {
+                break;
+            }
+        }
+        assert!(seen.contains(&watch_dir.join("first.txt")));
+        assert!(seen.contains(&watch_dir.join("second.txt")));
+        assert!(seen.contains(&PathBuf::from("/tmp/abs.txt")));
+        drop(watcher);
+        Ok(())
+    }
+}

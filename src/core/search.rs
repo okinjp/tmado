@@ -14,6 +14,7 @@ impl SearchEngine {
         progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
     ) -> Result<Vec<PathBuf>> {
+        let max_file_bytes = backend.max_search_file_bytes();
         let mut results = Vec::new();
         let mut stack = vec![root.clone()];
         let mut scanned = 0;
@@ -42,6 +43,9 @@ impl SearchEngine {
                         }
                     }
 
+                    if max_file_bytes.map(|limit| limit > 0 && entry.size > limit).unwrap_or(false) {
+                        continue;
+                    }
                     if let Ok(content) = backend.read_file(&entry.path).await {
                         let content_str = String::from_utf8_lossy(&content);
                         if content_str.contains(query) {

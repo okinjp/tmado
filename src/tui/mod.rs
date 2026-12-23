@@ -19,6 +19,7 @@ mod tasks;
 mod preview_service;
 mod notifications;
 mod ui;
+mod ssh_watch;
 
 pub use app::{App, Focus, ViewMode, InputMode};
 use components::{Component, Message};
@@ -35,13 +36,28 @@ use components::task::TaskComponent;
 use components::quit_confirm::QuitConfirmComponent;
 use crate::tui::ui::{rect_contains, InputLayer};
 use crate::tui::events::{TuiEvent, BackendEvent};
+use crate::core::ssh::SshCliOptions;
 use crate::tui::handler::EventHandler;
+use crate::tui::ssh_watch::SshWatcher;
+use crate::core::ssh::SshConnectionSpec;
 use std::time::Duration;
 use std::io::Write;
 
-pub async fn run_tui(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>) -> Result<()> {
+pub async fn run_tui(
+    path: PathBuf,
+    skip_confirm: bool,
+    config_path: Option<PathBuf>,
+    ssh_cli: SshCliOptions,
+) -> Result<()> {
+    let db_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/metadata.db"));
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Construct the app (including SSH/SFTP connection validation) before
+    // entering raw mode/alternate screen so connection errors are readable.
+    let app = App::new_with_options(path, db_path, config_path, skip_confirm, ssh_cli).await?;
     setup_terminal()?;
-    let result = run_app(path, skip_confirm, config_path).await;
+    let result = run_app(app).await;
     restore_terminal()?;
     result
 }
@@ -60,24 +76,17 @@ fn restore_terminal() -> Result<()> {
     Ok(())
 }
 
-async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>) -> Result<()> {
+async fn run_app(mut app: App) -> Result<()> {
     let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let db_path = crate::core::expand_path(&PathBuf::from("~/.cache/dd4x/metadata.db"));
-    if let Some(parent) = db_path.parent() { std::fs::create_dir_all(parent)?; }
-
-    let mut app = match App::new(path, db_path, config_path, skip_confirm).await {
-        Ok(a) => a,
-        Err(e) => {
-            log::error!("Failed to initialize App: {:?}", e);
-            return Err(e);
-        }
-    };
-
     let mut event_handler = EventHandler::new(Duration::from_millis(500));
-    let _ = event_handler.watch(&app.current_dir);
-    let mut last_watched_dir = app.current_dir.clone();
+    let mut last_watched_dir = if app.backend.supports_local_watch() {
+        let _ = event_handler.watch(&app.current_dir);
+        Some(app.current_dir.clone())
+    } else {
+        None
+    };
     app.attach_preview_service(event_handler.tx.clone());
     app.update_preview().await?;
 
@@ -92,6 +101,9 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
     let mut search = SearchComponent::new();
     let mut task = TaskComponent::new();
     let mut quit_confirm = QuitConfirmComponent::new();
+
+    let mut ssh_watcher: Option<SshWatcher> = None;
+    let mut ssh_watch_key: Option<(PathBuf, SshConnectionSpec)> = None;
 
     let mut should_redraw = true;
     let mut motion_capture_enabled = true;
@@ -378,11 +390,56 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
             }
         }
 
-        // Refresh watcher if dir changed
-        if app.current_dir != last_watched_dir {
-            let _ = event_handler.unwatch(&last_watched_dir);
-            let _ = event_handler.watch(&app.current_dir);
-            last_watched_dir = app.current_dir.clone();
+        // Optional remote directory watcher helper (SSH mode only).
+        let watch_mode = app.config.storage.ssh.watch_mode.to_ascii_lowercase();
+        let desired_ssh_watch = if app.ssh_connection.is_some()
+            && !watch_mode.is_empty()
+            && watch_mode != "off"
+            && watch_mode != "none"
+        {
+            app.ssh_connection
+                .clone()
+                .map(|spec| (app.current_dir.clone(), spec))
+        } else {
+            None
+        };
+        if desired_ssh_watch != ssh_watch_key {
+            ssh_watcher = None;
+            ssh_watch_key = desired_ssh_watch.clone();
+            if let Some((dir, spec)) = desired_ssh_watch {
+                match SshWatcher::start(
+                    spec,
+                    &watch_mode,
+                    app.config.storage.ssh.watch_interval_ms,
+                    &dir,
+                    event_handler.tx.clone(),
+                )
+                .await
+                {
+                    Ok(watcher) => ssh_watcher = Some(watcher),
+                    Err(error) => {
+                        app.notify(
+                            crate::tui::notifications::NotificationLevel::Warning,
+                            format!("Remote watcher unavailable: {}", error),
+                        );
+                    }
+                }
+            }
+        }
+        let _ssh_watcher_active = ssh_watcher.as_ref().is_some();
+
+        // Refresh local watcher only for backends that support local watching.
+        if app.backend.supports_local_watch() {
+            if last_watched_dir.as_ref() != Some(&app.current_dir) {
+                if let Some(old) = last_watched_dir.take() {
+                    let _ = event_handler.unwatch(&old);
+                }
+                let _ = event_handler.watch(&app.current_dir);
+                last_watched_dir = Some(app.current_dir.clone());
+                should_redraw = true;
+            }
+        } else if let Some(old) = last_watched_dir.take() {
+            let _ = event_handler.unwatch(&old);
             should_redraw = true;
         }
 
@@ -3283,7 +3340,7 @@ mod tests {
     async fn test_tasks_selection_identity_live_details_and_detail_keys() -> Result<()> {
         use crate::tui::components::task::TaskComponent;
         use crate::tui::components::Component;
-        use crate::tui::tasks::{TaskEvent, TaskKind, TaskProgress, TaskStatus, TaskUpdate};
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskProgress, TaskUpdate};
         use crossterm::event::{Event, KeyCode, KeyEvent};
         use ratatui::backend::TestBackend;
 
@@ -3585,6 +3642,90 @@ mod tests {
         app.show_guide_overlay = true;
         guide_terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
         assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
+        Ok(())
+    }
+
+
+    #[tokio::test]
+    async fn test_ssh_cli_validation_and_goto_restrictions() -> Result<()> {
+        use crate::core::ssh::{parse_ssh_destination, SshCliOptions, SshConnectionSpec};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let cli = SshCliOptions {
+            options: vec!["ProxyJump=bastion".to_string()],
+            ..SshCliOptions::default()
+        };
+        let err = App::new_with_options(
+            dir.path().to_path_buf(),
+            db_dir.path().join("a.db"),
+            None,
+            false,
+            cli,
+        )
+        .await
+        .err()
+        .expect("ssh options without ssh mode must fail");
+        assert!(err.to_string().contains("require --ssh"));
+
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("b.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let spec = SshConnectionSpec::from_destination(
+            parse_ssh_destination("alice@example.com:2222")?,
+            &SshCliOptions::default(),
+            &app.config.storage.ssh,
+        )?;
+        app.terminal_info.backend = format!("SSH {}", spec.display_destination());
+        assert!(app.terminal_info.backend.contains("SSH alice@example.com:2222"));
+        app.ssh_connection = Some(spec);
+        app.ssh_home = Some(PathBuf::from("/home/alice"));
+        let err = app
+            .navigate_to("ssh://other.example.com/tmp")
+            .await
+            .err()
+            .expect("switching SSH hosts must be rejected");
+        assert!(err.to_string().contains("cannot switch hosts"));
+        let err = app
+            .navigate_to("od://")
+            .await
+            .err()
+            .expect("switching backend in SSH mode must be rejected");
+        assert!(err.to_string().contains("cannot switch"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_ssh_path_resolution_and_watch_defaults() -> Result<()> {
+        use crate::core::ssh::{resolve_remote_path, SshConnectionSpec, SshCliOptions};
+        use std::path::Path;
+        let home = PathBuf::from("/home/alice");
+        assert_eq!(
+            resolve_remote_path("~", Path::new("/srv"), &home),
+            home
+        );
+        assert_eq!(
+            resolve_remote_path("sub", Path::new("/srv"), &home),
+            PathBuf::from("/srv/sub")
+        );
+        assert_eq!(
+            resolve_remote_path("/var/log", Path::new("/srv"), &home),
+            PathBuf::from("/var/log")
+        );
+        let cfg = crate::core::config::SshConfig::default();
+        assert_eq!(cfg.watch_mode, "off");
+        assert_eq!(cfg.connect_timeout_ms, 10_000);
+        assert_eq!(cfg.pool_size, 2);
+        let dest = crate::core::ssh::parse_ssh_destination("host")?;
+        let spec = SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &cfg)?;
+        let args = spec.sftp_args();
+        assert!(args.contains(&"-o".to_string()));
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "-s" && w[1] == "host"));
         Ok(())
     }
 

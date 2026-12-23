@@ -8,12 +8,13 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 
 ### モジュール構成
 
-- `src/main.rs`: CLI (`clap`) 引数解析、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動、TUI 起動。
+- `src/main.rs`: CLI (`clap`) 引数解析（`--ssh`, `--ssh-option`, `--ssh-arg`, `--ssh-config`, `--ssh-identity`, `--ssh-jump` を含む）、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、RPC サーバーのバックグラウンド起動（SSHモードでは起動しない）、TUI 起動。
 - `src/core/mod.rs`: `StorageBackend` trait、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
 - `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（`read_range` を含む）。
 - `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ。
 - `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`、OAuth2 デバイスフロー、トークン保存/読み込み。
 - `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`）。
+- `src/core/ssh.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SSHオプション解決・リモートコマンド組み立て・監視ヘルパー生成。
 - `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
 - `src/core/action.rs`: `ActionRunner`（プレースホルダ置換、一括/個別コマンド生成）。
@@ -25,6 +26,7 @@ Rust 製の単一バイナリ (`dd4x`) で、TUI とコアを分離し、非同�
 - `src/tui/components/`: Explorer / Preview / StatusBar / Duplicate / Search / ActionMenu / ActionForm / InputBox / GuideOverlay。
 - `src/tui/tasks.rs`: 並列タスク管理 (`TaskManager`、`TaskKind`、`TaskStatus`、`TaskEvent`、`spawn_core_task`)。
 - `src/tui/events.rs` / `src/tui/handler.rs`: TUI イベント定義、入力スレッド、`notify` によるディレクトリ監視（デバウンス付き）。
+- `src/tui/ssh_watch.rs`: SSHモードの任意リモート監視ヘルパー（`watch_mode`、現在ディレクトリのみ、デバウンスして `FileChanged` を発行）。
 - `src/rpc/mod.rs`: 改行区切り JSON の JSON-RPC 2.0 サーバー。
 
 ### 設計方針
@@ -104,6 +106,19 @@ max_terminals = 4    # ターミナル/エディタ/アクションの同時実�
 history_limit = 100  # 完了タスク履歴の保持数
 deduplicate = true   # 同一スキャンの実行中重複を抑止
 ```
+
+## SSH リモートファイラーモード
+
+- dd4x はローカルで動作し、OpenSSH の `ssh` バイナリと SFTP サブシステム経由でリモートを操作する。リモートに dd4x は不要。
+- 起動: `dd4x ssh://[user@]host[:port]/path` または `dd4x --ssh [user@]host[:port] [--path PATH]`。`App::new_with_options` に `SshCliOptions` を渡し、`run_tui` は接続検証を alternate screen 前に済ませる。
+- ファイル操作 (`SshBackend`): `ssh -T ... -s <dest> sftp` 上の最小 SFTP v3 クライアント。`SftpPool` は `pool_size`（既定2）の永続セッションを持ち、冪等操作は transport error 時に1回再接続、write/delete は自動再試行しない。attrs から `FileMetadata` を生成し、symlink のみ `stat` を追加。`preview_policy=Remote`, `supports_local_watch=false`, `scope_id=ssh://user@host:port`。
+- SSHオプション: `--ssh-option KEY=VALUE`（`-o`）、`--ssh-arg ARG`（`-`始まりの1トークン）、`--ssh-config`/`--ssh-identity`/`--ssh-jump`（`-F`/`-i`/`-J`）。優先順位は CLI → `[storage.ssh].options` → 既定値（OpenSSHの先勝ちを利用）。全サブプロセスで同じ解決済み引数を使う。ControlMasterは必須・自動管理せず、ユーザー設定を尊重。
+- パス: SSHモードでは相対/`~`/絶対をリモート基準で解決し `std::fs` を使わない。`Go to Path` は同一接続先のリモートパスのみ許可（別ホスト/別スキームはエラー）。ローカルモードから `ssh://` への切替は可。
+- Preview: `[preview.remote]` を使用。画像は `[storage.ssh].max_preview_download_bytes` 超過時にダウンロードせずエラー表示。画像キャッシュキーと重複ハッシュキャッシュは `scope_id` で分離。
+- 編集/端末/アクション/BulkAction: SSHモードではローカル `sh` を直接使わず、`ssh -tt` または `ssh -T` で `cd -- '<remote_cwd>' && <cmd>` をリモート実行する。ローカルPTYのcwdにはリモートパスを設定しない。パス・引数は `shell_quote` でエスケープ。BulkActionはキャンセル時にローカル `ssh` 子プロセスを kill する。トップレベル `editor_command` は使わず `[storage.ssh].editor_command` またはリモート `$EDITOR` を使う。
+- 監視: ローカル `notify` は `supports_local_watch` が true のバックエンドのみ。SSHでは任意で `SshWatcher` が現在ディレクトリのみ監視する（`watch_mode=off|auto|inotify|python|poll`, 既定 off）。固定スクリプトを `ssh -T ... -- sh -s` の stdin で実行し、イベントをデバウンスして既存 `BackendEvent::FileChanged` に流す。
+- 検索: `SearchEngine` は `StorageBackend::max_search_file_bytes` を超えるファイルを読み飛ばす（SSH既定1MiB、0で無制限）。重複検索はスコープ付きキャッシュを使う。
+- RPC ローカルサーバーは SSH 開始時は起動しない。Guide Information の `Backend` に `SSH user@host:port` を表示。
 
 ## 並列タスク
 

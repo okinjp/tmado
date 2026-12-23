@@ -31,6 +31,27 @@ client_id = "00000000-0000-0000-0000-000000000000"
 tenant_id = "common"
 redirect_uri = "http://localhost:8080"
 
+[storage.ssh]
+# Starting remote path for --ssh without an explicit path ("." = remote home)
+default_path = "."
+connect_timeout_ms = 10000
+keepalive_interval_sec = 15
+keepalive_count_max = 3
+# Persistent SFTP sessions (metadata vs transfer)
+pool_size = 2
+# Max bytes downloaded for an image preview (0 = unlimited)
+max_preview_download_bytes = 33554432
+# Keyword search skips files larger than this (0 = unlimited)
+search_max_file_bytes = 1048576
+# Same KEY=VALUE syntax as --ssh-option
+# options = ["ProxyJump=bastion", "IdentitiesOnly=yes"]
+# Remote editor/shell commands (empty uses remote $EDITOR / $SHELL)
+# editor_command = "vim"
+# shell_command = "$SHELL"
+# Optional current-directory watch helper: off | auto | inotify | python | poll
+watch_mode = "off"
+watch_interval_ms = 1000
+
 [preview]
 # Maximum file size (in bytes) to attempt text preview (1MB)
 max_size = 1048576

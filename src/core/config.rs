@@ -203,6 +203,8 @@ pub struct StorageConfig {
     pub local: LocalConfig,
     #[serde(default)]
     pub onedrive: OneDriveConfig,
+    #[serde(default)]
+    pub ssh: SshConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -242,6 +244,63 @@ impl Default for OneDriveConfig {
 fn default_onedrive_client_id() -> String { "common".to_string() } // Placeholder
 fn default_onedrive_tenant_id() -> String { "common".to_string() }
 fn default_onedrive_redirect_uri() -> String { "http://localhost:8080".to_string() }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SshConfig {
+    #[serde(default = "default_ssh_path")]
+    pub default_path: String,
+    #[serde(default = "default_ssh_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_ssh_keepalive_interval_sec")]
+    pub keepalive_interval_sec: u64,
+    #[serde(default = "default_ssh_keepalive_count_max")]
+    pub keepalive_count_max: u32,
+    #[serde(default = "default_ssh_pool_size")]
+    pub pool_size: usize,
+    #[serde(default = "default_ssh_max_preview_download_bytes")]
+    pub max_preview_download_bytes: u64,
+    #[serde(default = "default_ssh_search_max_file_bytes")]
+    pub search_max_file_bytes: u64,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub shell_command: Option<String>,
+    #[serde(default)]
+    pub editor_command: Option<String>,
+    #[serde(default = "default_ssh_watch_mode")]
+    pub watch_mode: String,
+    #[serde(default = "default_ssh_watch_interval_ms")]
+    pub watch_interval_ms: u64,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            default_path: default_ssh_path(),
+            connect_timeout_ms: default_ssh_connect_timeout_ms(),
+            keepalive_interval_sec: default_ssh_keepalive_interval_sec(),
+            keepalive_count_max: default_ssh_keepalive_count_max(),
+            pool_size: default_ssh_pool_size(),
+            max_preview_download_bytes: default_ssh_max_preview_download_bytes(),
+            search_max_file_bytes: default_ssh_search_max_file_bytes(),
+            options: Vec::new(),
+            shell_command: None,
+            editor_command: None,
+            watch_mode: default_ssh_watch_mode(),
+            watch_interval_ms: default_ssh_watch_interval_ms(),
+        }
+    }
+}
+
+fn default_ssh_path() -> String { ".".to_string() }
+fn default_ssh_connect_timeout_ms() -> u64 { 10_000 }
+fn default_ssh_keepalive_interval_sec() -> u64 { 15 }
+fn default_ssh_keepalive_count_max() -> u32 { 3 }
+fn default_ssh_pool_size() -> usize { 2 }
+fn default_ssh_max_preview_download_bytes() -> u64 { 32 * 1024 * 1024 }
+fn default_ssh_search_max_file_bytes() -> u64 { 1024 * 1024 }
+fn default_ssh_watch_mode() -> String { "off".to_string() }
+fn default_ssh_watch_interval_ms() -> u64 { 1000 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ActionConfig {
@@ -583,4 +642,41 @@ mod tests {
         assert!(!config.preview.double_click_to_edit);
         assert_eq!(config.input.refresh_alt_key, "F6");
     }
+
+    #[test]
+    fn test_ssh_config_defaults_and_override() {
+        let config = Config::default();
+        assert_eq!(config.storage.ssh.default_path, ".");
+        assert_eq!(config.storage.ssh.connect_timeout_ms, 10_000);
+        assert_eq!(config.storage.ssh.keepalive_interval_sec, 15);
+        assert_eq!(config.storage.ssh.keepalive_count_max, 3);
+        assert_eq!(config.storage.ssh.pool_size, 2);
+        assert_eq!(config.storage.ssh.max_preview_download_bytes, 33554432);
+        assert_eq!(config.storage.ssh.search_max_file_bytes, 1048576);
+        assert_eq!(config.storage.ssh.watch_mode, "off");
+        assert_eq!(config.storage.ssh.watch_interval_ms, 1000);
+        assert!(config.storage.ssh.options.is_empty());
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [storage.ssh]
+            default_path = "/srv"
+            connect_timeout_ms = 5000
+            pool_size = 3
+            options = ["ProxyJump=bastion", "IdentitiesOnly=yes"]
+            editor_command = "nvim"
+            watch_mode = "auto"
+            watch_interval_ms = 500
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.storage.ssh.default_path, "/srv");
+        assert_eq!(parsed.storage.ssh.connect_timeout_ms, 5000);
+        assert_eq!(parsed.storage.ssh.pool_size, 3);
+        assert_eq!(parsed.storage.ssh.options.len(), 2);
+        assert_eq!(parsed.storage.ssh.editor_command.as_deref(), Some("nvim"));
+        assert_eq!(parsed.storage.ssh.watch_mode, "auto");
+        assert_eq!(parsed.storage.ssh.watch_interval_ms, 500);
+    }
+
 }

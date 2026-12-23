@@ -2,6 +2,7 @@ pub mod local;
 pub mod cache;
 pub mod onedrive;
 pub mod rclone;
+pub mod ssh;
 pub mod config;
 pub mod terminal;
 pub mod duplicate;
@@ -61,6 +62,19 @@ pub fn expand_path(path: &std::path::Path) -> PathBuf {
 pub trait StorageBackend: Send + Sync {
     fn preview_policy(&self) -> PreviewPolicy {
         PreviewPolicy::Local
+    }
+    /// Stable namespace for persistent caches and remote identity. Local keeps
+    /// the empty scope for backward compatibility with existing cache rows.
+    fn scope_id(&self) -> String {
+        String::new()
+    }
+    /// Whether the local notify watcher can be used for this backend.
+    fn supports_local_watch(&self) -> bool {
+        false
+    }
+    /// Optional per-file size cap for keyword search reads.
+    fn max_search_file_bytes(&self) -> Option<u64> {
+        None
     }
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>>;
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;

@@ -8,6 +8,10 @@ pub struct LocalBackend;
 
 #[async_trait]
 impl StorageBackend for LocalBackend {
+    fn supports_local_watch(&self) -> bool {
+        true
+    }
+
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
         log::debug!("Listing directory: {:?}", path);
         let mut entries = Vec::new();

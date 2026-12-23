@@ -12,6 +12,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use tokio_util::sync::CancellationToken;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::core::ssh::{self, SshBackend, SshCliOptions, SshConnectionSpec, SshDestination};
 use crate::core::{
     StorageBackend, local::LocalBackend, FileMetadata,
     DuplicateDetector, SearchEngine, TaskData, ActionRunner, 
@@ -77,7 +78,7 @@ pub struct TerminalInfo {
     pub detected_source: ProtocolSource,
     pub current_protocol: Option<ProtocolType>,
     pub font_size: (u16, u16),
-    pub backend: &'static str,
+    pub backend: String,
     pub app_version: &'static str,
 }
 
@@ -97,6 +98,9 @@ pub struct App {
     pub path_list_state: ListState,
     pub action_menu_state: ListState,
     pub backend: Arc<dyn StorageBackend>,
+    pub ssh_connection: Option<SshConnectionSpec>,
+    pub ssh_home: Option<PathBuf>,
+    pub ssh_cli: SshCliOptions,
     pub preview_content: String,
     pub preview_lines: Vec<ratatui::text::Line<'static>>,
     pub preview_paragraph_cache: Option<ratatui::widgets::Paragraph<'static>>,
@@ -254,52 +258,165 @@ fn truncate_middle_width(text: &str, max_width: usize) -> String {
     format!("{}…{}", left, right)
 }
 
-impl App {
-    pub async fn new(path: PathBuf, db_path: PathBuf, config_path: Option<PathBuf>, skip_confirm: bool) -> Result<Self> {
-        log::debug!("App::new called with path: {:?}", path);
-        let path_str = path.to_string_lossy();
-        let config = Config::load(config_path);
-        
-        let (backend, start_path): (Arc<dyn StorageBackend>, PathBuf) = if path_str.starts_with("od://") {
-            let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
-            let token_path = crate::core::onedrive::default_token_path();
-            let token_data = if token_path.exists() {
-                crate::core::onedrive::load_token(&token_path)?
-            } else {
-                anyhow::bail!("OneDrive not authenticated. Run `dd4x --onedrive-auth` first.")
-            };
-            let auth_client = crate::core::onedrive::auth::create_client(
-                &config.storage.onedrive.client_id,
-                &config.storage.onedrive.tenant_id,
-                &config.storage.onedrive.redirect_uri
-            );
-            (Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path))), relative_path)
-        } else if path_str.starts_with("rc://") {
-            let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();
-            let remote = parts[0].to_string();
-            let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
-            (Arc::new(crate::core::rclone::RcloneBackend::new(remote)), relative_path)
+struct OpenedLocation {
+    backend: Arc<dyn StorageBackend>,
+    start_path: PathBuf,
+    label: String,
+    ssh_connection: Option<SshConnectionSpec>,
+    ssh_home: Option<PathBuf>,
+}
+
+fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocation> {
+    let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str.starts_with("od://") {
+        let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
+        let token_path = crate::core::onedrive::default_token_path();
+        let token_data = if token_path.exists() {
+            crate::core::onedrive::load_token(&token_path)?
         } else {
-            let path = crate::core::expand_path(&path);
-            let start_path = if path.exists() { 
-                std::fs::canonicalize(path)?
-            } else { 
-                std::fs::canonicalize(std::env::current_dir()?)?
-            };
-            (Arc::new(LocalBackend), start_path)
+            anyhow::bail!("OneDrive not authenticated. Run `dd4x --onedrive-auth` first.")
         };
+        let auth_client = crate::core::onedrive::auth::create_client(
+            &config.storage.onedrive.client_id,
+            &config.storage.onedrive.tenant_id,
+            &config.storage.onedrive.redirect_uri
+        );
+        (
+            Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path))),
+            relative_path,
+            "OneDrive".to_string(),
+        )
+    } else if path_str.starts_with("rc://") {
+        let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();
+        let remote = parts[0].to_string();
+        let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
+        (
+            Arc::new(crate::core::rclone::RcloneBackend::new(remote)),
+            relative_path,
+            "rclone".to_string(),
+        )
+    } else {
+        let path = crate::core::expand_path(&PathBuf::from(path_str));
+        let start_path = if path.exists() {
+            std::fs::canonicalize(path)?
+        } else {
+            std::fs::canonicalize(std::env::current_dir()?)?
+        };
+        (Arc::new(LocalBackend), start_path, "Local".to_string())
+    };
+    Ok(OpenedLocation {
+        backend,
+        start_path,
+        label,
+        ssh_connection: None,
+        ssh_home: None,
+    })
+}
+
+async fn open_ssh_location(
+    dest: SshDestination,
+    explicit_path: Option<String>,
+    from_uri: bool,
+    config: &Config,
+    cli: &SshCliOptions,
+) -> Result<OpenedLocation> {
+    let spec = SshConnectionSpec::from_destination(dest, cli, &config.storage.ssh)?;
+    let (backend, home) = SshBackend::connect(spec.clone(), &config.storage.ssh).await?;
+    let start_path = if let Some(path) = explicit_path {
+        if path == "." {
+            let default = config.storage.ssh.default_path.trim();
+            if default.is_empty() || default == "." {
+                home.clone()
+            } else {
+                ssh::resolve_remote_path(default, &home, &home)
+            }
+        } else {
+            ssh::resolve_remote_path(&path, &home, &home)
+        }
+    } else if from_uri {
+        home.clone()
+    } else {
+        let default = config.storage.ssh.default_path.trim();
+        if default.is_empty() || default == "." {
+            home.clone()
+        } else {
+            ssh::resolve_remote_path(default, &home, &home)
+        }
+    };
+    let label = format!("SSH {}", spec.display_destination());
+    Ok(OpenedLocation {
+        backend: Arc::new(backend),
+        start_path,
+        label,
+        ssh_connection: Some(spec),
+        ssh_home: Some(home),
+    })
+}
+
+async fn open_start_location(
+    path_str: &str,
+    config: &Config,
+    ssh_cli: &SshCliOptions,
+) -> Result<OpenedLocation> {
+    let uri = if path_str.starts_with("ssh://") {
+        Some(ssh::parse_ssh_uri(path_str)?)
+    } else {
+        None
+    };
+    if ssh_cli.destination.is_some() || uri.is_some() {
+        let (dest, explicit_path, from_uri) = match (ssh_cli.destination.as_deref(), uri) {
+            (Some(dest_str), Some((uri_dest, uri_path))) => {
+                let cli_dest = ssh::parse_ssh_destination(dest_str)?;
+                if cli_dest != uri_dest {
+                    anyhow::bail!("--ssh destination and ssh:// URI host differ");
+                }
+                (uri_dest, uri_path, true)
+            }
+            (Some(dest_str), None) => {
+                let dest = ssh::parse_ssh_destination(dest_str)?;
+                let explicit = if path_str.is_empty() || path_str == "." {
+                    None
+                } else {
+                    Some(path_str.to_string())
+                };
+                (dest, explicit, false)
+            }
+            (None, Some((uri_dest, uri_path))) => (uri_dest, uri_path, true),
+            (None, None) => unreachable!(),
+        };
+        return open_ssh_location(dest, explicit_path, from_uri, config, ssh_cli).await;
+    }
+    if ssh_cli.has_extra_options() {
+        anyhow::bail!("--ssh-option/--ssh-arg/--ssh-config/--ssh-identity/--ssh-jump require --ssh or an ssh:// URI");
+    }
+    open_non_ssh_location(path_str, config)
+}
+
+impl App {
+    #[allow(dead_code)]
+    pub async fn new(path: PathBuf, db_path: PathBuf, config_path: Option<PathBuf>, skip_confirm: bool) -> Result<Self> {
+        Self::new_with_options(path, db_path, config_path, skip_confirm, SshCliOptions::default()).await
+    }
+
+    pub async fn new_with_options(
+        path: PathBuf,
+        db_path: PathBuf,
+        config_path: Option<PathBuf>,
+        skip_confirm: bool,
+        ssh_cli: SshCliOptions,
+    ) -> Result<Self> {
+        log::debug!("App::new called with path: {:?}", path);
+        let path_str = path.to_string_lossy().to_string();
+        let config = Config::load(config_path);
+        let opened = open_start_location(&path_str, &config, &ssh_cli).await?;
+        let backend = opened.backend;
+        let start_path = opened.start_path;
+        let backend_label = opened.label;
+        let ssh_connection = opened.ssh_connection;
+        let ssh_home = opened.ssh_home;
 
         let cache = crate::core::cache::Cache::new(&db_path)?;
         let mut final_config = config;
         if skip_confirm { final_config.confirm_quit = false; }
-        
-        let backend_label = if path_str.starts_with("od://") {
-            "OneDrive"
-        } else if path_str.starts_with("rc://") {
-            "rclone"
-        } else {
-            "Local"
-        };
         let term_env = std::env::var("TERM").ok();
         let term_program = std::env::var("TERM_PROGRAM")
             .ok()
@@ -403,6 +520,9 @@ impl App {
             path_list_state: ListState::default(),
             action_menu_state: ListState::default(),
             backend,
+            ssh_connection,
+            ssh_home,
+            ssh_cli,
             preview_content: String::new(),
             preview_lines: Vec::new(),
             preview_paragraph_cache: None,
@@ -494,7 +614,60 @@ impl App {
 
     pub async fn navigate_to(&mut self, path_str: &str) -> Result<()> {
         log::debug!("Attempting to navigate to: {}", path_str);
-        
+
+        if let Some(current) = self.ssh_connection.clone() {
+            let home = self.ssh_home.clone().unwrap_or_else(|| PathBuf::from("/"));
+            let target_path = if path_str.starts_with("ssh://") {
+                let (dest, path_opt) = ssh::parse_ssh_uri(path_str)?;
+                if dest.host != current.host
+                    || dest.user != current.user
+                    || dest.port != current.port
+                {
+                    anyhow::bail!(
+                        "SSH mode cannot switch hosts; start a new dd4x for {}",
+                        path_str
+                    );
+                }
+                match path_opt {
+                    Some(path) => ssh::resolve_remote_path(&path, &self.current_dir, &home),
+                    None => home,
+                }
+            } else if path_str.starts_with("od://") || path_str.starts_with("rc://") {
+                anyhow::bail!("SSH mode cannot switch to another backend; start a new dd4x");
+            } else {
+                ssh::resolve_remote_path(path_str, &self.current_dir, &home)
+            };
+            let meta = self.backend.get_metadata(&target_path).await?;
+            if !meta.is_dir {
+                anyhow::bail!("Path is not a directory");
+            }
+            self.current_dir = target_path;
+            self.refresh().await?;
+            return Ok(());
+        }
+
+        if path_str.starts_with("ssh://") {
+            let (dest, path_opt) = ssh::parse_ssh_uri(path_str)?;
+            let opened = open_ssh_location(
+                dest,
+                path_opt,
+                true,
+                &self.config,
+                &self.ssh_cli,
+            )
+            .await?;
+            self.backend = opened.backend;
+            self.ssh_connection = opened.ssh_connection;
+            self.ssh_home = opened.ssh_home;
+            self.terminal_info.backend = opened.label;
+            if let Some(service) = &self.preview_service {
+                service.clear_cache();
+            }
+            self.current_dir = opened.start_path;
+            self.refresh().await?;
+            return Ok(());
+        }
+
         let (new_backend, new_dir): (Option<Arc<dyn StorageBackend>>, PathBuf) = if path_str.starts_with("od://") {
             let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
             let token_path = crate::core::onedrive::default_token_path();
@@ -541,11 +714,11 @@ impl App {
         if let Some(backend) = new_backend {
             self.backend = backend;
             self.terminal_info.backend = if path_str.starts_with("od://") {
-                "OneDrive"
+                "OneDrive".to_string()
             } else if path_str.starts_with("rc://") {
-                "rclone"
+                "rclone".to_string()
             } else {
-                "Local"
+                "Local".to_string()
             };
             if let Some(service) = &self.preview_service {
                 service.clear_cache();
@@ -1848,6 +2021,7 @@ impl App {
         self.preview_prefetch_token = Some(token.clone());
         let request_id = self.preview_request_id;
         let backend = Arc::clone(&self.backend);
+        let scope = self.backend.scope_id();
         let delay = settings.prefetch_idle_delay_ms;
         tokio::spawn(async move {
             if delay > 0 {
@@ -1860,7 +2034,7 @@ impl App {
                 if token.is_cancelled() {
                     return;
                 }
-                let cache_key = ImageCacheKey::new(path.clone(), size, modified);
+                let cache_key = ImageCacheKey::new_scoped(scope.clone(), path.clone(), size, modified);
                 if service.cached(&cache_key).is_some() {
                     continue;
                 }
@@ -1947,6 +2121,12 @@ impl App {
         };
 
         let backend = Arc::clone(&self.backend);
+        let scope = self.backend.scope_id();
+        let ssh_max_download = if self.ssh_connection.is_some() {
+            Some(self.config.storage.ssh.max_preview_download_bytes)
+        } else {
+            None
+        };
         let config = self.config.clone();
         let service = self.preview_service.clone();
         // Explorer entries already carry metadata from directory listing;
@@ -1991,13 +2171,21 @@ impl App {
                     Ok(meta) => {
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                         if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                            if let Some(limit) = ssh_max_download.filter(|limit| *limit > 0 && meta.size > *limit) {
+                                PreviewData::Text(format!(
+                                    "File too large for remote preview ({} > {:.1}MB)",
+                                    meta.size,
+                                    limit as f64 / 1_048_576.0
+                                ))
+                            } else {
                             match backend.read_file(&path).await {
                                 Ok(raw_data) => {
                                     if token.is_cancelled() {
                                         return;
                                     }
                                     if let Some(service) = service {
-                                        let cache_key = ImageCacheKey::new(
+                                        let cache_key = ImageCacheKey::new_scoped(
+                                            scope.clone(),
                                             path.clone(),
                                             meta.size,
                                             meta.modified,
@@ -2023,6 +2211,7 @@ impl App {
                                     }
                                 }
                                 Err(_) => PreviewData::Text("Failed to read image file".to_string()),
+                            }
                             }
                         } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
                             match crate::core::archive::list_archive_contents(backend.as_ref(), &path, meta.size).await {
@@ -2282,7 +2471,13 @@ impl App {
             .iter()
             .find(|entry| entry.path == path)
             .map(|entry| entry.is_dir)
-            .unwrap_or_else(|| std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false));
+            .unwrap_or_else(|| {
+                if self.ssh_connection.is_some() {
+                    path == self.current_dir.as_path()
+                } else {
+                    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+                }
+            });
         !is_dir
     }
 
@@ -2824,6 +3019,7 @@ impl App {
             }
             TaskKind::BulkAction { commands, .. } => {
                 let work_token = token.clone();
+                let ssh_spec = self.ssh_connection.clone();
                 tokio::spawn(async move {
                     let total = commands.len();
                     let mut final_update = TaskUpdate::Finished {
@@ -2844,12 +3040,58 @@ impl App {
                                 message: format!("Executing: {}", cmd),
                             }),
                         });
-                        let status = tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(cmd)
-                            .current_dir(&cwd)
-                            .status()
-                            .await;
+                        let status = if let Some(spec) = &ssh_spec {
+                            let remote = ssh::remote_command_in_dir(&cwd, cmd);
+                            let mut command = tokio::process::Command::new("ssh");
+                            command
+                                .args(spec.non_tty_args(&remote))
+                                .kill_on_drop(true);
+                            match command.spawn() {
+                                Err(error) => {
+                                    final_update = TaskUpdate::Failed(format!(
+                                        "Command failed: {}",
+                                        error
+                                    ));
+                                    break;
+                                }
+                                Ok(mut child) => {
+                                    tokio::select! {
+                                        status = child.wait() => status,
+                                        _ = work_token.cancelled() => {
+                                            let _ = child.kill().await;
+                                            final_update = TaskUpdate::Cancelled;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut command = tokio::process::Command::new("sh");
+                            command
+                                .arg("-c")
+                                .arg(cmd)
+                                .current_dir(&cwd)
+                                .kill_on_drop(true);
+                            match command.spawn() {
+                                Err(error) => {
+                                    final_update = TaskUpdate::Failed(format!(
+                                        "Command failed: {}",
+                                        error
+                                    ));
+                                    break;
+                                }
+                                Ok(mut child) => {
+                                    tokio::select! {
+                                        status = child.wait() => status,
+                                        _ = work_token.cancelled() => {
+                                            let _ = child.kill().await;
+                                            final_update = TaskUpdate::Cancelled;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        };
                         match status {
                             Err(error) => {
                                 final_update = TaskUpdate::Failed(format!("Command failed: {}", error));
@@ -2893,7 +3135,12 @@ impl App {
     pub async fn run_duplicate_search(&mut self) -> Result<()> {
         let root = self.current_dir.clone();
         let kind = TaskKind::DuplicateSearch { root: root.clone() };
-        let description = format!("Duplicates in {}", root.display());
+        let host = self
+            .ssh_connection
+            .as_ref()
+            .map(|s| format!(" on {}", s.display_destination()))
+            .unwrap_or_default();
+        let description = format!("Duplicates in {}{}", root.display(), host);
         self.submit_scan_task(kind, description)
     }
 
@@ -2904,7 +3151,12 @@ impl App {
             root: root.clone(),
             query: query.clone(),
         };
-        let description = format!("Search '{}' in {}", query, root.display());
+        let host = self
+            .ssh_connection
+            .as_ref()
+            .map(|s| format!(" on {}", s.display_destination()))
+            .unwrap_or_default();
+        let description = format!("Search '{}' in {}{}", query, root.display(), host);
         self.submit_scan_task(kind, description)
     }
 
@@ -3028,7 +3280,12 @@ impl App {
     }
 
     fn launch_terminal_job(&mut self, job: PendingTerminal, focus_on_start: bool) {
-        match TerminalSession::new(&job.command, &job.cwd, job.rows, job.cols) {
+        let local_cwd = if self.ssh_connection.is_some() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            job.cwd.clone()
+        };
+        match TerminalSession::new(&job.command, &local_cwd, job.rows, job.cols) {
             Ok(session) => {
                 self.terminals.insert(job.target_path.clone(), session);
                 self.task_manager.mark_running(job.id);
@@ -3096,7 +3353,13 @@ impl App {
         let is_dir = entry
             .as_ref()
             .map(|e| e.is_dir)
-            .unwrap_or_else(|| std::fs::metadata(target_path).map(|m| m.is_dir()).unwrap_or(false));
+            .unwrap_or_else(|| {
+                if self.ssh_connection.is_some() {
+                    target_path == self.current_dir.as_path()
+                } else {
+                    std::fs::metadata(target_path).map(|m| m.is_dir()).unwrap_or(false)
+                }
+            });
         let is_current = self.config.show_current && target_path == self.current_dir.as_path();
         self.open_editor_target(target_path.to_path_buf(), is_current, is_dir)
     }
@@ -3113,30 +3376,54 @@ impl App {
             self.focus = Focus::Terminal;
             return Ok(());
         }
-        let command = if is_current {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
-        } else if !is_dir {
-            let editor = self
-                .config
-                .editor_command
-                .clone()
-                .or_else(|| std::env::var("EDITOR").ok())
-                .unwrap_or_else(|| "vim".to_string());
-            format!("{} \"{}\"", editor, target_path.to_string_lossy())
+        let (remote_command, pty_command, description) = if let Some(spec) = self.ssh_connection.clone() {
+            let remote = if is_current {
+                ssh::remote_shell_command(
+                    &self.current_dir,
+                    self.config.storage.ssh.shell_command.as_deref(),
+                )
+            } else if !is_dir {
+                ssh::remote_editor_command(
+                    &self.current_dir,
+                    self.config.storage.ssh.editor_command.as_deref(),
+                    &target_path,
+                )
+            } else {
+                return Ok(());
+            };
+            let pty = spec.local_pty_command(&remote);
+            let desc = format!("Terminal [SSH {}]: {}", spec.display_destination(), remote);
+            (remote, pty, desc)
         } else {
-            return Ok(());
+            let command = if is_current {
+                std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
+            } else if !is_dir {
+                let editor = self
+                    .config
+                    .editor_command
+                    .clone()
+                    .or_else(|| std::env::var("EDITOR").ok())
+                    .unwrap_or_else(|| "vim".to_string());
+                format!("{} \"{}\"", editor, target_path.to_string_lossy())
+            } else {
+                return Ok(());
+            };
+            let desc = format!("Terminal: {}", command);
+            (command.clone(), command, desc)
         };
-        let description = format!("Terminal: {}", command);
         let kind = TaskKind::Terminal {
             path: target_path.clone(),
-            command: command.clone(),
+            command: remote_command,
         };
         let cwd = self.current_dir.clone();
-        self.start_terminal_task(kind, description, target_path, command, cwd, rows, cols, true)?;
+        self.start_terminal_task(kind, description, target_path, pty_command, cwd, rows, cols, true)?;
         Ok(())
     }
 
     pub fn complete_path(&mut self) {
+        if self.ssh_connection.is_some() {
+            return;
+        }
         if self.completions.is_empty() {
             let path = PathBuf::from(&self.input_value);
             let (parent, partial) = if self.input_value.ends_with('/') { (path.clone(), "") } 
@@ -3172,12 +3459,25 @@ impl App {
             let target = self.current_dir.join(format!("__action_{}", chrono::Local::now().timestamp_micros()));
             let cwd = self.current_dir.clone();
             let (rows, cols) = self.terminal_dimensions();
+            let (remote_command, pty_command, description) = if let Some(spec) = self.ssh_connection.clone() {
+                let remote = ssh::remote_command_in_dir(&cwd, &cmd_str);
+                let pty = spec.local_pty_command(&remote);
+                let desc = format!(
+                    "Action [SSH {}]: {}",
+                    spec.display_destination(),
+                    action.name
+                );
+                (remote, pty, desc)
+            } else {
+                let desc = format!("Action: {}", action.name);
+                (cmd_str.clone(), cmd_str.clone(), desc)
+            };
             let kind = TaskKind::Action {
                 path: target.clone(),
                 name: action.name.clone(),
-                command: cmd_str.clone(),
+                command: remote_command,
             };
-            self.start_terminal_task(kind, format!("Action: {}", action.name), target, cmd_str, cwd, rows, cols, true)?;
+            self.start_terminal_task(kind, description, target, pty_command, cwd, rows, cols, true)?;
         } else {
             let count = commands.len();
             let kind = TaskKind::BulkAction {
