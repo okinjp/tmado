@@ -240,7 +240,7 @@ deduplicate = true
 | キー | 既定値 | 説明 |
 |---|---:|---|
 | `preview.max_size` | `1048576` | テキストプレビュー対象の最大ファイルサイズ（バイト） |
-| `preview.protocol` | `"auto"` | 画像プロトコル。`auto` / `halfblocks` / `sixel` / `kitty` / `iterm2` |
+| `preview.protocol` | `"auto"` | 画像プロトコル。`auto` / `halfblocks` / `sixel` / `kitty` / `iterm2`。WezTerm は自動判定で iTerm2 を選びますが、明示指定も可能です |
 | `preview.delay_ms` | Local `100` / Remote `350` | 選択確定からプレビュー読み込みを開始するまでの遅延（ミリ秒） |
 | `preview.loading_animation` | `true` | 読み込み中のパス表示にスピナーアニメーションを付けるか |
 | `preview.loading_animation_ms` | `120` | スピナーの更新間隔（ミリ秒） |

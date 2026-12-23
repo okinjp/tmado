@@ -38,6 +38,11 @@ pub enum BackendEvent {
         path: PathBuf,
         result: Result<FileInfo, String>,
     },
+    /// One-shot terminal protocol challenge result (XTVERSION/DA1 query).
+    ProtocolChallengeDone {
+        version: Option<String>,
+        elapsed_ms: u64,
+    },
     /// Asynchronous directory load result for backends where listing may block.
     DirectoryLoaded {
         request_id: u64,

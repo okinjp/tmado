@@ -187,7 +187,7 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
 - アーカイブプレビュー: `zip` は EOCD/Central Directory を `read_range` で読み、`tar` / `tar.gz` は先頭部分から一覧を生成する。
 - 画像プレビューの操作: `+`/`-`（および `z`/`x`）でズーム、矢印でパン、`m` でスケールモード、`b` で背景、`n`/`p` で前後画像、`s` でスライドショー。
 - `Picker` は `[preview] protocol` で固定可能。`auto` 時は端末クエリを使用する。tmux/screen では `Picker::halfblocks()` にフォールバックし、クエリタイムアウトによる初回キー入力消費を避ける。
-- WezTerm は Kitty/Sixel を広告するが `ratatui-image` では iTerm2 プロトコルのみ安定動作する。環境変数（`WEZTERM_EXECUTABLE` / `TERM_PROGRAM`）が SSH 越しに失われることがあるため、XTVERSION クエリ（`CSI > 0 q`）の応答に `WezTerm` が含まれる場合も iTerm2 を選択する。選択したプロトコルはデバッグログに出力される。
+- WezTerm は Kitty/Sixel を広告するが `ratatui-image` では iTerm2 プロトコルのみ安定動作する。起動時の環境変数判定は `TERM_PROGRAM` / `LC_TERMINAL` を優先し（`herdr` 等で継承された `WEZTERM_*` を誤判定しない）、両方空の場合のみ `WEZTERM_EXECUTABLE` / `WEZTERM_PANE` を見る。環境変数が SSH 越しに失われる場合に備え、**そのセッションで最初の画像を開いた時だけ** `maybe_challenge_protocol` が XTVERSION（`CSI > 0 q`）を1回問い合わせる。対象は Kitty/Sixel、または SSH セッションの Halfblocks（multiplexer 内と env で WezTerm 確定済みは除外）。クエリは `tokio::task::spawn_blocking` で画像取得・デコード・仮エンコードと並行実行し、結果を `BackendEvent::ProtocolChallengeDone` で受け取る。`PreviewRenderKey.generation` によりプロトコル切替後の古いエンコード結果を破棄し、デコード済み `PreviewImage` と縮小レベルキャッシュは再利用する。タイムアウトは起動時の `Picker::from_query_stdio()` 実測時間から `clamp(rtt*2+100ms, 150ms, 1000ms)` で算出し、`CSI > 0 q` + `CSI c` を送って XTVERSION+DA1 が揃い次第終了する。クエリ中は `InputControl::with_input_suspended` で crossterm 入力スレッドを一時停止し、`terminal_io_lock` で ratatui 描画との stdout 排他を取る。応答終了時は非ブロッキング drain を行い遅延応答がキー入力として消費されないようにする。WezTerm 応答時は `PreviewService::set_picker` とエンコードキャッシュを更新して iTerm2 に切り替え、成否にかかわらずセッション内で再試行しない。手動プロトコル選択/固定設定もチャレンジ済みとして扱う。
 - マウス操作: 左クリックで選択・フォーカス切替・ダブルクリックでディレクトリ移動、右クリックでアクションメニュー、ホイールで移動/スクロール/パン。
 
 ## ファイル情報・タスク失敗・対話 Action

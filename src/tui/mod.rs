@@ -46,7 +46,7 @@ use crate::core::ssh::SshConnectionSpec;
 use std::time::Duration;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 pub async fn run_tui(
     path: PathBuf,
@@ -75,7 +75,7 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 const TERMINAL_RESTORE_SEQUENCE: &str =
-    "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1015l\x1b[?1006l\x1b[?1005l\x1b[?25h\x1b[0m\x1b[?1049l\r\n";
+    "\x1b_Ga=d,d=A\x1b\\\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1015l\x1b[?1006l\x1b[?1005l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H\x1b[?1049l\x1b[0m\r\n";
 
 pub(crate) fn terminal_restore_sequence() -> &'static str {
     TERMINAL_RESTORE_SEQUENCE
@@ -187,6 +187,7 @@ async fn run_app(mut app: App) -> Result<()> {
         None
     };
     app.attach_preview_service(event_handler.tx.clone());
+    app.set_input_control(event_handler.input_control());
     app.update_preview().await?;
 
     let mut explorer = ExplorerComponent::new();
@@ -212,6 +213,8 @@ async fn run_app(mut app: App) -> Result<()> {
     loop {
         let wants_motion_capture = app.terminal_wants_any_motion();
         if wants_motion_capture != motion_capture_enabled {
+            let io_lock = Arc::clone(&app.terminal_io_lock);
+            let _io_guard = io_lock.lock().unwrap();
             let mut stdout = io::stdout();
             if wants_motion_capture {
                 let _ = stdout.write_all(b"\x1b[?1003h");
@@ -223,6 +226,8 @@ async fn run_app(mut app: App) -> Result<()> {
         }
 
         if should_redraw {
+            let io_lock = Arc::clone(&app.terminal_io_lock);
+            let _io_guard = io_lock.lock().unwrap();
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
@@ -264,6 +269,7 @@ async fn run_app(mut app: App) -> Result<()> {
                 file_info.draw(f, f.area(), &mut app);
                 quit_confirm.draw(f, f.area(), &mut app);
             })?;
+            drop(_io_guard);
             should_redraw = false;
         }
 
@@ -530,6 +536,12 @@ async fn run_app(mut app: App) -> Result<()> {
                             )
                             .await;
                         }
+                        BackendEvent::ProtocolChallengeDone {
+                            version,
+                            elapsed_ms,
+                        } => {
+                            app.apply_protocol_challenge_result(version, elapsed_ms);
+                        }
                     }
                 }
                 TuiEvent::Tick => {
@@ -618,6 +630,7 @@ async fn run_app(mut app: App) -> Result<()> {
         Ok(())
     }
     .await;
+    app.shutdown_background().await;
     event_handler.shutdown();
     run_result
 }
@@ -1583,6 +1596,12 @@ mod tests {
             } => {
                 app.apply_directory_loaded_event(request_id, path, mode, result)
                     .await;
+            }
+            BackendEvent::ProtocolChallengeDone {
+                version,
+                elapsed_ms,
+            } => {
+                app.apply_protocol_challenge_result(version, elapsed_ms);
             }
         }
     }
@@ -3322,6 +3341,106 @@ mod tests {
         assert!(App::query_terminal_version(10).is_none());
     }
 
+    #[test]
+    fn test_wezterm_env_detection_and_lazy_challenge_conditions() {
+        use ratatui_image::picker::ProtocolType;
+        assert!(App::env_indicates_wezterm(Some("WezTerm"), None, false));
+        assert!(App::env_indicates_wezterm(Some("wezterm-nightly"), None, false));
+        assert!(App::env_indicates_wezterm(None, Some("WezTerm"), false));
+        assert!(!App::env_indicates_wezterm(Some("iTerm.app"), None, true));
+        assert!(!App::env_indicates_wezterm(Some("herdr"), None, true));
+        assert!(App::env_indicates_wezterm(None, None, true));
+        assert!(!App::env_indicates_wezterm(Some(""), Some(""), false));
+
+        assert!(App::protocol_needs_wezterm_challenge(
+            ProtocolType::Kitty,
+            false,
+            false,
+            false
+        ));
+        assert!(App::protocol_needs_wezterm_challenge(
+            ProtocolType::Sixel,
+            false,
+            false,
+            false
+        ));
+        assert!(App::protocol_needs_wezterm_challenge(
+            ProtocolType::Halfblocks,
+            false,
+            true,
+            false
+        ));
+        assert!(!App::protocol_needs_wezterm_challenge(
+            ProtocolType::Halfblocks,
+            false,
+            false,
+            false
+        ));
+        assert!(!App::protocol_needs_wezterm_challenge(
+            ProtocolType::Kitty,
+            true,
+            false,
+            false
+        ));
+        assert!(!App::protocol_needs_wezterm_challenge(
+            ProtocolType::Kitty,
+            false,
+            false,
+            true
+        ));
+        assert!(!App::protocol_needs_wezterm_challenge(
+            ProtocolType::Iterm2,
+            false,
+            true,
+            false
+        ));
+        assert_eq!(App::challenge_timeout_ms(0), 150);
+        assert_eq!(App::challenge_timeout_ms(5), 150);
+        assert_eq!(App::challenge_timeout_ms(50), 200);
+        assert_eq!(App::challenge_timeout_ms(200), 500);
+        assert_eq!(App::challenge_timeout_ms(1000), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_protocol_challenge_result_switches_to_iterm2_and_reuses_state() -> Result<()> {
+        use ratatui_image::picker::{Picker, ProtocolType};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(Picker::halfblocks());
+        app.set_image_protocol(ProtocolType::Kitty);
+        app.terminal_info.detected_protocol = Some(ProtocolType::Kitty);
+        app.protocol_challenge_pending = true;
+        app.protocol_challenge_done = true;
+        app.apply_protocol_challenge_result(
+            Some("WezTerm 20240203-110809-5046fc22".to_string()),
+            193,
+        );
+        assert!(!app.protocol_challenge_pending);
+        assert_eq!(app.current_protocol_for_display(), ProtocolType::Iterm2);
+        assert_eq!(app.terminal_info.detected_protocol, Some(ProtocolType::Iterm2));
+        assert_eq!(
+            app.terminal_info.terminal_version.as_deref(),
+            Some("WezTerm 20240203-110809-5046fc22")
+        );
+
+        // Non-WezTerm response leaves the current protocol unchanged.
+        app.picker = Some(Picker::halfblocks());
+        app.set_image_protocol(ProtocolType::Kitty);
+        app.terminal_info.detected_protocol = Some(ProtocolType::Kitty);
+        app.protocol_challenge_pending = true;
+        app.apply_protocol_challenge_result(Some("kitty 0.34.0".to_string()), 12);
+        assert_eq!(app.current_protocol_for_display(), ProtocolType::Kitty);
+        assert_eq!(app.terminal_info.detected_protocol, Some(ProtocolType::Kitty));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_search_pane_focus_navigation_wheel_and_esc() -> Result<()> {
         use crate::tui::components::preview::PreviewComponent;
@@ -3932,7 +4051,8 @@ mod tests {
     fn test_terminal_restore_sequence_and_writer() {
         let seq = terminal_restore_sequence();
         for token in [
-            "?1003l", "?1002l", "?1000l", "?1015l", "?1006l", "?1005l", "?25h", "0m", "?1049l",
+            "?1003l", "?1002l", "?1000l", "?1015l", "?1006l", "?1005l", "?1004l",
+            "?2004l", "?25h", "0m", "?1049l", "2J", "?1049l", "Ga=d",
         ] {
             assert!(seq.contains(token), "missing restore token {} in {:?}", token, seq);
         }

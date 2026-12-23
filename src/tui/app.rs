@@ -4,7 +4,8 @@ use ratatui::{
     style::{Color, Style, Stylize},
 };
 use crossterm::event::{MouseEvent, MouseEventKind, MouseButton};
-use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap, VecDeque}, time::{Instant, Duration}};
+use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, sync::atomic::{AtomicBool, Ordering}, collections::{HashSet, HashMap, VecDeque}, time::{Instant, Duration}};
+use std::io::IsTerminal;
 use anyhow::Result;
 use tokio::io::AsyncReadExt;
 use syntect::highlighting::ThemeSet;
@@ -30,6 +31,7 @@ use crate::tui::preview_service::{
     build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey,
     PreviewImage, PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
 };
+use crate::tui::handler::InputControl;
 use crate::tui::notifications::{NotificationCenter, NotificationLevel};
 use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::ui::{rect_contains, KeySpec, UiLayout};
@@ -94,6 +96,7 @@ pub enum ProtocolSource {
     MultiplexerFallback,
     QueryFallback,
     SshFallback,
+    VersionFallback,
 }
 
 impl ProtocolSource {
@@ -105,6 +108,7 @@ impl ProtocolSource {
             ProtocolSource::MultiplexerFallback => "multiplexer",
             ProtocolSource::QueryFallback => "query fallback",
             ProtocolSource::SshFallback => "ssh fallback",
+            ProtocolSource::VersionFallback => "version query",
         }
     }
 }
@@ -205,6 +209,13 @@ pub struct App {
     pub file_info: Option<crate::tui::components::file_info::FileInfoState>,
     pub file_info_request_id: u64,
     pub action_elevated_now: bool,
+    pub input_control: Option<crate::tui::handler::InputControl>,
+    pub protocol_challenge_done: bool,
+    pub protocol_challenge_pending: bool,
+    pub protocol_challenge_timeout_ms: u64,
+    pub protocol_challenge_cancel: Arc<AtomicBool>,
+    pub protocol_challenge_handle: Option<tokio::task::JoinHandle<()>>,
+    pub terminal_io_lock: Arc<StdMutex<()>>,
     pub action_inputs: Vec<String>,
     pub action_placeholders: Vec<(usize, String)>,
     pub action_focus_idx: usize,
@@ -568,12 +579,33 @@ impl App {
         };
         let forced_protocol = Self::parse_preview_protocol(&final_config.preview.protocol);
         let in_multiplexer = multiplexer.is_some();
-        let env_wezterm = std::env::var("WEZTERM_EXECUTABLE").is_ok()
-            || std::env::var("TERM_PROGRAM")
-                .map(|program| program.to_ascii_lowercase().contains("wezterm"))
+        let lc_terminal = std::env::var("LC_TERMINAL").ok();
+        let wezterm_env_present = std::env::var("WEZTERM_EXECUTABLE")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+            || std::env::var("WEZTERM_PANE")
+                .map(|v| !v.is_empty())
                 .unwrap_or(false);
+        let env_wezterm = Self::env_indicates_wezterm(
+            std::env::var("TERM_PROGRAM").ok().as_deref(),
+            lc_terminal.as_deref(),
+            wezterm_env_present,
+        );
+        log::debug!(
+            "Terminal detection env: TERM={:?} TERM_PROGRAM={:?} LC_TERMINAL={:?} WEZTERM_EXECUTABLE={:?} WEZTERM_PANE={:?} SSH_CONNECTION={:?} SSH_TTY={:?} TMUX={:?} env_wezterm={}",
+            term_env,
+            term_program,
+            lc_terminal,
+            std::env::var("WEZTERM_EXECUTABLE").ok(),
+            std::env::var("WEZTERM_PANE").ok(),
+            std::env::var("SSH_CONNECTION").ok(),
+            std::env::var("SSH_TTY").ok(),
+            std::env::var("TMUX").ok(),
+            env_wezterm,
+        );
         let mut detected_source = ProtocolSource::AutoQuery;
-        let mut terminal_version: Option<String> = None;
+        let terminal_version: Option<String> = None;
+        let mut picker_query_elapsed_ms = 0u64;
         let picker = if forced_protocol == Some(ProtocolType::Halfblocks) {
             detected_source = ProtocolSource::Config;
             Picker::halfblocks()
@@ -582,7 +614,10 @@ impl App {
                 detected_source = ProtocolSource::MultiplexerFallback;
                 Picker::halfblocks()
             } else {
-                match Picker::from_query_stdio() {
+                let query_started = Instant::now();
+                let result = Picker::from_query_stdio();
+                picker_query_elapsed_ms = query_started.elapsed().as_millis() as u64;
+                match result {
                     Ok(picker) => picker,
                     Err(_) => {
                         detected_source = ProtocolSource::QueryFallback;
@@ -597,25 +632,12 @@ impl App {
             } else if env_wezterm {
                 detected_source = ProtocolSource::EnvHint;
                 picker.set_protocol_type(ProtocolType::Iterm2);
-            } else if !in_multiplexer
-                && picker.protocol_type() == ProtocolType::Halfblocks
-                && (std::env::var_os("SSH_CONNECTION").is_some()
-                    || std::env::var_os("SSH_TTY").is_some())
-            {
-                // WezTerm over SSH may not forward TERM_PROGRAM/WEZTERM_EXECUTABLE.
-                // Query XTVERSION only as a fallback after protocol detection
-                // already fell back to Halfblocks in an SSH session.
-                if let Some(version) = Self::query_terminal_version(150) {
-                    log::debug!("Terminal version response: {}", version);
-                    if version.to_ascii_lowercase().contains("wezterm") {
-                        detected_source = ProtocolSource::SshFallback;
-                        picker.set_protocol_type(ProtocolType::Iterm2);
-                    }
-                    terminal_version = Some(version);
-                }
             }
             picker
         };
+        let protocol_challenge_done = forced_protocol.is_some() || env_wezterm;
+        let protocol_challenge_timeout_ms =
+            Self::challenge_timeout_ms(picker_query_elapsed_ms);
         let preview_protocol = Some(Self::protocol_label(picker.protocol_type()));
         let terminal_info = TerminalInfo {
             term: term_env,
@@ -632,9 +654,13 @@ impl App {
         let refresh_alt_key =
             KeySpec::parse_refresh_alt(&final_config.input.refresh_alt_key);
         log::debug!(
-            "Preview picker: protocol={:?}, font_size={:?}",
+            "Preview picker: protocol={:?}, source={:?}, font_size={:?}, challenge_done={}, query_elapsed_ms={}, challenge_timeout_ms={}",
             picker.protocol_type(),
-            picker.font_size()
+            detected_source,
+            picker.font_size(),
+            protocol_challenge_done,
+            picker_query_elapsed_ms,
+            protocol_challenge_timeout_ms,
         );
         let task_manager = TaskManager::new(&final_config.tasks);
 
@@ -714,6 +740,13 @@ impl App {
             file_info: None,
             file_info_request_id: 0,
             action_elevated_now: false,
+            input_control: None,
+            protocol_challenge_done,
+            protocol_challenge_pending: false,
+            protocol_challenge_timeout_ms,
+            protocol_challenge_cancel: Arc::new(AtomicBool::new(false)),
+            protocol_challenge_handle: None,
+            terminal_io_lock: Arc::new(StdMutex::new(())),
             action_inputs: Vec::new(),
             action_placeholders: Vec::new(),
             action_focus_idx: 0,
@@ -886,36 +919,278 @@ impl App {
         }
     }
 
+    pub(crate) fn env_indicates_wezterm(
+        term_program: Option<&str>,
+        lc_terminal: Option<&str>,
+        wezterm_env_present: bool,
+    ) -> bool {
+        let program = term_program
+            .filter(|value| !value.is_empty())
+            .or_else(|| lc_terminal.filter(|value| !value.is_empty()));
+        if let Some(program) = program {
+            return program.to_ascii_lowercase().contains("wezterm");
+        }
+        wezterm_env_present
+    }
+
+    pub(crate) fn is_ssh_session() -> bool {
+        std::env::var_os("SSH_CONNECTION").is_some()
+            || std::env::var_os("SSH_TTY").is_some()
+    }
+
+    pub(crate) fn protocol_needs_wezterm_challenge(
+        protocol: ProtocolType,
+        in_multiplexer: bool,
+        is_ssh: bool,
+        env_hint_wezterm: bool,
+    ) -> bool {
+        if in_multiplexer || env_hint_wezterm {
+            return false;
+        }
+        match protocol {
+            ProtocolType::Kitty | ProtocolType::Sixel => true,
+            ProtocolType::Halfblocks => is_ssh,
+            ProtocolType::Iterm2 => false,
+        }
+    }
+
+    pub(crate) fn challenge_timeout_ms(query_elapsed_ms: u64) -> u64 {
+        query_elapsed_ms
+            .saturating_mul(2)
+            .saturating_add(100)
+            .clamp(150, 1000)
+    }
+
+    pub fn set_input_control(&mut self, control: InputControl) {
+        self.input_control = Some(control);
+    }
+
+    /// Launch the one-shot terminal protocol challenge asynchronously so that
+    /// image fetch/decode/encode can proceed in parallel. Only the first image
+    /// preview in a session triggers it.
+    fn maybe_start_protocol_challenge(&mut self) {
+        if self.protocol_challenge_done {
+            log::debug!("Protocol challenge skipped: already done");
+            return;
+        }
+        self.protocol_challenge_done = true;
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            log::debug!("Protocol challenge skipped: stdio is not a terminal");
+            return;
+        }
+        let protocol = self.current_protocol_for_display();
+        let in_multiplexer = self.terminal_info.multiplexer.is_some();
+        let is_ssh = Self::is_ssh_session();
+        let env_hint_wezterm = self.terminal_info.detected_source == ProtocolSource::EnvHint;
+        if !Self::protocol_needs_wezterm_challenge(
+            protocol,
+            in_multiplexer,
+            is_ssh,
+            env_hint_wezterm,
+        ) {
+            log::debug!(
+                "Protocol challenge skipped: protocol={:?} multiplexer={} ssh={} env_hint_wezterm={}",
+                protocol,
+                in_multiplexer,
+                is_ssh,
+                env_hint_wezterm,
+            );
+            return;
+        }
+        let Some(tx) = self.event_tx.clone() else {
+            log::debug!("Protocol challenge skipped: no event channel");
+            return;
+        };
+        let timeout_ms = self.protocol_challenge_timeout_ms;
+        let control = self.input_control.clone();
+        let output_lock = Arc::clone(&self.terminal_io_lock);
+        let cancel = Arc::clone(&self.protocol_challenge_cancel);
+        cancel.store(false, Ordering::SeqCst);
+        self.protocol_challenge_pending = true;
+        log::debug!(
+            "Starting async protocol challenge (current={:?}, ssh={}, timeout={}ms)",
+            protocol,
+            is_ssh,
+            timeout_ms
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let start = Instant::now();
+            let version = if let Some(control) = control {
+                let mut result = None;
+                control.with_input_suspended(|| {
+                    if !cancel.load(Ordering::SeqCst) {
+                        result = Self::query_terminal_version_with_lock(
+                            timeout_ms,
+                            Some(output_lock.as_ref()),
+                            Some(cancel.as_ref()),
+                        );
+                    }
+                });
+                result
+            } else {
+                Self::query_terminal_version_with_lock(
+                    timeout_ms,
+                    Some(output_lock.as_ref()),
+                    Some(cancel.as_ref()),
+                )
+            };
+            if cancel.load(Ordering::SeqCst) {
+                log::debug!("Async protocol challenge cancelled");
+                return;
+            }
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            log::debug!(
+                "Async protocol challenge finished (elapsed={}ms, version={:?})",
+                elapsed_ms,
+                version
+            );
+            let _ = tx.blocking_send(crate::tui::events::TuiEvent::Backend(
+                crate::tui::events::BackendEvent::ProtocolChallengeDone {
+                    version,
+                    elapsed_ms,
+                },
+            ));
+        });
+        self.protocol_challenge_handle = Some(handle);
+    }
+
+    /// Cancel and join the background terminal protocol challenge before the
+    /// terminal is restored. This prevents late query output/response bytes
+    /// from leaking into the shell after dd4x exits.
+    pub async fn shutdown_background(&mut self) {
+        self.protocol_challenge_cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.protocol_challenge_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    pub fn apply_protocol_challenge_result(
+        &mut self,
+        version: Option<String>,
+        elapsed_ms: u64,
+    ) {
+        self.protocol_challenge_pending = false;
+        if let Some(version) = &version {
+            log::debug!(
+                "Protocol challenge response ({}ms): {}",
+                elapsed_ms,
+                version
+            );
+            self.terminal_info.terminal_version = Some(version.clone());
+        } else {
+            log::debug!(
+                "Protocol challenge got no XTVERSION response ({}ms)",
+                elapsed_ms
+            );
+        }
+        if version
+            .as_deref()
+            .map(|value| value.to_ascii_lowercase().contains("wezterm"))
+            .unwrap_or(false)
+        {
+            self.set_image_protocol(ProtocolType::Iterm2);
+            self.terminal_info.detected_protocol = Some(ProtocolType::Iterm2);
+            self.terminal_info.detected_source = if Self::is_ssh_session() {
+                ProtocolSource::SshFallback
+            } else {
+                ProtocolSource::VersionFallback
+            };
+            log::debug!("WezTerm detected by XTVERSION; switched to iTerm2 protocol");
+        }
+        // The provisional encode may have been produced while the challenge was
+        // pending. Re-render using the cached decoded image; the generation
+        // increment in set_image_protocol invalidates stale encoded protocols.
+        if self.original_image.is_some() {
+            self.preview_pending_key = None;
+            self.preview_render_key = None;
+            self.preview_image = None;
+            if self.preview_loading.is_none() {
+                let path = self
+                    .current_preview_path()
+                    .unwrap_or_else(|| PathBuf::from("image"));
+                self.preview_loading = Some(PreviewLoading {
+                    path,
+                    started_at: Instant::now(),
+                });
+            }
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn query_terminal_version(timeout_ms: u64) -> Option<String> {
-        use std::io::{IsTerminal, Write};
+        Self::query_terminal_version_with_lock(timeout_ms, None, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn query_terminal_version_with_lock(
+        timeout_ms: u64,
+        output_lock: Option<&StdMutex<()>>,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<String> {
+        use std::io::Write;
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return None;
         }
-        let mut stdout = io::stdout();
-        stdout.write_all(b"\x1b[>0q").ok()?;
-        stdout.flush().ok()?;
+        if cancel.map(|flag| flag.load(Ordering::SeqCst)).unwrap_or(false) {
+            return None;
+        }
+        {
+            let _output_guard = output_lock.map(|lock| lock.lock().unwrap());
+            let mut stdout = io::stdout();
+            // Send DA1 after XTVERSION as well: some terminals/proxies only flush
+            // their response path once another query follows.
+            stdout.write_all(b"\x1b[>0q\x1b[c").ok()?;
+            stdout.flush().ok()?;
+        }
+        let start = Instant::now();
+        log::debug!("Sent XTVERSION+DA1 query (timeout={}ms)", timeout_ms);
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = start + Duration::from_millis(timeout_ms);
         let mut buffer = Vec::new();
+        let mut last_data_at: Option<Instant> = None;
         loop {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
+            let text = String::from_utf8_lossy(&buffer);
+            let saw_version = text
+                .find("P>|")
+                .map(|idx| text[idx..].contains("\x1b\\"))
+                .unwrap_or(false);
+            let saw_da = text
+                .find("\x1b[")
+                .map(|idx| text[idx..].contains('c'))
+                .unwrap_or(false);
+            if saw_version && saw_da {
+                break;
+            }
+            if saw_version {
+                if let Some(last) = last_data_at {
+                    if now.saturating_duration_since(last) >= Duration::from_millis(50) {
+                        break;
+                    }
+                }
+            }
             let remaining = deadline.saturating_duration_since(now);
-            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let slice_ms = remaining.as_millis().min(25).max(1) as i32;
             let mut pollfd = libc::pollfd {
                 fd: 0,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut pollfd, 1, timeout.max(1)) };
-            if ready <= 0 {
+            let ready = unsafe { libc::poll(&mut pollfd, 1, slice_ms) };
+            if ready < 0 {
                 break;
             }
+            if ready == 0 {
+                continue;
+            }
             if pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-                let mut chunk = [0u8; 128];
+                let mut chunk = [0u8; 256];
                 let read = unsafe {
                     libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
                 };
@@ -923,16 +1198,56 @@ impl App {
                     break;
                 }
                 buffer.extend_from_slice(&chunk[..read as usize]);
-                if buffer.windows(2).any(|window| window == b"\x1b\\") || buffer.len() > 512 {
+                last_data_at = Some(Instant::now());
+                if buffer.len() > 1024 {
                     break;
                 }
             }
         }
+        // Drain any bytes that arrived right at the deadline so a late
+        // XTVERSION/DA response is not consumed as keyboard input after resume.
+        loop {
+            let mut pollfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
+            if ready <= 0 || pollfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+                break;
+            }
+            let mut chunk = [0u8; 256];
+            let read = unsafe {
+                libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
+            };
+            if read <= 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read as usize]);
+            if buffer.len() > 2048 {
+                break;
+            }
+        }
+        log::debug!(
+            "XTVERSION raw response ({} bytes, {}ms): {}",
+            buffer.len(),
+            start.elapsed().as_millis(),
+            String::from_utf8_lossy(&buffer).escape_debug()
+        );
         Self::parse_terminal_version_response(&buffer)
     }
 
     #[cfg(not(unix))]
     fn query_terminal_version(_timeout_ms: u64) -> Option<String> {
+        None
+    }
+
+    #[cfg(not(unix))]
+    fn query_terminal_version_with_lock(
+        _timeout_ms: u64,
+        _output_lock: Option<&StdMutex<()>>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Option<String> {
         None
     }
 
@@ -1166,6 +1481,7 @@ impl App {
     }
 
     pub fn set_image_protocol(&mut self, protocol: ProtocolType) {
+        self.protocol_challenge_done = true;
         let Some(picker) = self.picker.as_mut() else { return; };
         if picker.protocol_type() == protocol
             && self.terminal_info.detected_protocol == Some(protocol)
@@ -1469,6 +1785,31 @@ impl App {
             pan_y: self.preview_pan.1,
             scale_mode,
         };
+
+        if self.protocol_challenge_pending {
+            // Warm the encode cache/protocol output in parallel while the
+            // terminal identity challenge is in flight, but keep showing the
+            // loading placeholder so a broken Kitty output is not committed
+            // to a WezTerm screen. The decoded image and resize levels are
+            // reused if the challenge switches the protocol.
+            if let Some(service) = self.preview_service.clone() {
+                if self.preview_pending_key != Some(key) {
+                    if let Some(orig) = self.original_image.as_ref() {
+                        service.request_encode(EncodeRequest {
+                            key,
+                            image: orig.clone(),
+                            area: inner,
+                            scale_mode: self.image_scale_mode,
+                            zoom: self.preview_zoom,
+                            pan: self.preview_pan,
+                        });
+                        self.preview_pending_key = Some(key);
+                    }
+                }
+            }
+            self.render_loading_placeholder(f, inner);
+            return;
+        }
 
         if self.preview_render_key != Some(key) || self.preview_image.is_none() {
             if let Some(cached) = self.preview_cache_get(&key) {
@@ -2566,6 +2907,12 @@ impl App {
         match result {
             Ok(protocol) => {
                 self.preview_cache_insert(key, protocol.clone());
+                if self.protocol_challenge_pending {
+                    if self.preview_pending_key == Some(key) {
+                        self.preview_pending_key = None;
+                    }
+                    return false;
+                }
                 if self.preview_pending_key == Some(key) {
                     self.preview_pending_key = None;
                     self.preview_image = Some(protocol);
@@ -2577,6 +2924,12 @@ impl App {
                 false
             }
             Err(error) => {
+                if self.protocol_challenge_pending {
+                    if self.preview_pending_key == Some(key) {
+                        self.preview_pending_key = None;
+                    }
+                    return false;
+                }
                 if self.preview_pending_key == Some(key) {
                     self.preview_pending_key = None;
                     self.preview_loading = None;
@@ -2756,6 +3109,10 @@ impl App {
             return Ok(());
         }
         self.active_terminal = None;
+
+        if self.is_image_file(&path) && !self.protocol_challenge_done {
+            self.maybe_start_protocol_challenge();
+        }
 
         self.preview_loading = Some(PreviewLoading {
             path: path.clone(),

@@ -1,5 +1,5 @@
 use std::time::{Duration};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use tokio::sync::mpsc;
@@ -9,12 +9,31 @@ use anyhow::Result;
 use notify::{Watcher, RecursiveMode, RecommendedWatcher};
 use std::path::Path;
 
+#[derive(Clone)]
+pub struct InputControl {
+    paused: Arc<AtomicBool>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl InputControl {
+    /// Temporarily stop the crossterm input thread from reading stdin while
+    /// `f` runs (used for one-shot terminal capability queries).
+    pub fn with_input_suspended<F: FnOnce()>(&self, f: F) {
+        self.paused.store(true, Ordering::SeqCst);
+        let guard = self.lock.lock().unwrap();
+        f();
+        drop(guard);
+        self.paused.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct EventHandler {
     pub rx: mpsc::Receiver<TuiEvent>,
     pub tx: mpsc::Sender<TuiEvent>,
     _watcher: RecommendedWatcher,
     stop_input: Arc<AtomicBool>,
     input_handle: Option<JoinHandle<()>>,
+    input_control: InputControl,
 }
 
 impl EventHandler {
@@ -30,19 +49,41 @@ impl EventHandler {
         let poll_slice = tick_rate
             .min(Duration::from_millis(50))
             .max(Duration::from_millis(5));
+        let input_control = InputControl {
+            paused: Arc::new(AtomicBool::new(false)),
+            lock: Arc::new(Mutex::new(())),
+        };
+        let input_paused = Arc::clone(&input_control.paused);
+        let input_lock = Arc::clone(&input_control.lock);
         let input_handle = std::thread::spawn(move || {
             while !stop_input_thread.load(Ordering::Acquire) {
+                if input_paused.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                let guard = input_lock.lock().unwrap();
+                if stop_input_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                if input_paused.load(Ordering::Acquire) {
+                    drop(guard);
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
                 match event::poll(poll_slice) {
                     Ok(true) => {
-                        if let Ok(event) = event::read() {
-                            if input_tx.blocking_send(TuiEvent::Input(event)).is_err() {
-                                break;
+                        if !input_paused.load(Ordering::Acquire) {
+                            if let Ok(event) = event::read() {
+                                if input_tx.blocking_send(TuiEvent::Input(event)).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
                     Ok(false) => {}
                     Err(_) => break,
                 }
+                drop(guard);
             }
         });
 
@@ -102,7 +143,12 @@ impl EventHandler {
             _watcher: watcher,
             stop_input,
             input_handle: Some(input_handle),
+            input_control,
         }
+    }
+
+    pub fn input_control(&self) -> InputControl {
+        self.input_control.clone()
     }
 
     /// Stop the input polling thread and discard queued input events.
