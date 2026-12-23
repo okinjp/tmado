@@ -7,6 +7,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub enum InputLayer {
     QuitConfirm,
     Guide,
+    FileInfo,
     ActionMenu,
     ActionForm,
     InputBox,

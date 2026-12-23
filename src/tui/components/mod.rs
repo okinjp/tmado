@@ -23,6 +23,7 @@ pub trait Component {
 pub mod explorer;
 pub mod preview;
 pub mod status_bar;
+pub mod file_info;
 pub mod action_menu;
 pub mod guide_overlay;
 pub mod input_box;

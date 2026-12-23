@@ -170,11 +170,18 @@ impl Component for TaskComponent {
             let items: Vec<ListItem> = tasks
                 .iter()
                 .map(|task| {
+                    let tty_marker = if task.kind.is_interactive_terminal() {
+                        "[TTY] "
+                    } else {
+                        ""
+                    };
                     let prefix = format!(
-                        "#{} {} {:<10} ",
+                        "#{} {} {:<10} {}{}",
                         task.id,
                         task.timestamp.format("%H:%M"),
-                        task.status.label()
+                        task.status.label(),
+                        tty_marker,
+                        ""
                     );
                     let suffix = task
                         .progress

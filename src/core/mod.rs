@@ -9,6 +9,7 @@ pub mod duplicate;
 pub mod search;
 pub mod action;
 pub mod archive;
+pub mod file_info;
 
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use anyhow::Result;
 pub use duplicate::DuplicateDetector;
 pub use search::SearchEngine;
 pub use action::ActionRunner;
+pub use file_info::{FileInfo, FileKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewPolicy {
@@ -78,6 +80,12 @@ pub trait StorageBackend: Send + Sync {
     }
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>>;
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;
+    /// Optional detailed metadata for the file-info popup. Backends that do
+    /// not provide POSIX metadata fall back to the basic list metadata.
+    async fn get_file_info(&self, path: &PathBuf) -> Result<FileInfo> {
+        let meta = self.get_metadata(path).await?;
+        Ok(FileInfo::from_metadata(&meta))
+    }
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String>;
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>>;
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>>;

@@ -302,6 +302,58 @@ fn default_ssh_search_max_file_bytes() -> u64 { 1024 * 1024 }
 fn default_ssh_watch_mode() -> String { "off".to_string() }
 fn default_ssh_watch_interval_ms() -> u64 { 1000 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ElevationMode {
+    #[default]
+    None,
+    Sudo,
+    Optional,
+}
+
+impl ElevationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ElevationMode::None => "none",
+            ElevationMode::Sudo => "sudo",
+            ElevationMode::Optional => "optional",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sudo" => ElevationMode::Sudo,
+            "optional" => ElevationMode::Optional,
+            "none" | "" => ElevationMode::None,
+            other => {
+                log::warn!(
+                    "Unknown action elevation '{}'; using none",
+                    other
+                );
+                ElevationMode::None
+            }
+        }
+    }
+}
+
+impl Serialize for ElevationMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ElevationMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(ElevationMode::parse(&value))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ActionConfig {
     pub name: String,
@@ -313,6 +365,10 @@ pub struct ActionConfig {
     pub bulk: bool,
     #[serde(default = "default_separator")]
     pub separator: String,
+    #[serde(default)]
+    pub elevation: ElevationMode,
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 fn default_action_confirm() -> bool { false }
@@ -353,11 +409,11 @@ fn default_deduplicate() -> bool { true }
 
 fn default_actions() -> Vec<ActionConfig> {
     vec![
-        ActionConfig { name: "Copy (cp)".to_string(), command: "cp -r {0} {1:destination}".to_string(), shortcut: Some('c'), confirm: true, bulk: true, separator: " ".to_string() },
-        ActionConfig { name: "Move (mv)".to_string(), command: "mv {0} {1:destination}".to_string(), shortcut: Some('m'), confirm: true, bulk: true, separator: " ".to_string() },
-        ActionConfig { name: "Remove (rm)".to_string(), command: "rm -rf {0}".to_string(), shortcut: Some('x'), confirm: true, bulk: true, separator: " ".to_string() },
-        ActionConfig { name: "Chmod".to_string(), command: "chmod {1:mode} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string() },
-        ActionConfig { name: "Chown".to_string(), command: "chown {1:owner} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string() },
+        ActionConfig { name: "Copy (cp)".to_string(), command: "cp -r {0} {1:destination}".to_string(), shortcut: Some('c'), confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
+        ActionConfig { name: "Move (mv)".to_string(), command: "mv {0} {1:destination}".to_string(), shortcut: Some('m'), confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
+        ActionConfig { name: "Remove (rm)".to_string(), command: "rm -rf {0}".to_string(), shortcut: Some('x'), confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
+        ActionConfig { name: "Chmod".to_string(), command: "chmod {1:mode} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
+        ActionConfig { name: "Chown".to_string(), command: "chown {1:owner} {0}".to_string(), shortcut: None, confirm: true, bulk: true, separator: " ".to_string(), elevation: ElevationMode::None, interactive: false },
     ]
 }
 
@@ -677,6 +733,35 @@ mod tests {
         assert_eq!(parsed.storage.ssh.editor_command.as_deref(), Some("nvim"));
         assert_eq!(parsed.storage.ssh.watch_mode, "auto");
         assert_eq!(parsed.storage.ssh.watch_interval_ms, 500);
+    }
+
+    #[test]
+    fn test_action_elevation_and_interactive_config() {
+        let parsed: Config = toml::from_str(
+            r#"
+            [[actions]]
+            name = "Deploy"
+            command = "systemctl restart app"
+            elevation = "optional"
+            interactive = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.actions.len(), 1);
+        assert_eq!(parsed.actions[0].elevation, ElevationMode::Optional);
+        assert!(parsed.actions[0].interactive);
+        let parsed: Config = toml::from_str(
+            r#"
+            [[actions]]
+            name = "Bad"
+            command = "true"
+            elevation = "unknown"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.actions[0].elevation, ElevationMode::None);
+        assert_eq!(ElevationMode::parse("sudo"), ElevationMode::Sudo);
+        assert_eq!(ElevationMode::parse("optional"), ElevationMode::Optional);
     }
 
 }

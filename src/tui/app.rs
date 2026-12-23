@@ -6,6 +6,7 @@ use ratatui::{
 use crossterm::event::{MouseEvent, MouseEventKind, MouseButton};
 use std::{io, path::{Path, PathBuf}, sync::Arc, collections::{HashSet, HashMap, VecDeque}, time::{Instant, Duration}};
 use anyhow::Result;
+use tokio::io::AsyncReadExt;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -20,7 +21,7 @@ use crate::core::{
     terminal::TerminalSession
 };
 use crate::tui::tasks::{
-    spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskId, TaskKind,
+    spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskFailure, TaskId, TaskKind,
     TaskManager, TaskProgress, TaskStatus, TaskUpdate
 };
 use crate::tui::preview_service::{
@@ -123,6 +124,8 @@ pub struct App {
     pub task_manager: TaskManager,
     pub selected_task_id: Option<TaskId>,
     pub task_details_scroll: u16,
+    pub interactive_attention: HashSet<TaskId>,
+    pub terminal_output_versions: HashMap<TaskId, u64>,
     pub config: Config,
     pub syntax_set: Option<Arc<SyntaxSet>>,
     pub theme_set: Option<Arc<ThemeSet>>,
@@ -151,6 +154,9 @@ pub struct App {
     pub show_guide_overlay: bool,
     pub esc_timer: Option<std::time::Instant>,
     pub pending_action: Option<ActionConfig>,
+    pub file_info: Option<crate::tui::components::file_info::FileInfoState>,
+    pub file_info_request_id: u64,
+    pub action_elevated_now: bool,
     pub action_inputs: Vec<String>,
     pub action_placeholders: Vec<(usize, String)>,
     pub action_focus_idx: usize,
@@ -391,6 +397,80 @@ async fn open_start_location(
     open_non_ssh_location(path_str, config)
 }
 
+struct CapturedCommand {
+    status: Option<std::process::ExitStatus>,
+    stdout: String,
+    stderr: String,
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    cap: usize,
+) -> String {
+    let Some(reader) = reader.as_mut() else {
+        return String::new();
+    };
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.len() > cap {
+                    let start = buffer.len() - cap;
+                    buffer.drain(..start);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buffer).to_string()
+}
+
+async fn run_captured_command(
+    mut command: tokio::process::Command,
+    token: &CancellationToken,
+) -> std::io::Result<CapturedCommand> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let out_handle = tokio::spawn(read_capped(child.stdout.take(), 8192));
+    let err_handle = tokio::spawn(read_capped(child.stderr.take(), 8192));
+    let status = if token.is_cancelled() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        None
+    } else {
+        tokio::select! {
+            status = child.wait() => Some(status?),
+            _ = token.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+        }
+    };
+    let stdout = out_handle.await.unwrap_or_default();
+    let stderr = err_handle.await.unwrap_or_default();
+    Ok(CapturedCommand { status, stdout, stderr })
+}
+
+fn captured_output_detail(command: &str, captured: &CapturedCommand) -> Option<String> {
+    let mut parts = vec![format!("Command: {}", command)];
+    let stderr = captured.stderr.trim_end();
+    let stdout = captured.stdout.trim_end();
+    if !stderr.is_empty() {
+        parts.push(format!("stderr:\n{}", stderr));
+    }
+    if !stdout.is_empty() {
+        parts.push(format!("stdout:\n{}", stdout));
+    }
+    Some(parts.join("\n"))
+}
+
 impl App {
     #[allow(dead_code)]
     pub async fn new(path: PathBuf, db_path: PathBuf, config_path: Option<PathBuf>, skip_confirm: bool) -> Result<Self> {
@@ -545,6 +625,8 @@ impl App {
             task_manager,
             selected_task_id: None,
             task_details_scroll: 0,
+            interactive_attention: HashSet::new(),
+            terminal_output_versions: HashMap::new(),
             config: final_config.clone(),
             syntax_set: None,
             theme_set: None,
@@ -573,6 +655,9 @@ impl App {
             show_guide_overlay: false,
             esc_timer: None,
             pending_action: None,
+            file_info: None,
+            file_info_request_id: 0,
+            action_elevated_now: false,
             action_inputs: Vec::new(),
             action_placeholders: Vec::new(),
             action_focus_idx: 0,
@@ -1552,6 +1637,9 @@ impl App {
             task.status.label(),
             task.timestamp.format("%Y-%m-%d %H:%M:%S")
         );
+        if task.kind.is_interactive_terminal() {
+            details.push_str(" Interaction : TTY (Enter in Tasks list to attach)\n");
+        }
         if let Some(finished) = task.finished_at {
             let duration = finished
                 .signed_duration_since(task.timestamp)
@@ -1594,7 +1682,17 @@ impl App {
         if task.status == TaskStatus::Cancelling {
             details.push_str(" Cancellation requested; waiting for worker to stop...\n");
         }
-        if let TaskStatus::Failed(error) = &task.status {
+        if let Some(failure) = &task.failure {
+            details.push_str(&format!(" Error       : {}\n", failure.summary));
+            if let Some(detail) = &failure.detail {
+                if !detail.is_empty() {
+                    details.push_str(" Detail      :\n");
+                    for line in detail.lines() {
+                        details.push_str(&format!("   {}\n", line));
+                    }
+                }
+            }
+        } else if let TaskStatus::Failed(error) = &task.status {
             details.push_str(&format!(" Error       : {}\n", error));
         }
         if let Some(progress) = &task.progress {
@@ -3040,71 +3138,39 @@ impl App {
                                 message: format!("Executing: {}", cmd),
                             }),
                         });
-                        let status = if let Some(spec) = &ssh_spec {
+                        let command = if let Some(spec) = &ssh_spec {
                             let remote = ssh::remote_command_in_dir(&cwd, cmd);
                             let mut command = tokio::process::Command::new("ssh");
+                            command.args(spec.non_tty_args(&remote));
                             command
-                                .args(spec.non_tty_args(&remote))
-                                .kill_on_drop(true);
-                            match command.spawn() {
-                                Err(error) => {
-                                    final_update = TaskUpdate::Failed(format!(
-                                        "Command failed: {}",
-                                        error
-                                    ));
-                                    break;
-                                }
-                                Ok(mut child) => {
-                                    tokio::select! {
-                                        status = child.wait() => status,
-                                        _ = work_token.cancelled() => {
-                                            let _ = child.kill().await;
-                                            final_update = TaskUpdate::Cancelled;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
                         } else {
                             let mut command = tokio::process::Command::new("sh");
+                            command.arg("-c").arg(cmd).current_dir(&cwd);
                             command
-                                .arg("-c")
-                                .arg(cmd)
-                                .current_dir(&cwd)
-                                .kill_on_drop(true);
-                            match command.spawn() {
-                                Err(error) => {
-                                    final_update = TaskUpdate::Failed(format!(
-                                        "Command failed: {}",
-                                        error
-                                    ));
-                                    break;
-                                }
-                                Ok(mut child) => {
-                                    tokio::select! {
-                                        status = child.wait() => status,
-                                        _ = work_token.cancelled() => {
-                                            let _ = child.kill().await;
-                                            final_update = TaskUpdate::Cancelled;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
                         };
-                        match status {
+                        match run_captured_command(command, &work_token).await {
                             Err(error) => {
-                                final_update = TaskUpdate::Failed(format!("Command failed: {}", error));
-                                break;
-                            }
-                            Ok(status) if !status.success() => {
-                                final_update = TaskUpdate::Failed(format!(
-                                    "Command failed ({}): {}",
-                                    status, cmd
+                                final_update = TaskUpdate::Failed(TaskFailure::new(
+                                    format!("Command failed to start: {}", error),
+                                    Some(format!("Command: {}", cmd)),
                                 ));
                                 break;
                             }
-                            Ok(_) => {}
+                            Ok(captured) if captured.status.is_none() => {
+                                final_update = TaskUpdate::Cancelled;
+                                break;
+                            }
+                            Ok(captured) => {
+                                let status = captured.status.expect("checked above");
+                                if !status.success() {
+                                    let detail = captured_output_detail(cmd, &captured);
+                                    final_update = TaskUpdate::Failed(TaskFailure::new(
+                                        format!("Command failed ({}): {}", status, cmd),
+                                        detail,
+                                    ));
+                                    break;
+                                }
+                            }
                         }
                     }
                     if work_token.is_cancelled() {
@@ -3295,11 +3361,14 @@ impl App {
                 }
             }
             Err(error) => {
-                self.task_manager.apply_event(TaskEvent {
+                let failure = TaskFailure::new(
+                    format!("Failed to start terminal: {}", error),
+                    Some(error.to_string()),
+                );
+                self.apply_task_event(TaskEvent {
                     task_id: job.id,
-                    update: TaskUpdate::Failed(error.to_string()),
+                    update: TaskUpdate::Failed(failure),
                 });
-                self.notify(NotificationLevel::Error, format!("Failed to start terminal: {}", error));
             }
         }
     }
@@ -3447,37 +3516,142 @@ impl App {
         }
     }
 
+    pub fn open_file_info_for_path(&mut self, path: PathBuf) {
+        self.file_info_request_id = self.file_info_request_id.wrapping_add(1);
+        let request_id = self.file_info_request_id;
+        self.file_info = Some(crate::tui::components::file_info::FileInfoState {
+            request_id,
+            path: path.clone(),
+            state: crate::tui::components::file_info::FileInfoLoadState::Loading,
+            scroll: 0,
+        });
+        if let Some(tx) = self.event_tx.clone() {
+            let backend = Arc::clone(&self.backend);
+            tokio::spawn(async move {
+                let result = backend
+                    .get_file_info(&path)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = tx
+                    .send(crate::tui::events::TuiEvent::Backend(
+                        crate::tui::events::BackendEvent::FileInfoLoaded {
+                            request_id,
+                            path,
+                            result,
+                        },
+                    ))
+                    .await;
+            });
+        }
+    }
+
+    pub fn reload_file_info(&mut self) {
+        if let Some(path) = self.file_info.as_ref().map(|state| state.path.clone()) {
+            self.open_file_info_for_path(path);
+        }
+    }
+
+    pub fn apply_file_info_event(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        result: std::result::Result<crate::core::FileInfo, String>,
+    ) {
+        let Some(state) = self.file_info.as_mut() else {
+            return;
+        };
+        if state.request_id != request_id || state.path != path {
+            return;
+        }
+        state.scroll = 0;
+        state.state = match result {
+            Ok(info) => crate::tui::components::file_info::FileInfoLoadState::Loaded(info),
+            Err(error) => crate::tui::components::file_info::FileInfoLoadState::Error(error),
+        };
+    }
+
+    fn action_is_elevated(&self, action: &ActionConfig) -> bool {
+        match action.elevation {
+            crate::core::config::ElevationMode::Sudo => true,
+            crate::core::config::ElevationMode::Optional => self.action_elevated_now,
+            crate::core::config::ElevationMode::None => false,
+        }
+    }
+
+    fn action_desc_with_flags(&self, _action: &ActionConfig, elevated: bool, interactive: bool) -> String {
+        let mut flags = Vec::new();
+        if elevated {
+            flags.push("sudo");
+        }
+        if interactive {
+            flags.push("interactive");
+        }
+        if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(","))
+        }
+    }
+
     pub fn execute_action_task(&mut self, action: &ActionConfig, args: &[String]) -> Result<()> {
+        let elevated = self.action_is_elevated(action);
+        self.action_elevated_now = false;
         let selected: Vec<PathBuf> = if self.selected_paths.is_empty() {
             self.entries.get(self.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
         } else { self.selected_paths.iter().cloned().collect() };
         let commands = ActionRunner::format_command(&action.command, &selected, args, action.bulk, &action.separator);
         if commands.is_empty() { return Ok(()); }
 
-        if commands.len() == 1 {
-            let cmd_str = commands[0].clone();
+        let needs_pty = commands.len() == 1 || action.interactive || elevated;
+        if needs_pty {
             let target = self.current_dir.join(format!("__action_{}", chrono::Local::now().timestamp_micros()));
             let cwd = self.current_dir.clone();
             let (rows, cols) = self.terminal_dimensions();
+            let interactive_pty = commands.len() > 1 || action.interactive;
+            let raw_command = if commands.len() == 1 {
+                commands[0].clone()
+            } else {
+                let mut script = String::new();
+                for cmd in &commands {
+                    let effective = if elevated {
+                        ssh::sudo_wrap_command(cmd)
+                    } else {
+                        cmd.clone()
+                    };
+                    script.push_str(&format!(
+                        "sh -c {} || exit $?\n",
+                        ssh::shell_quote(&effective)
+                    ));
+                }
+                script
+            };
+            let effective_command = if commands.len() == 1 && elevated {
+                ssh::sudo_wrap_command(&raw_command)
+            } else {
+                raw_command
+            };
             let (remote_command, pty_command, description) = if let Some(spec) = self.ssh_connection.clone() {
-                let remote = ssh::remote_command_in_dir(&cwd, &cmd_str);
+                let remote = ssh::remote_command_in_dir(&cwd, &effective_command);
                 let pty = spec.local_pty_command(&remote);
-                let desc = format!(
-                    "Action [SSH {}]: {}",
-                    spec.display_destination(),
-                    action.name
-                );
+                let flags = self.action_desc_with_flags(action, elevated, interactive_pty);
+                let desc = format!("Action{} [SSH {}]: {}", flags, spec.display_destination(), action.name);
                 (remote, pty, desc)
             } else {
-                let desc = format!("Action: {}", action.name);
-                (cmd_str.clone(), cmd_str.clone(), desc)
+                let flags = self.action_desc_with_flags(action, elevated, interactive_pty);
+                let desc = format!("Action{}: {}", flags, action.name);
+                (effective_command.clone(), effective_command.clone(), desc)
             };
             let kind = TaskKind::Action {
                 path: target.clone(),
                 name: action.name.clone(),
                 command: remote_command,
             };
-            self.start_terminal_task(kind, description, target, pty_command, cwd, rows, cols, true)?;
+            let desc = if commands.len() > 1 {
+                format!("{} ({} cmds)", description, commands.len())
+            } else {
+                description
+            };
+            self.start_terminal_task(kind, desc, target, pty_command, cwd, rows, cols, true)?;
         } else {
             let count = commands.len();
             let kind = TaskKind::BulkAction {
@@ -3502,16 +3676,52 @@ impl App {
             let inputs = self.action_inputs.clone();
             self.execute_action_task(&action, &inputs)?;
         }
+        self.action_elevated_now = false;
         self.input_mode = InputMode::Normal;
         Ok(())
+    }
+
+    fn notify_task_failure(&mut self, task_id: TaskId, failure: &TaskFailure) {
+        let description = self
+            .task_manager
+            .get(task_id)
+            .map(|task| task.description.clone())
+            .unwrap_or_default();
+        let summary = failure.summary.lines().next().unwrap_or("").trim();
+        let summary = if summary.chars().count() > 140 {
+            let mut truncated: String = summary.chars().take(139).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            summary.to_string()
+        };
+        self.notify(
+            NotificationLevel::Error,
+            format!("Task #{} ({}) failed: {}", task_id, description, summary),
+        );
+    }
+
+    fn apply_task_event(&mut self, event: TaskEvent) -> bool {
+        let failure = match &event.update {
+            TaskUpdate::Failed(failure) => Some(failure.clone()),
+            _ => None,
+        };
+        let task_id = event.task_id;
+        let changed = self.task_manager.apply_event(event);
+        if changed {
+            if let Some(failure) = failure {
+                self.notify_task_failure(task_id, &failure);
+            }
+        }
+        changed
     }
 
     pub fn process_task_events(&mut self) -> bool {
         let events = self.task_manager.process_events();
         let changed = !events.is_empty();
         for event in events {
-            if let TaskUpdate::Failed(error) = event.update {
-                self.notify(NotificationLevel::Error, error);
+            if let TaskUpdate::Failed(failure) = event.update {
+                self.notify_task_failure(event.task_id, &failure);
             }
         }
         changed
@@ -3525,6 +3735,43 @@ impl App {
             .filter(|t| t.status == TaskStatus::Running)
             .filter_map(|t| t.kind.terminal_path().map(|p| (t.id, p.clone())))
             .collect();
+
+        // Mark interactive terminal tasks that are detached and have produced
+        // output (or started in the background) so the user can attach to prompts.
+        let interactive_snapshot: Vec<(TaskId, PathBuf, u64, bool)> = running
+            .iter()
+            .filter_map(|(id, path)| {
+                let session = self.terminals.get(path)?;
+                let interactive = self
+                    .task_manager
+                    .get(*id)
+                    .map(|task| task.kind.is_interactive_terminal())
+                    .unwrap_or(false);
+                Some((*id, path.clone(), session.version(), interactive))
+            })
+            .collect();
+        for (id, path, version, interactive) in interactive_snapshot {
+            let is_active = self.active_terminal.as_ref() == Some(&path);
+            if is_active {
+                self.interactive_attention.remove(&id);
+            } else if interactive {
+                let previous = self.terminal_output_versions.insert(id, version);
+                if previous != Some(version) && self.interactive_attention.insert(id) {
+                    let desc = self
+                        .task_manager
+                        .get(id)
+                        .map(|task| task.description.clone())
+                        .unwrap_or_default();
+                    self.notify(
+                        NotificationLevel::Warning,
+                        format!(
+                            "Task #{} ({}) is interactive; open Tasks (t) and press Enter to attach",
+                            id, desc
+                        ),
+                    );
+                }
+            }
+        }
 
         let mut exited: Vec<(TaskId, PathBuf, bool, u32)> = Vec::new();
         for (id, path) in running {
@@ -3540,10 +3787,32 @@ impl App {
             }
         }
 
+        // Give the terminal reader thread a brief chance to drain output
+        // after child exit before capturing the failure tail.
+        for (_, path, _, _) in &exited {
+            for _ in 0..25 {
+                let done = self
+                    .terminals
+                    .get(path)
+                    .map(|session| session.output_finished())
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
         let mut changed = false;
         for (id, path, success, code) in exited {
             changed = true;
+            self.interactive_attention.remove(&id);
+            self.terminal_output_versions.remove(&id);
             let was_active = self.active_terminal.as_ref() == Some(&path);
+            let tail = self
+                .terminals
+                .get(&path)
+                .map(|session| session.screen_tail(30, 8192))
+                .unwrap_or_default();
             self.terminals.remove(&path);
             if was_active {
                 self.active_terminal = None;
@@ -3557,9 +3826,17 @@ impl App {
                     data: None,
                 }
             } else {
-                TaskUpdate::Failed(format!("Terminal exited with code {}", code))
+                let detail = if tail.trim().is_empty() {
+                    None
+                } else {
+                    Some(format!("Terminal output (tail):\n{}", tail))
+                };
+                TaskUpdate::Failed(TaskFailure::new(
+                    format!("Terminal exited with code {}", code),
+                    detail,
+                ))
             };
-            self.task_manager.apply_event(TaskEvent { task_id: id, update });
+            self.apply_task_event(TaskEvent { task_id: id, update });
             if was_active {
                 let _ = self.refresh().await;
             }

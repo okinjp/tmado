@@ -10,10 +10,12 @@ use std::path::PathBuf;
 use crate::tui::app::{App, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{centered_rect_in, popup_bounds, truncate_end_width};
-use crate::core::ActionRunner;
+use crate::core::config::ElevationMode;
+use crate::core::{ssh, ActionRunner};
 
 pub struct ActionFormComponent {
     input_areas: Vec<(usize, Rect)>,
+    toggle_area: Option<Rect>,
     run_area: Option<Rect>,
     cancel_area: Option<Rect>,
     last_full_area: Option<Rect>,
@@ -23,45 +25,71 @@ impl ActionFormComponent {
     pub fn new() -> Self {
         Self {
             input_areas: Vec::new(),
+            toggle_area: None,
             run_area: None,
             cancel_area: None,
             last_full_area: None,
         }
     }
-}
 
-impl ActionFormComponent {
     #[cfg(test)]
     pub fn last_full_area(&self) -> Option<Rect> {
         self.last_full_area
+    }
+
+    fn focus_indices(action: &crate::core::config::ActionConfig, field_count: usize) -> (usize, usize, usize) {
+        let toggle_count = if action.elevation == ElevationMode::Optional { 1 } else { 0 };
+        let run = field_count + toggle_count;
+        (run, run + 1, field_count + toggle_count + 2)
+    }
+
+    fn elevated_now(action: &crate::core::config::ActionConfig, app: &App) -> bool {
+        match action.elevation {
+            ElevationMode::Sudo => true,
+            ElevationMode::Optional => app.action_elevated_now,
+            ElevationMode::None => false,
+        }
     }
 }
 
 impl Component for ActionFormComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
-        if app.input_mode != InputMode::Action || app.pending_action.is_none() { 
+        if app.input_mode != InputMode::Action || app.pending_action.is_none() {
             self.last_full_area = None;
             self.input_areas.clear();
+            self.toggle_area = None;
             self.run_area = None;
             self.cancel_area = None;
-            return; 
+            return;
         }
 
-        let action = app.pending_action.as_ref().unwrap();
+        let action = app.pending_action.as_ref().unwrap().clone();
+        let optional = action.elevation == ElevationMode::Optional;
+        let elevated = Self::elevated_now(&action, app);
         let bounds = popup_bounds(f.area());
         let width = ((bounds.width as u32 * 70 / 100) as u16).max(1).min(bounds.width);
         let height = ((bounds.height as u32 * 60 / 100) as u16).max(1).min(bounds.height);
         let area = centered_rect_in(bounds, width, height);
         self.last_full_area = Some(area);
         f.render_widget(Clear, area);
-        
+
+        let flag = if action.elevation == ElevationMode::Sudo || (optional && elevated) {
+            " [sudo]"
+        } else if optional {
+            " [sudo optional]"
+        } else if action.interactive {
+            " [interactive]"
+        } else {
+            ""
+        };
         let block = Block::default()
-            .title(format!(" Action: {} ", action.name))
+            .title(format!(" Action: {}{} ", action.name, flag))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.input_areas.clear();
+        self.toggle_area = None;
         if inner.width == 0 || inner.height == 0 {
             self.run_area = None;
             self.cancel_area = None;
@@ -71,7 +99,8 @@ impl Component for ActionFormComponent {
         let field_count = app.action_placeholders.len();
         let inner_h = inner.height;
         let btn_h: u16 = if inner_h >= 5 { 3 } else if inner_h >= 1 { 1 } else { 0 };
-        let content_h = inner_h.saturating_sub(btn_h);
+        let toggle_h: u16 = if optional && inner_h > btn_h { 1 } else { 0 };
+        let content_h = inner_h.saturating_sub(btn_h).saturating_sub(toggle_h);
         let all_fields_height = (field_count as u16).saturating_mul(3);
         let field_start;
         let visible_fields;
@@ -143,22 +172,49 @@ impl Component for ActionFormComponent {
             if preview_rect.height > 0 {
                 let selected_paths: Vec<PathBuf> = if app.selected_paths.is_empty() {
                     app.entries.get(app.table_state.selected().unwrap_or(0)).map(|e| vec![e.path.clone()]).unwrap_or_default()
-                } else { 
-                    app.selected_paths.iter().cloned().collect() 
+                } else {
+                    app.selected_paths.iter().cloned().collect()
                 };
                 let commands = ActionRunner::format_command(&action.command, &selected_paths, &app.action_inputs, action.bulk, &action.separator);
-                let cmd_preview = if commands.len() > 5 {
-                    format!("{} commands generated (e.g. {})", commands.len(), commands[0])
+                let display_commands: Vec<String> = if elevated {
+                    commands.iter().map(|cmd| ssh::sudo_wrap_command(cmd)).collect()
                 } else {
-                    commands.join("\n")
+                    commands
                 };
+                let cmd_preview = if display_commands.len() > 5 {
+                    format!("{} commands generated (e.g. {})", display_commands.len(), display_commands[0])
+                } else {
+                    display_commands.join("\n")
+                };
+                let preview_title = if elevated { " Preview [sudo] " } else { " Preview " };
                 f.render_widget(
                     Paragraph::new(format!("Command:\n{}", cmd_preview))
-                        .block(Block::default().title(" Preview ").borders(Borders::ALL).border_style(Style::default().dim()))
-                        .wrap(ratatui::widgets::Wrap { trim: false }), 
+                        .block(Block::default().title(preview_title).borders(Borders::ALL).border_style(Style::default().dim()))
+                        .wrap(ratatui::widgets::Wrap { trim: false }),
                     preview_rect
                 );
             }
+        }
+
+        if toggle_h > 0 {
+            let toggle_rect = Rect::new(
+                inner.x,
+                inner.y.saturating_add(content_h),
+                inner.width,
+                1,
+            );
+            let focused = app.action_focus_idx == field_count;
+            let marker = if app.action_elevated_now { "[x]" } else { "[ ]" };
+            let line = format!(" Run with sudo: {} (password prompt on terminal)", marker);
+            f.render_widget(
+                Paragraph::new(truncate_end_width(&line, toggle_rect.width as usize)).style(if focused {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default()
+                }),
+                toggle_rect,
+            );
+            self.toggle_area = Some(toggle_rect);
         }
 
         if btn_h == 0 {
@@ -166,6 +222,7 @@ impl Component for ActionFormComponent {
             self.cancel_area = None;
             return;
         }
+        let (run_idx, cancel_idx, _) = Self::focus_indices(&action, field_count);
         let buttons_rect = Rect::new(
             inner.x,
             inner.bottom().saturating_sub(btn_h),
@@ -176,27 +233,27 @@ impl Component for ActionFormComponent {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(buttons_rect);
-        let run_style = if app.action_focus_idx == field_count { 
-            Style::default().bg(Color::Green).fg(Color::Black) 
-        } else { 
-            Style::default().fg(Color::Green) 
+        let run_style = if app.action_focus_idx == run_idx {
+            Style::default().bg(Color::Green).fg(Color::Black)
+        } else {
+            Style::default().fg(Color::Green)
         };
-        let cancel_style = if app.action_focus_idx == field_count + 1 { 
-            Style::default().bg(Color::Red).fg(Color::Black) 
-        } else { 
-            Style::default().fg(Color::Red) 
+        let cancel_style = if app.action_focus_idx == cancel_idx {
+            Style::default().bg(Color::Red).fg(Color::Black)
+        } else {
+            Style::default().fg(Color::Red)
         };
         if btn_h >= 3 {
             f.render_widget(
                 Paragraph::new(" [ Run ] ")
                     .block(Block::default().title(" Enter ").borders(Borders::ALL).border_style(run_style))
-                    .alignment(ratatui::layout::Alignment::Center), 
+                    .alignment(ratatui::layout::Alignment::Center),
                 btn_chunks[0]
             );
             f.render_widget(
                 Paragraph::new(" [ Cancel ] ")
                     .block(Block::default().title(" Esc ").borders(Borders::ALL).border_style(cancel_style))
-                    .alignment(ratatui::layout::Alignment::Center), 
+                    .alignment(ratatui::layout::Alignment::Center),
                 btn_chunks[1]
             );
         } else {
@@ -218,40 +275,54 @@ impl Component for ActionFormComponent {
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
         match event {
             Event::Key(key) => {
+                let Some(action) = app.pending_action.clone() else {
+                    return Ok(Message::Consume);
+                };
+                let optional = action.elevation == ElevationMode::Optional;
                 let field_count = app.action_placeholders.len();
+                let (run_idx, cancel_idx, total) = Self::focus_indices(&action, field_count);
+                let toggle_idx = if optional { Some(field_count) } else { None };
                 match key.code {
-                    KeyCode::Tab | KeyCode::Down => { 
-                        app.action_focus_idx = (app.action_focus_idx + 1) % (field_count + 2); 
+                    KeyCode::Tab | KeyCode::Down => {
+                        app.action_focus_idx = (app.action_focus_idx + 1) % total;
                         return Ok(Message::Consume);
                     }
-                    KeyCode::BackTab | KeyCode::Up => { 
-                        app.action_focus_idx = if app.action_focus_idx == 0 { field_count + 1 } else { app.action_focus_idx - 1 }; 
+                    KeyCode::BackTab | KeyCode::Up => {
+                        app.action_focus_idx = if app.action_focus_idx == 0 { total - 1 } else { app.action_focus_idx - 1 };
                         return Ok(Message::Consume);
                     }
                     KeyCode::Enter => {
-                        if app.action_focus_idx < field_count { 
-                            app.action_focus_idx += 1; 
-                        } else if app.action_focus_idx == field_count { 
-                            if let Err(e) = app.execute_pending_action() { 
-                                return Ok(Message::Error(e.to_string())); 
-                            } 
-                        } else { 
-                            app.input_mode = InputMode::Normal; 
-                            app.pending_action = None; 
+                        if app.action_focus_idx < field_count {
+                            app.action_focus_idx += 1;
+                        } else if Some(app.action_focus_idx) == toggle_idx {
+                            app.action_elevated_now = !app.action_elevated_now;
+                        } else if app.action_focus_idx == run_idx {
+                            if let Err(e) = app.execute_pending_action() {
+                                return Ok(Message::Error(e.to_string()));
+                            }
+                        } else if app.action_focus_idx == cancel_idx {
+                            app.input_mode = InputMode::Normal;
+                            app.pending_action = None;
+                            app.action_elevated_now = false;
                         }
                         return Ok(Message::Consume);
                     }
-                    KeyCode::Esc => { 
-                        app.input_mode = InputMode::Normal; 
-                        app.pending_action = None; 
+                    KeyCode::Char(' ') if Some(app.action_focus_idx) == toggle_idx => {
+                        app.action_elevated_now = !app.action_elevated_now;
                         return Ok(Message::Consume);
                     }
-                    KeyCode::Char(c) if app.action_focus_idx < field_count => { 
-                        app.action_inputs[app.action_focus_idx].push(c); 
+                    KeyCode::Esc => {
+                        app.input_mode = InputMode::Normal;
+                        app.pending_action = None;
+                        app.action_elevated_now = false;
                         return Ok(Message::Consume);
                     }
-                    KeyCode::Backspace if app.action_focus_idx < field_count => { 
-                        app.action_inputs[app.action_focus_idx].pop(); 
+                    KeyCode::Char(c) if app.action_focus_idx < field_count => {
+                        app.action_inputs[app.action_focus_idx].push(c);
+                        return Ok(Message::Consume);
+                    }
+                    KeyCode::Backspace if app.action_focus_idx < field_count => {
+                        app.action_inputs[app.action_focus_idx].pop();
                         return Ok(Message::Consume);
                     }
                     _ => {}
@@ -259,8 +330,14 @@ impl Component for ActionFormComponent {
             }
             Event::Mouse(mouse) => {
                 let (x, y) = (mouse.column, mouse.row);
-                
-                // Check visible input fields
+                let Some(action) = app.pending_action.clone() else {
+                    return Ok(Message::Consume);
+                };
+                let optional = action.elevation == ElevationMode::Optional;
+                let field_count = app.action_placeholders.len();
+                let (run_idx, _, _) = Self::focus_indices(&action, field_count);
+                let toggle_idx = if optional { Some(field_count) } else { None };
+
                 for (i, area) in &self.input_areas {
                     if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
@@ -270,31 +347,41 @@ impl Component for ActionFormComponent {
                     }
                 }
 
-                // Check Run button
+                if let Some(area) = self.toggle_area {
+                    if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                            if let Some(idx) = toggle_idx {
+                                app.action_focus_idx = idx;
+                            }
+                            app.action_elevated_now = !app.action_elevated_now;
+                        }
+                        return Ok(Message::Consume);
+                    }
+                }
+
                 if let Some(area) = self.run_area {
                     if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                            app.action_focus_idx = app.action_placeholders.len();
-                            if let Err(e) = app.execute_pending_action() { 
-                                return Ok(Message::Error(e.to_string())); 
+                            app.action_focus_idx = run_idx;
+                            if let Err(e) = app.execute_pending_action() {
+                                return Ok(Message::Error(e.to_string()));
                             }
                         }
                         return Ok(Message::Consume);
                     }
                 }
 
-                // Check Cancel button
                 if let Some(area) = self.cancel_area {
                     if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                            app.input_mode = InputMode::Normal; 
-                            app.pending_action = None; 
+                            app.input_mode = InputMode::Normal;
+                            app.pending_action = None;
+                            app.action_elevated_now = false;
                         }
                         return Ok(Message::Consume);
                     }
                 }
 
-                // Consume all other clicks within the form area
                 if let Some(area) = self.last_full_area {
                     if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
                         return Ok(Message::Consume);

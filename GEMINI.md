@@ -165,6 +165,15 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
 - WezTerm は Kitty/Sixel を広告するが `ratatui-image` では iTerm2 プロトコルのみ安定動作する。環境変数（`WEZTERM_EXECUTABLE` / `TERM_PROGRAM`）が SSH 越しに失われることがあるため、XTVERSION クエリ（`CSI > 0 q`）の応答に `WezTerm` が含まれる場合も iTerm2 を選択する。選択したプロトコルはデバッグログに出力される。
 - マウス操作: 左クリックで選択・フォーカス切替・ダブルクリックでディレクトリ移動、右クリックでアクションメニュー、ホイールで移動/スクロール/パン。
 
+## ファイル情報・タスク失敗・対話 Action
+
+- `src/core/file_info.rs`: `FileInfo` / `FileKind` / サイズ・mode・時刻フォーマッタ・制御文字サニタイズ。`StorageBackend::get_file_info` はデフォルトで `get_metadata` から変換し、Local は Unix stat + `getpwuid_r`/`getgrgid_r` + `readlink`、SSH は SFTP attrs + `READLINK` + `getent` による best-effort 名前解決（キャッシュ付き）。
+- `src/tui/components/file_info.rs`: `i` で開く排他ポップアップ (`InputLayer::FileInfo`)。非同期 `BackendEvent::FileInfoLoaded`、request_id 照合、`R` 再取得、スクロール、狭い画面クランプ。Explorer/Search/Duplicates/Preview の `i` と右クリック `Info` から開く。
+- 失敗情報: `TaskFailure { summary, detail }`、`TaskUpdate::Failed(TaskFailure)`、`TaskRecord.failure`。`process_task_events`/`apply_task_event` で Error 通知（`Task #id (description) failed: summary`）を一元化。Terminal 終了時はセッション削除前に `TerminalSession::screen_tail` で出力末尾を取得し Task Details に表示、BulkAction は stdout/stderr を末尾 8KiB 捕捉する。
+- Action 設定: `ElevationMode::{None,Sudo,Optional}` と `interactive: bool`。`elevation="optional"` は ActionForm の `Run with sudo` トグル（既定OFF、実行/キャンセル後リセット）。`sudo -- sh -c '<cmd>'` をローカル/SSHで実行し、パスワードは PTY 上の通常プロンプトで入力（dd4xは保存しない）。
+- 対話 Task: Terminal/Action は `[TTY]` 表示・Task Details の Interaction 行・detached 時の一度だけの Warning 通知。`TerminalSession::screen_tail` とプロセスグループ kill を追加。`interactive=true`/sudo の複数コマンドは 1 つの PTY スクリプトとして順次実行。
+- 終了復元: `TerminalGuard` が raw mode / マウス全モード / カーソル / 色 / alternate screen を復元し、panic hook（`panic="abort"` でも実行）と SIGTERM/SIGHUP/SIGINT/SIGQUIT の tokio signal で通常終了経路へ合流。`EventHandler::shutdown` で入力スレッド停止＋キュー破棄し、`tcflush(TCIFLUSH)` で type-ahead を除去。
+
 ## テスト・検証
 
 - TDD を基本とし、テストは各モジュール内 `#[cfg(test)] mod tests` に置く。

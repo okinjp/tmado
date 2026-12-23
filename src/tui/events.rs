@@ -1,7 +1,7 @@
 use crossterm::event::Event;
 use std::path::PathBuf;
 use std::sync::Arc;
-use crate::core::FileMetadata;
+use crate::core::{FileInfo, FileMetadata};
 use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
 
 pub enum TuiEvent {
@@ -30,6 +30,12 @@ pub enum BackendEvent {
         request_id: u64,
         path: PathBuf,
         lines: Vec<ratatui::text::Line<'static>>,
+    },
+    /// Detailed metadata for the file-info popup.
+    FileInfoLoaded {
+        request_id: u64,
+        path: PathBuf,
+        result: Result<FileInfo, String>,
     },
 }
 

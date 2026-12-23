@@ -125,16 +125,16 @@ impl Component for StatusBarComponent {
             (ViewMode::Search, Focus::Preview) if app.has_image_preview() => {
                 let ss = if app.slideshow_active { "Stop SS" } else { "Start SS" };
                 format!(
-                    "[n/p] Next/Prev [s] {} [Tab] List {}[h] Guide ",
+                    "[n/p] Next/Prev [s] {} [i] Info [Tab] List {}[h] Guide ",
                     ss, refresh_hint
                 )
             }
             (ViewMode::Search, Focus::Preview) => format!(
-                "[Arrows] Scroll [e] Edit [Tab] List {}[h] Guide ",
+                "[Arrows] Scroll [e] Edit [i] Info [Tab] List {}[h] Guide ",
                 refresh_hint
             ),
             (ViewMode::Search, Focus::Explorer) => format!(
-                "[Arrows] Nav [Enter] Jump [Tab] Preview {}[h] Guide ",
+                "[Arrows] Nav [Enter] Jump [Tab] Preview [i] Info {}[h] Guide ",
                 refresh_hint
             ),
             (ViewMode::Tasks, Focus::Explorer) => format!(
@@ -143,14 +143,14 @@ impl Component for StatusBarComponent {
             ),
             (_, Focus::Preview) if app.has_image_preview() => {
                 let ss = if app.slideshow_active { "Stop SS" } else { "Start SS" };
-                format!("[n/p] Next/Prev [s] {} {}[h] Guide ", ss, refresh_hint)
+                format!("[n/p] Next/Prev [s] {} [i] Info {}[h] Guide ", ss, refresh_hint)
             }
-            (_, Focus::Preview) => format!("[Arrows] Scroll [e] Edit {}[h] Guide ", refresh_hint),
+            (_, Focus::Preview) => format!("[Arrows] Scroll [e] Edit [i] Info {}[h] Guide ", refresh_hint),
             (_, Focus::Explorer) if app.view_mode == ViewMode::Explorer => {
-                format!("[Arrows] Nav [Enter] Open {}[h] Guide ", refresh_hint)
+                format!("[Arrows] Nav [Enter] Open [i] Info {}[h] Guide ", refresh_hint)
             }
             (_, Focus::DuplicateGroups) | (_, Focus::DuplicatePaths) => {
-                format!("[Arrows] Nav [Space] Mark {}[h] Guide ", refresh_hint)
+                format!("[Arrows] Nav [Space] Mark [i] Info {}[h] Guide ", refresh_hint)
             }
             (_, Focus::Terminal) => "[Ctrl+]] Detach [Esc,Esc] Detach [h] Guide ".to_string(),
             _ => format!("{}[h] Guide ", refresh_hint),

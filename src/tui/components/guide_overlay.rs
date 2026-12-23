@@ -105,15 +105,15 @@ impl GuideOverlayComponent {
         };
         match app.view_mode {
             ViewMode::Explorer => format!(
-                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory\n Right click     : Actions menu\n Wheel           : Scroll list\n",
+                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n i          : File Info\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory\n Right click     : Actions menu\n Wheel           : Scroll list\n",
                 refresh
             ),
             ViewMode::Duplicates => format!(
-                "\n [ Files: Duplicates ]\n\n Up / Down  : Move Selection\n Space      : Toggle mark on selected path\n A / I      : Mark ALL / Invert marks in group\n N / O      : Smart mark (Keep Newest / Oldest)\n x          : Delete all marked\n Tab        : Focus Preview\n Esc        : Back to Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click group/path : Select\n Click [ ] column : Toggle mark\n Click preview    : Focus Preview\n Wheel            : Scroll hovered pane\n",
+                "\n [ Files: Duplicates ]\n\n Up / Down  : Move Selection\n Space      : Toggle mark on selected path\n A / I      : Mark ALL / Invert marks in group\n N / O      : Smart mark (Keep Newest / Oldest)\n i          : File Info on selected path\n x          : Delete all marked\n Tab        : Focus Preview\n Esc        : Back to Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click group/path : Select\n Click [ ] column : Toggle mark\n Click preview    : Focus Preview\n Wheel            : Scroll hovered pane\n",
                 refresh
             ),
             ViewMode::Search => format!(
-                "\n [ Files: Search Results ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Enter / Right : Open file location\n e          : Edit selected result\n Tab        : Focus Preview / Back to Results\n Esc        : Preview -> Results -> Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click result    : Select\n Double click    : Open location\n Click preview   : Focus Preview (double-click edits text)\n Wheel           : Scroll hovered pane (list 1 row / preview 3 lines)\n Right click     : Ignored\n",
+                "\n [ Files: Search Results ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Enter / Right : Open file location\n e          : Edit selected result\n i          : File Info\n Tab        : Focus Preview / Back to Results\n Esc        : Preview -> Results -> Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click result    : Select\n Double click    : Open location\n Click preview   : Focus Preview (double-click edits text)\n Wheel           : Scroll hovered pane (list 1 row / preview 3 lines)\n Right click     : Ignored\n",
                 refresh
             ),
             ViewMode::Tasks => format!(
@@ -135,7 +135,7 @@ impl GuideOverlayComponent {
             format!("R / {}", alt)
         };
         if app.preview_pane_mode() == PreviewPaneMode::Edit {
-            return "\n [ Preview/Edit: Edit (Terminal/Editor) ]\n\n Esc              : Forward Esc to editor/terminal\n Esc Esc (500ms)  : Detach to Explorer\n Ctrl+]           : Detach to Explorer\n Ctrl+A etc.      : Forwarded to child process\n R / F5           : Forwarded to child process\n Mouse            : Forwarded when child enables mouse reporting\n Tab              : Forwarded to child process\n\n Note: Esc does not clear status banners in Edit mode.\n       Use Ctrl+] or detach first.\n".to_string();
+            return "\n [ Preview/Edit: Edit (Terminal/Editor) ]\n\n Esc              : Forward Esc to editor/terminal\n Esc Esc (500ms)  : Detach to Explorer\n Ctrl+]           : Detach to Explorer\n Ctrl+A etc.      : Forwarded to child process\n R / F5           : Forwarded to child process\n Mouse            : Forwarded when child enables mouse reporting\n Tab              : Forwarded to child process\n Interactive      : Type directly at sudo/password or command prompts\n\n Note: Esc does not clear status banners in Edit mode.\n       Use Ctrl+] or detach first.\n".to_string();
         }
         let back = if app.view_mode == ViewMode::Search {
             "Back to Results"
@@ -149,12 +149,12 @@ impl GuideOverlayComponent {
         };
         if app.is_image_preview_active() {
             return format!(
-                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n {}               : Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n{}",
+                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n i                 : File Info\n {}               : Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n{}",
                 refresh, back, ssh_note
             );
         }
         format!(
-            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n i            : File Info\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
             refresh, back, ssh_note
         )
     }

@@ -1,4 +1,4 @@
-use super::{FileMetadata, StorageBackend};
+use super::{FileInfo, FileKind, FileMetadata, StorageBackend};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -42,6 +42,19 @@ impl StorageBackend for LocalBackend {
         }
 
         Ok(entries)
+    }
+
+    async fn get_file_info(&self, path: &PathBuf) -> Result<FileInfo> {
+        #[cfg(unix)]
+        {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || local_file_info(&path)).await?
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = self.get_metadata(path).await?;
+            Ok(FileInfo::from_metadata(&meta))
+        }
     }
 
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
@@ -103,6 +116,106 @@ impl StorageBackend for LocalBackend {
     }
 }
 
+#[cfg(unix)]
+fn resolve_user_name(uid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut passwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 256 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() || passwd.pw_name.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(passwd.pw_name) }.to_str().ok()?;
+        return if name.is_empty() { None } else { Some(name.to_string()) };
+    }
+}
+
+#[cfg(unix)]
+fn resolve_group_name(gid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                &mut group,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 256 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() || group.gr_name.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(group.gr_name) }.to_str().ok()?;
+        return if name.is_empty() { None } else { Some(name.to_string()) };
+    }
+}
+
+#[cfg(unix)]
+fn local_file_info(path: &std::path::Path) -> Result<FileInfo> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => return Err(error.into()),
+    };
+    let file_type = meta.file_type();
+    let kind = if file_type.is_symlink() {
+        FileKind::Symlink
+    } else if file_type.is_dir() {
+        FileKind::Directory
+    } else if file_type.is_file() {
+        FileKind::File
+    } else {
+        FileKind::Other
+    };
+    let uid = meta.uid();
+    let gid = meta.gid();
+    let symlink_target = if kind == FileKind::Symlink {
+        std::fs::read_link(path).ok()
+    } else {
+        None
+    };
+    Ok(FileInfo {
+        path: path.to_path_buf(),
+        kind,
+        size: if kind == FileKind::Directory { None } else { Some(meta.len()) },
+        mode: Some(meta.mode()),
+        uid: Some(uid),
+        gid: Some(gid),
+        owner: resolve_user_name(uid),
+        group: resolve_group_name(gid),
+        nlink: Some(meta.nlink()),
+        inode: Some(meta.ino()),
+        blocks: Some(meta.blocks()),
+        modified: chrono::DateTime::<chrono::Utc>::from_timestamp(meta.mtime(), meta.mtime_nsec() as u32),
+        accessed: chrono::DateTime::<chrono::Utc>::from_timestamp(meta.atime(), meta.atime_nsec() as u32),
+        changed: chrono::DateTime::<chrono::Utc>::from_timestamp(meta.ctime(), meta.ctime_nsec() as u32),
+        symlink_target,
+        hash: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,4 +272,36 @@ mod tests {
 
         Ok(())
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_local_backend_file_info() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir()?;
+        let file = dir.path().join("info.txt");
+        std::fs::write(&file, b"hello")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        let backend = LocalBackend;
+        let info = backend.get_file_info(&file).await?;
+        assert_eq!(info.kind, super::FileKind::File);
+        assert_eq!(info.size, Some(5));
+        assert_eq!(info.mode.map(|m| m & 0o777), Some(0o640));
+        assert!(info.uid.is_some());
+        assert!(info.gid.is_some());
+        assert!(info.nlink.is_some());
+        assert!(info.inode.is_some());
+        assert!(info.modified.is_some());
+        assert!(info.accessed.is_some());
+        assert!(info.changed.is_some());
+        assert!(info.symlink_target.is_none());
+        let link_info = backend.get_file_info(&link).await?;
+        assert_eq!(link_info.kind, super::FileKind::Symlink);
+        assert_eq!(link_info.symlink_target.as_deref(), Some(file.as_path()));
+        let dir_info = backend.get_file_info(&dir.path().to_path_buf()).await?;
+        assert_eq!(dir_info.kind, super::FileKind::Directory);
+        assert_eq!(dir_info.size, None);
+        Ok(())
+    }
+
 }

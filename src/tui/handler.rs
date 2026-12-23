@@ -1,4 +1,7 @@
 use std::time::{Duration};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use tokio::sync::mpsc;
 use crossterm::event::{self};
 use crate::tui::events::{TuiEvent, BackendEvent};
@@ -10,6 +13,8 @@ pub struct EventHandler {
     pub rx: mpsc::Receiver<TuiEvent>,
     pub tx: mpsc::Sender<TuiEvent>,
     _watcher: RecommendedWatcher,
+    stop_input: Arc<AtomicBool>,
+    input_handle: Option<JoinHandle<()>>,
 }
 
 impl EventHandler {
@@ -20,14 +25,23 @@ impl EventHandler {
         // No periodic ticks are emitted here; the main loop only requests ticks
         // while something actually needs animating or polling.
         let input_tx = tx.clone();
-        std::thread::spawn(move || {
-            loop {
-                if event::poll(tick_rate).unwrap_or(false) {
-                    if let Ok(event) = event::read() {
-                        if input_tx.blocking_send(TuiEvent::Input(event)).is_err() {
-                            break;
+        let stop_input = Arc::new(AtomicBool::new(false));
+        let stop_input_thread = Arc::clone(&stop_input);
+        let poll_slice = tick_rate
+            .min(Duration::from_millis(50))
+            .max(Duration::from_millis(5));
+        let input_handle = std::thread::spawn(move || {
+            while !stop_input_thread.load(Ordering::Acquire) {
+                match event::poll(poll_slice) {
+                    Ok(true) => {
+                        if let Ok(event) = event::read() {
+                            if input_tx.blocking_send(TuiEvent::Input(event)).is_err() {
+                                break;
+                            }
                         }
                     }
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
             }
         });
@@ -86,7 +100,18 @@ impl EventHandler {
             rx,
             tx,
             _watcher: watcher,
+            stop_input,
+            input_handle: Some(input_handle),
         }
+    }
+
+    /// Stop the input polling thread and discard queued input events.
+    pub fn shutdown(&mut self) {
+        self.stop_input.store(true, Ordering::Release);
+        if let Some(handle) = self.input_handle.take() {
+            let _ = handle.join();
+        }
+        while self.rx.try_recv().is_ok() {}
     }
 
     pub fn watch<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
@@ -101,5 +126,27 @@ impl EventHandler {
 
     pub async fn next(&mut self) -> Option<TuiEvent> {
         self.rx.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_event_handler_shutdown_stops_input_thread() {
+        let mut handler = EventHandler::new(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        handler.shutdown();
+        assert!(handler.input_handle.is_none());
+        assert!(start.elapsed() < Duration::from_millis(500));
+        // Calling shutdown again is a no-op.
+        handler.shutdown();
+    }
+}
+
+impl Drop for EventHandler {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

@@ -9,6 +9,7 @@ use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
 use unicode_width::UnicodeWidthStr;
 use crate::core::ActionRunner;
+use crate::core::config::ElevationMode;
 use crate::tui::app::{App, Focus, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{
@@ -21,6 +22,7 @@ pub enum ContextMenuAction {
     Open,
     Edit,
     FocusPreview,
+    Info,
     ToggleMark,
     Refresh,
     KeywordSearch,
@@ -138,6 +140,14 @@ impl ActionMenuComponent {
             },
             ContextMenuItem {
                 group: "File",
+                label: "Info".to_string(),
+                shortcut: Some("i".to_string()),
+                enabled: exists,
+                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                action: ContextMenuAction::Info,
+            },
+            ContextMenuItem {
+                group: "File",
                 label: if marked { "Unmark" } else { "Mark" }.to_string(),
                 shortcut: Some("Space".to_string()),
                 enabled: exists,
@@ -186,9 +196,23 @@ impl ActionMenuComponent {
             },
         ];
         for (idx, action) in app.config.actions.iter().enumerate() {
+            let mut flags = Vec::new();
+            match action.elevation {
+                ElevationMode::Sudo => flags.push("sudo"),
+                ElevationMode::Optional => flags.push("sudo optional"),
+                ElevationMode::None => {}
+            }
+            if action.interactive {
+                flags.push("interactive");
+            }
+            let label = if flags.is_empty() {
+                action.name.clone()
+            } else {
+                format!("{} [{}]", action.name, flags.join(","))
+            };
             items.push(ContextMenuItem {
                 group: "Actions",
-                label: action.name.clone(),
+                label,
                 shortcut: action.shortcut.map(|c| c.to_string()),
                 enabled: true,
                 disabled_reason: None,
@@ -251,7 +275,10 @@ impl ActionMenuComponent {
             return Message::Consume;
         };
         let placeholders = ActionRunner::get_placeholders(&action.command);
-        if !action.confirm && placeholders.is_empty() {
+        let needs_form = action.confirm
+            || !placeholders.is_empty()
+            || action.elevation == ElevationMode::Optional;
+        if !needs_form {
             if let Err(e) = app.execute_action_task(&action, &[]) {
                 return Message::Error(e.to_string());
             }
@@ -260,6 +287,7 @@ impl ActionMenuComponent {
             app.action_placeholders = placeholders;
             app.action_inputs = vec!["".to_string(); app.action_placeholders.len()];
             app.action_focus_idx = 0;
+            app.action_elevated_now = false;
             app.input_mode = InputMode::Action;
         }
         Message::Consume
@@ -289,6 +317,13 @@ impl ActionMenuComponent {
                     app.toggle_focus();
                 } else {
                     app.focus = Focus::Preview;
+                }
+                Message::Consume
+            }
+            ContextMenuAction::Info => {
+                let selected = app.table_state.selected().unwrap_or(0);
+                if let Some(entry) = app.entries.get(selected).cloned() {
+                    app.open_file_info_for_path(entry.path);
                 }
                 Message::Consume
             }

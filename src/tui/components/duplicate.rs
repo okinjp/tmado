@@ -102,7 +102,13 @@ impl Component for DuplicateComponent {
                 match key.code {
                     KeyCode::Up => { app.move_selection(-1); let _ = app.update_preview().await; return Ok(Message::Consume); }
                     KeyCode::Down => { app.move_selection(1); let _ = app.update_preview().await; return Ok(Message::Consume); }
-                    KeyCode::Char('h') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
+                    KeyCode::Char('h') | KeyCode::Char('?') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
+                    KeyCode::Char('i') => {
+                        if let Some(path) = app.current_preview_path() {
+                            app.open_file_info_for_path(path);
+                        }
+                        return Ok(Message::Consume);
+                    }
                     KeyCode::Char(' ') => { app.toggle_mark(); let _ = app.update_preview().await; return Ok(Message::Consume); }
                     KeyCode::Char('A') => { app.mark_all_in_group(); return Ok(Message::Consume); }
                     KeyCode::Char('I') => { app.invert_marks_in_group(); return Ok(Message::Consume); }

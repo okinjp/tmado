@@ -39,6 +39,10 @@ impl TaskKind {
         }
     }
 
+    pub fn is_interactive_terminal(&self) -> bool {
+        matches!(self, TaskKind::Terminal { .. } | TaskKind::Action { .. })
+    }
+
     pub fn dedupe_key(&self) -> Option<String> {
         match self {
             TaskKind::DuplicateSearch { root } => Some(format!("dup:{}", root.display())),
@@ -92,6 +96,28 @@ impl TaskStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+impl TaskFailure {
+    pub fn from_message(message: impl Into<String>) -> Self {
+        Self {
+            summary: message.into(),
+            detail: None,
+        }
+    }
+
+    pub fn new(summary: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            detail,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskProgress {
     pub phase: String,
     pub current: u64,
@@ -107,7 +133,7 @@ pub enum TaskUpdate {
         data: Option<TaskData>,
     },
     Cancelled,
-    Failed(String),
+    Failed(TaskFailure),
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +151,7 @@ pub struct TaskRecord {
     pub progress: Option<TaskProgress>,
     pub result: Option<TaskData>,
     pub result_message: Option<String>,
+    pub failure: Option<TaskFailure>,
     pub timestamp: DateTime<Local>,
     pub finished_at: Option<DateTime<Local>>,
     pub cancel_token: Option<CancellationToken>,
@@ -215,6 +242,7 @@ impl TaskManager {
             progress: None,
             result: None,
             result_message: None,
+            failure: None,
             timestamp: Local::now(),
             finished_at: None,
             cancel_token: Some(token.clone()),
@@ -304,6 +332,7 @@ impl TaskManager {
                         task.status = TaskStatus::Finished;
                         task.result = data;
                         task.result_message = Some(message);
+                        task.failure = None;
                         task.progress = None;
                         task.cancel_token = None;
                         task.finished_at = Some(Local::now());
@@ -311,13 +340,15 @@ impl TaskManager {
                     }
                     TaskUpdate::Cancelled => {
                         task.status = TaskStatus::Cancelled;
+                        task.failure = None;
                         task.progress = None;
                         task.cancel_token = None;
                         task.finished_at = Some(Local::now());
                         changed = true;
                     }
-                    TaskUpdate::Failed(error) => {
-                        task.status = TaskStatus::Failed(error);
+                    TaskUpdate::Failed(failure) => {
+                        task.status = TaskStatus::Failed(failure.summary.clone());
+                        task.failure = Some(failure);
                         task.progress = None;
                         task.cancel_token = None;
                         task.finished_at = Some(Local::now());
@@ -421,7 +452,7 @@ pub fn spawn_core_task<F, Fut>(
                 }
             }
             Err(_) if token.is_cancelled() => TaskUpdate::Cancelled,
-            Err(error) => TaskUpdate::Failed(error.to_string()),
+            Err(error) => TaskUpdate::Failed(TaskFailure::from_message(format!("{:#}", error))),
         };
         let _ = event_tx.send(TaskEvent {
             task_id,
@@ -495,7 +526,7 @@ mod tests {
         });
         mgr.apply_event(TaskEvent {
             task_id: id1,
-            update: TaskUpdate::Failed("boom".into()),
+            update: TaskUpdate::Failed(TaskFailure::from_message("boom")),
         });
 
         assert_eq!(mgr.get(id1).unwrap().status, TaskStatus::Failed("boom".into()));

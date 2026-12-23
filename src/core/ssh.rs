@@ -1,8 +1,9 @@
 use crate::core::config::SshConfig;
-use crate::core::{expand_path, FileMetadata, PreviewPolicy, StorageBackend};
+use crate::core::{expand_path, FileInfo, FileKind, FileMetadata, PreviewPolicy, StorageBackend};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::Duration;
 
 const SFTP_VERSION: u32 = 3;
 const SFTP_READ_CHUNK: usize = 32 * 1024;
@@ -28,6 +30,7 @@ const FXP_READDIR: u8 = 12;
 const FXP_REMOVE: u8 = 13;
 const FXP_REALPATH: u8 = 16;
 const FXP_STAT: u8 = 17;
+const FXP_READLINK: u8 = 19;
 const FXP_STATUS: u8 = 101;
 const FXP_HANDLE: u8 = 102;
 const FXP_DATA: u8 = 103;
@@ -434,6 +437,10 @@ pub fn path_for_remote(path: &Path) -> String {
     }
 }
 
+pub fn sudo_wrap_command(command: &str) -> String {
+    format!("sudo -- sh -c {}", shell_quote(command))
+}
+
 pub fn remote_command_in_dir(cwd: &Path, command: &str) -> String {
     format!("cd -- {} && {}", shell_quote(&path_for_remote(cwd)), command)
 }
@@ -485,6 +492,7 @@ impl SftpError {
 pub struct SftpAttrs {
     pub size: Option<u64>,
     pub permissions: Option<u32>,
+    pub atime: Option<u32>,
     pub mtime: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -516,6 +524,7 @@ enum SftpCommand {
     Stat(String),
     Read(String),
     ReadRange(String, u64, u64),
+    ReadLink(String),
     Write(String, Vec<u8>),
     Remove(String),
     Hash(String),
@@ -530,6 +539,7 @@ impl SftpCommand {
             SftpCommand::Stat(p) => Some(SftpCommand::Stat(p.clone())),
             SftpCommand::Read(p) => Some(SftpCommand::Read(p.clone())),
             SftpCommand::ReadRange(p, o, l) => Some(SftpCommand::ReadRange(p.clone(), *o, *l)),
+            SftpCommand::ReadLink(p) => Some(SftpCommand::ReadLink(p.clone())),
             SftpCommand::Hash(p) => Some(SftpCommand::Hash(p.clone())),
             SftpCommand::Write(_, _) | SftpCommand::Remove(_) => None,
         }
@@ -552,6 +562,7 @@ pub trait RemoteSftp: Send + Sync {
     async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError>;
     async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError>;
     async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError>;
+    async fn read_link(&self, path: &str) -> std::result::Result<String, SftpError>;
 }
 
 struct SftpReader<'a> {
@@ -608,7 +619,7 @@ impl<'a> SftpReader<'a> {
             attrs.permissions = Some(self.u32()?);
         }
         if flags & ATTR_ACMODTIME != 0 {
-            let _atime = self.u32()?;
+            attrs.atime = Some(self.u32()?);
             attrs.mtime = Some(self.u32()?);
         }
         if flags & ATTR_EXTENDED != 0 {
@@ -1014,6 +1025,23 @@ impl SftpClient {
                 self.close_handle(&handle).await;
                 result.map(SftpResult::Data)
             }
+            SftpCommand::ReadLink(path) => {
+                let mut body = Vec::new();
+                put_string(&mut body, path.as_bytes());
+                match self.request_result(FXP_READLINK, &body).await? {
+                    SftpResult::Entries(entries) => entries
+                        .into_iter()
+                        .next()
+                        .map(|entry| SftpResult::Text(entry.name))
+                        .ok_or_else(|| {
+                            SftpError::Protocol("empty READLINK response".to_string())
+                        }),
+                    other => Err(SftpError::Protocol(format!(
+                        "unexpected READLINK response: {:?}",
+                        other
+                    ))),
+                }
+            }
             SftpCommand::Write(path, data) => {
                 let handle = self
                     .open_handle(&path, FXF_WRITE | FXF_CREAT | FXF_TRUNC)
@@ -1254,6 +1282,16 @@ impl RemoteSftp for SftpPool {
             ))),
         }
     }
+
+    async fn read_link(&self, path: &str) -> std::result::Result<String, SftpError> {
+        match self.execute(SftpCommand::ReadLink(path.to_string())).await? {
+            SftpResult::Text(text) => Ok(text),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected READLINK result: {:?}",
+                other
+            ))),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,6 +1302,8 @@ pub struct SshBackend {
     spec: SshConnectionSpec,
     ops: Arc<dyn RemoteSftp>,
     search_max_file_bytes: u64,
+    resolve_remote_names: bool,
+    name_cache: Arc<Mutex<HashMap<(bool, u32), Option<String>>>>,
 }
 
 impl SshBackend {
@@ -1273,6 +1313,8 @@ impl SshBackend {
             spec,
             ops: Arc::clone(&ops),
             search_max_file_bytes: config.search_max_file_bytes,
+            resolve_remote_names: true,
+            name_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         let home = ops
             .realpath(".")
@@ -1296,6 +1338,8 @@ impl SshBackend {
             spec,
             ops,
             search_max_file_bytes,
+            resolve_remote_names: false,
+            name_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1348,6 +1392,60 @@ impl SshBackend {
     }
 }
 
+fn attrs_kind(attrs: &SftpAttrs) -> FileKind {
+    match attrs.permissions.unwrap_or(0) & S_IFMT {
+        S_IFDIR => FileKind::Directory,
+        S_IFLNK => FileKind::Symlink,
+        0o100000 => FileKind::File,
+        _ => FileKind::Other,
+    }
+}
+
+fn parse_getent_name(output: &str) -> Option<String> {
+    let line = output.lines().next()?.trim();
+    let name = line.split(':').next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+impl SshBackend {
+    async fn resolve_remote_name(&self, user: bool, id: u32) -> Option<String> {
+        let key = (user, id);
+        if let Some(cached) = self.name_cache.lock().unwrap().get(&key) {
+            return cached.clone();
+        }
+        if !self.resolve_remote_names {
+            return None;
+        }
+        let remote = if user {
+            format!("getent passwd {} 2>/dev/null", id)
+        } else {
+            format!("getent group {} 2>/dev/null", id)
+        };
+        let mut command = tokio::process::Command::new("ssh");
+        command
+            .args(self.spec.non_tty_args(&remote))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let resolved = match tokio::time::timeout(Duration::from_millis(1500), command.output()).await {
+            Ok(Ok(output)) if output.status.success() => {
+                parse_getent_name(&String::from_utf8_lossy(&output.stdout))
+            }
+            _ => None,
+        };
+        self.name_cache
+            .lock()
+            .unwrap()
+            .insert(key, resolved.clone());
+        resolved
+    }
+}
+
 #[async_trait]
 impl StorageBackend for SshBackend {
     fn preview_policy(&self) -> PreviewPolicy {
@@ -1390,6 +1488,61 @@ impl StorageBackend for SshBackend {
             }
         }
         Ok(out)
+    }
+
+    async fn get_file_info(&self, path: &PathBuf) -> Result<FileInfo> {
+        let remote = path_for_remote(path);
+        let attrs = self
+            .ops
+            .lstat(&remote)
+            .await
+            .map_err(anyhow::Error::from)?;
+        let kind = attrs_kind(&attrs);
+        let symlink_target = if kind == FileKind::Symlink {
+            self.ops
+                .read_link(&remote)
+                .await
+                .ok()
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let owner = if let Some(uid) = attrs.uid {
+            self.resolve_remote_name(true, uid).await
+        } else {
+            None
+        };
+        let group = if let Some(gid) = attrs.gid {
+            self.resolve_remote_name(false, gid).await
+        } else {
+            None
+        };
+        Ok(FileInfo {
+            path: path.clone(),
+            kind,
+            size: if kind == FileKind::Directory {
+                None
+            } else {
+                attrs.size
+            },
+            mode: attrs.permissions,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            owner,
+            group,
+            nlink: None,
+            inode: None,
+            blocks: None,
+            modified: attrs
+                .mtime
+                .and_then(|sec| DateTime::<Utc>::from_timestamp(sec as i64, 0)),
+            accessed: attrs
+                .atime
+                .and_then(|sec| DateTime::<Utc>::from_timestamp(sec as i64, 0)),
+            changed: None,
+            symlink_target,
+            hash: None,
+        })
     }
 
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
@@ -1707,6 +1860,10 @@ mod tests {
         let cwd = Path::new("/srv");
         let editor = remote_editor_command(cwd, Some("vim -f"), Path::new("/srv/a b"));
         assert_eq!(editor, "cd -- '/srv' && vim -f '/srv/a b'");
+        assert_eq!(
+            sudo_wrap_command("echo a'b"),
+            "sudo -- sh -c 'echo a'\\''b'"
+        );
     }
 
     #[test]
@@ -1765,9 +1922,10 @@ mod tests {
         SftpAttrs {
             size: Some(len as u64),
             permissions: Some(0o100644),
+            atime: Some(1_700_000_000),
             mtime: Some(1_700_000_000),
-            uid: None,
-            gid: None,
+            uid: Some(0),
+            gid: Some(0),
         }
     }
 
@@ -1775,9 +1933,10 @@ mod tests {
         SftpAttrs {
             size: Some(0),
             permissions: Some(0o040755),
+            atime: Some(1_700_000_000),
             mtime: Some(1_700_000_000),
-            uid: None,
-            gid: None,
+            uid: Some(0),
+            gid: Some(0),
         }
     }
 
@@ -1895,6 +2054,17 @@ mod tests {
             let data = self.read_file(path).await?;
             Ok(blake3::hash(&data).to_string())
         }
+        async fn read_link(&self, path: &str) -> std::result::Result<String, SftpError> {
+            self.symlinks
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| SftpError::Status {
+                    code: 2,
+                    message: "No such file".to_string(),
+                })
+        }
     }
 
     #[tokio::test]
@@ -1965,6 +2135,52 @@ mod tests {
         backend.delete_file(&PathBuf::from("/home/test/new.txt")).await?;
         assert!(backend.read_file(&PathBuf::from("/home/test/new.txt")).await.is_err());
         assert_eq!(backend.max_search_file_bytes(), Some(1024 * 1024));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_getent_and_file_info_mapping() {
+        assert_eq!(
+            parse_getent_name("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"),
+            Some("alice".to_string())
+        );
+        assert_eq!(parse_getent_name("staff:x:100:\n"), Some("staff".to_string()));
+        assert_eq!(parse_getent_name(""), None);
+        assert_eq!(parse_getent_name(":x:0:\n"), None);
+    }
+
+    #[tokio::test]
+    async fn test_ssh_file_info_mapping_from_mock_sftp() -> Result<()> {
+        let mock = Arc::new(MockSftp::new());
+        mock.files.lock().unwrap().insert(
+            "/home/test/a.txt".to_string(),
+            (b"hello".to_vec(), None),
+        );
+        mock.symlinks.lock().unwrap().insert(
+            "/home/test/link".to_string(),
+            "/home/test/a.txt".to_string(),
+        );
+        let config = SshConfig::default();
+        let dest = parse_ssh_destination("host").unwrap();
+        let spec =
+            SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
+        let backend = SshBackend::with_ops(spec, mock, 1024 * 1024);
+        let info = backend
+            .get_file_info(&PathBuf::from("/home/test/a.txt"))
+            .await?;
+        assert_eq!(info.kind, FileKind::File);
+        assert_eq!(info.size, Some(5));
+        assert_eq!(info.mode, Some(0o100644));
+        assert_eq!(info.uid, Some(0));
+        assert_eq!(info.gid, Some(0));
+        assert!(info.modified.is_some());
+        assert!(info.accessed.is_some());
+        assert!(info.changed.is_none());
+        let link = backend
+            .get_file_info(&PathBuf::from("/home/test/link"))
+            .await?;
+        assert_eq!(link.kind, FileKind::Symlink);
+        assert_eq!(link.symlink_target, Some(PathBuf::from("/home/test/a.txt")));
         Ok(())
     }
 

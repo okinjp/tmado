@@ -3,9 +3,9 @@ use ratatui::{
     Terminal,
 };
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
+    event::{self, EnableMouseCapture, Event, KeyCode, KeyModifiers},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen},
 };
 use std::{io, path::{PathBuf}};
 use anyhow::Result;
@@ -28,6 +28,7 @@ use components::preview::PreviewComponent;
 use components::status_bar::{StatusBarAction, StatusBarComponent};
 use components::action_menu::ActionMenuComponent;
 use components::guide_overlay::GuideOverlayComponent;
+use components::file_info::FileInfoComponent;
 use components::input_box::InputBoxComponent;
 use components::action_form::ActionFormComponent;
 use components::duplicate::DuplicateComponent;
@@ -42,6 +43,8 @@ use crate::tui::ssh_watch::SshWatcher;
 use crate::core::ssh::SshConnectionSpec;
 use std::time::Duration;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 pub async fn run_tui(
     path: PathBuf,
@@ -56,24 +59,114 @@ pub async fn run_tui(
     // Construct the app (including SSH/SFTP connection validation) before
     // entering raw mode/alternate screen so connection errors are readable.
     let app = App::new_with_options(path, db_path, config_path, skip_confirm, ssh_cli).await?;
-    setup_terminal()?;
+    install_panic_hook();
+    let guard = TerminalGuard::enter()?;
     let result = run_app(app).await;
-    restore_terminal()?;
+    drop(guard);
     result
 }
 
-fn setup_terminal() -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    Ok(())
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+const TERMINAL_RESTORE_SEQUENCE: &str =
+    "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1015l\x1b[?1006l\x1b[?1005l\x1b[?25h\x1b[0m\x1b[?1049l\r\n";
+
+pub(crate) fn terminal_restore_sequence() -> &'static str {
+    TERMINAL_RESTORE_SEQUENCE
 }
 
-fn restore_terminal() -> Result<()> {
-    disable_raw_mode()?;
+fn write_restore_sequence<W: Write>(writer: &mut W) -> std::io::Result<()> {
+    writer.write_all(terminal_restore_sequence().as_bytes())?;
+    writer.flush()
+}
+
+fn restore_terminal_best_effort() {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)?;
-    Ok(())
+    let _ = write_restore_sequence(&mut stdout);
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::tcflush(0, libc::TCIFLUSH);
+    }
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_best_effort();
+            previous(info);
+        }));
+    });
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        let mut stdout = io::stdout();
+        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+            restore_terminal_best_effort();
+            return Err(error.into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal_best_effort();
+    }
+}
+
+#[cfg(unix)]
+struct AppSignals {
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    quit: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl AppSignals {
+    fn new() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.terminate.recv() => "SIGTERM",
+            _ = self.hangup.recv() => "SIGHUP",
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.quit.recv() => "SIGQUIT",
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct AppSignals;
+
+#[cfg(not(unix))]
+impl AppSignals {
+    fn new() -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        std::future::pending::<&'static str>().await
+    }
 }
 
 async fn run_app(mut app: App) -> Result<()> {
@@ -81,6 +174,7 @@ async fn run_app(mut app: App) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut event_handler = EventHandler::new(Duration::from_millis(500));
+    let mut app_signals = AppSignals::new()?;
     let mut last_watched_dir = if app.backend.supports_local_watch() {
         let _ = event_handler.watch(&app.current_dir);
         Some(app.current_dir.clone())
@@ -95,6 +189,7 @@ async fn run_app(mut app: App) -> Result<()> {
     let mut status_bar = StatusBarComponent::new();
     let mut action_menu = ActionMenuComponent::new();
     let mut guide_overlay = GuideOverlayComponent::new();
+    let mut file_info = FileInfoComponent::new();
     let mut input_box = InputBoxComponent::new();
     let mut action_form = ActionFormComponent::new();
     let mut duplicate = DuplicateComponent::new();
@@ -108,6 +203,7 @@ async fn run_app(mut app: App) -> Result<()> {
     let mut should_redraw = true;
     let mut motion_capture_enabled = true;
 
+    let run_result: Result<()> = async {
     loop {
         let wants_motion_capture = app.terminal_wants_any_motion();
         if wants_motion_capture != motion_capture_enabled {
@@ -160,6 +256,7 @@ async fn run_app(mut app: App) -> Result<()> {
                 action_form.draw(f, f.area(), &mut app);
                 input_box.draw(f, f.area(), &mut app);
                 guide_overlay.draw(f, f.area(), &mut app);
+                file_info.draw(f, f.area(), &mut app);
                 quit_confirm.draw(f, f.area(), &mut app);
             })?;
             should_redraw = false;
@@ -169,9 +266,17 @@ async fn run_app(mut app: App) -> Result<()> {
             tokio::select! {
                 event = event_handler.next() => event,
                 _ = tokio::time::sleep(delay) => Some(TuiEvent::Tick),
+                name = app_signals.recv() => {
+                    return Err(anyhow::anyhow!("Terminated by {}", name));
+                }
             }
         } else {
-            event_handler.next().await
+            tokio::select! {
+                event = event_handler.next() => event,
+                name = app_signals.recv() => {
+                    return Err(anyhow::anyhow!("Terminated by {}", name));
+                }
+            }
         };
         if let Some(tui_event) = next_event {
             match tui_event {
@@ -205,6 +310,13 @@ async fn run_app(mut app: App) -> Result<()> {
                     }
                     if app.show_guide_overlay {
                         let msg = guide_overlay.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.file_info.is_some() {
+                        let msg = file_info.handle_event(&event, &mut app).await?;
                         if handle_message(&mut app, msg) {
                             break;
                         }
@@ -365,6 +477,13 @@ async fn run_app(mut app: App) -> Result<()> {
                         BackendEvent::PreviewHighlighted { request_id, path, lines } => {
                             app.apply_highlighted(request_id, path, lines);
                         }
+                        BackendEvent::FileInfoLoaded {
+                            request_id,
+                            path,
+                            result,
+                        } => {
+                            app.apply_file_info_event(request_id, path, result);
+                        }
                     }
                 }
                 TuiEvent::Tick => {
@@ -447,7 +566,11 @@ async fn run_app(mut app: App) -> Result<()> {
             should_redraw = true;
         }
     }
-    Ok(())
+        Ok(())
+    }
+    .await;
+    event_handler.shutdown();
+    run_result
 }
 
 
@@ -496,6 +619,8 @@ fn active_input_layer(app: &App) -> InputLayer {
         InputLayer::QuitConfirm
     } else if app.show_guide_overlay {
         InputLayer::Guide
+    } else if app.file_info.is_some() {
+        InputLayer::FileInfo
     } else if app.action_menu_open {
         InputLayer::ActionMenu
     } else if app.input_mode == InputMode::Action {
@@ -549,12 +674,15 @@ fn handle_global_escape(app: &mut App) {
     app.waiting_to_quit = false;
     app.notifications.dismiss_all();
     let had_modal = app.show_guide_overlay
+        || app.file_info.is_some()
         || app.action_menu_open
         || app.input_mode != InputMode::Normal;
     app.show_guide_overlay = false;
+    app.file_info = None;
     app.action_menu_open = false;
     app.input_mode = InputMode::Normal;
     app.pending_action = None;
+    app.action_elevated_now = false;
     app.action_inputs.clear();
     app.completions.clear();
     app.completion_index = None;
@@ -1398,6 +1526,7 @@ mod tests {
                 app.apply_highlighted(request_id, path, lines);
             }
             BackendEvent::FileChanged(_) => {}
+            BackendEvent::FileInfoLoaded { .. } => {}
         }
     }
 
@@ -2646,6 +2775,8 @@ mod tests {
             confirm: false,
             bulk: false,
             separator: " ".to_string(),
+            elevation: crate::core::config::ElevationMode::None,
+            interactive: false,
         });
         app.action_inputs = vec![String::new()];
         app.action_placeholders = vec![(0, "arg".to_string())];
@@ -2977,6 +3108,8 @@ mod tests {
             confirm: false,
             bulk: false,
             separator: " ".to_string(),
+            elevation: crate::core::config::ElevationMode::None,
+            interactive: false,
         });
         app.action_placeholders = vec![(0, "first".to_string()), (1, "second".to_string())];
         app.action_inputs = vec!["a".to_string(), "b".to_string()];
@@ -3726,6 +3859,340 @@ mod tests {
         assert!(args.contains(&"-o".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-s" && w[1] == "host"));
+        Ok(())
+    }
+
+
+    #[test]
+    fn test_terminal_restore_sequence_and_writer() {
+        let seq = terminal_restore_sequence();
+        for token in [
+            "?1003l", "?1002l", "?1000l", "?1015l", "?1006l", "?1005l", "?25h", "0m", "?1049l",
+        ] {
+            assert!(seq.contains(token), "missing restore token {} in {:?}", token, seq);
+        }
+        let mut out = Vec::new();
+        write_restore_sequence(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), seq);
+    }
+
+    #[tokio::test]
+    async fn test_file_info_popup_loading_loaded_error_scroll_and_close() -> Result<()> {
+        use crate::core::file_info::{FileInfo, FileKind};
+        use crate::tui::components::action_menu::{ActionMenuComponent, ContextMenuAction};
+        use crate::tui::components::explorer::ExplorerComponent;
+        use crate::tui::components::file_info::{FileInfoComponent, FileInfoLoadState};
+        use crate::tui::components::Component;
+        use crate::tui::ui::{popup_bounds, rect_contains};
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello info")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        select_path(&mut app, &file);
+
+        // Explorer `i` opens the loading state for the selected entry.
+        let mut explorer = ExplorerComponent::new();
+        explorer
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        let state = app.file_info.as_ref().expect("file info opened");
+        assert_eq!(state.path, file);
+        assert!(matches!(state.state, FileInfoLoadState::Loading));
+        assert_eq!(active_input_layer(&app), InputLayer::FileInfo);
+        let items = ActionMenuComponent::build_items(&app);
+        assert!(items
+            .iter()
+            .any(|item| item.action == ContextMenuAction::Info && item.label == "Info"));
+
+        let mut component = FileInfoComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 25))?;
+        terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("File Info: note.txt"));
+        assert!(text.contains("Loading file info"));
+        let bounds = popup_bounds(Rect::new(0, 0, 100, 25));
+        let area = component.last_area().expect("popup area");
+        assert!(rect_contains(bounds, area.x, area.y));
+        assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
+        // Outside click is consumed and does not close the popup.
+        component
+            .handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert!(app.file_info.is_some());
+
+        let request_id = app.file_info.as_ref().unwrap().request_id;
+        let info = FileInfo {
+            path: file.clone(),
+            kind: FileKind::File,
+            size: Some(12_345),
+            mode: Some(0o100640),
+            uid: Some(1000),
+            gid: Some(100),
+            owner: Some("alice".to_string()),
+            group: Some("staff".to_string()),
+            nlink: Some(1),
+            inode: Some(42),
+            blocks: Some(8),
+            modified: None,
+            accessed: None,
+            changed: None,
+            symlink_target: None,
+            hash: None,
+        };
+        app.apply_file_info_event(request_id, file.clone(), Ok(info));
+        // Stale request id is ignored.
+        app.apply_file_info_event(request_id + 100, file.clone(), Err("stale".to_string()));
+        terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("12,345 bytes"));
+        assert!(text.contains("-rw-r----- (0640)"));
+        assert!(text.contains("alice (uid 1000)"));
+        assert!(text.contains("Backend     : Local"));
+        assert!(!text.contains("stale"));
+
+        // Small popup scrolls with keys and wheel, and i closes it.
+        let mut small = ratatui::Terminal::new(TestBackend::new(60, 12))?;
+        small.draw(|f| component.draw(f, f.area(), &mut app))?;
+        let max_scroll = component.last_max_scroll();
+        assert!(max_scroll > 0, "expected scrollable content");
+        component
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.file_info.as_ref().unwrap().scroll, 1);
+        component
+            .handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 5,
+                    row: 3,
+                    modifiers: KeyModifiers::empty(),
+                }),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.file_info.as_ref().unwrap().scroll, 4);
+
+        // Error state is visible on a normal window and narrow layout stays clamped.
+        let error_request = app.file_info.as_ref().unwrap().request_id;
+        app.apply_file_info_event(
+            error_request,
+            file.clone(),
+            Err("permission denied".to_string()),
+        );
+        terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("permission denied"));
+        let mut narrow = ratatui::Terminal::new(TestBackend::new(30, 8))?;
+        narrow.draw(|f| component.draw(f, f.area(), &mut app))?;
+        let bounds = popup_bounds(Rect::new(0, 0, 30, 8));
+        let area = component.last_area().expect("narrow popup");
+        assert!(rect_contains(bounds, area.x, area.y));
+        assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
+
+        component
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(app.file_info.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_terminal_task_failure_notifies_and_keeps_output_tail() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        select_path(&mut app, &note);
+        app.config.editor_command = Some("sh -c 'echo boom >&2; exit 7' sh".to_string());
+        app.open_in_editor()?;
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            app.poll_terminal_tasks().await;
+            if !app.task_manager.tasks()[0].status.is_active() {
+                break;
+            }
+        }
+        let task = &app.task_manager.tasks()[0];
+        assert_eq!(task.status, TaskStatus::Failed("Terminal exited with code 7".to_string()));
+        let failure = task.failure.as_ref().expect("failure detail");
+        assert!(failure.summary.contains("code 7"));
+        assert!(failure.detail.as_deref().unwrap_or("").contains("boom"));
+        assert!(app.terminals.is_empty());
+        let message = app
+            .notifications
+            .current()
+            .expect("error notification")
+            .message
+            .clone();
+        assert!(message.contains("Task #1"));
+        assert!(message.contains("failed"));
+        assert!(message.contains("code 7"));
+        app.enter_tasks_view().await;
+        let details = app.task_details_text();
+        assert!(details.contains("Terminal exited with code 7"));
+        assert!(details.contains("boom"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bulk_action_failure_captures_stderr_without_notification_loss() -> Result<()> {
+        use crate::core::config::{ActionConfig, ElevationMode};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a")?;
+        std::fs::write(&b, "b")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        app.selected_paths.insert(a);
+        app.selected_paths.insert(b);
+        let action = ActionConfig {
+            name: "FailBulk".to_string(),
+            command: "echo bulboom >&2; exit 3".to_string(),
+            shortcut: None,
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: ElevationMode::None,
+            interactive: false,
+        };
+        app.execute_action_task(&action, &[])?;
+        assert!(matches!(app.task_manager.tasks()[0].kind, crate::tui::tasks::TaskKind::BulkAction { .. }));
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            app.tick_tasks().await;
+            if !app.task_manager.tasks()[0].status.is_active() {
+                break;
+            }
+        }
+        let task = &app.task_manager.tasks()[0];
+        let failure = task.failure.as_ref().expect("bulk failure");
+        assert!(failure.detail.as_deref().unwrap_or("").contains("bulboom"));
+        let message = app
+            .notifications
+            .current()
+            .expect("error banner")
+            .message
+            .clone();
+        assert!(message.contains("Task #1"));
+        assert!(message.contains("failed"));
+        assert!(message.contains("exit status: 3"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_optional_elevation_toggle_in_action_form_and_config_labels() -> Result<()> {
+        use crate::core::config::{ActionConfig, ElevationMode};
+        use crate::tui::components::action_form::ActionFormComponent;
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::Component;
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let action = ActionConfig {
+            name: "MaybeRoot".to_string(),
+            command: "true".to_string(),
+            shortcut: None,
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: ElevationMode::Optional,
+            interactive: false,
+        };
+        app.config.actions = vec![action.clone()];
+        let items = ActionMenuComponent::build_items(&app);
+        assert!(items.iter().any(|item| item.label.contains("[sudo optional]")));
+        app.pending_action = Some(action);
+        app.input_mode = InputMode::Action;
+        app.action_elevated_now = false;
+        app.action_placeholders.clear();
+        app.action_inputs.clear();
+        app.action_focus_idx = 0;
+        let mut form = ActionFormComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 20))?;
+        terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Run with sudo"));
+        assert!(text.contains("[sudo optional]"));
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        form.handle_event(&enter, &mut app).await?;
+        assert!(app.action_elevated_now);
+        assert!(app.pending_action.is_some());
+        assert_eq!(app.input_mode, InputMode::Action);
+        form.handle_event(&enter, &mut app).await?;
+        assert!(!app.action_elevated_now);
+        form.handle_event(&enter, &mut app).await?;
+        assert!(app.action_elevated_now);
+        form.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut app,
+        )
+        .await?;
+        assert!(app.pending_action.is_none());
+        assert!(!app.action_elevated_now);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_detached_interactive_task_marks_tty_and_notifies_once() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        select_path(&mut app, &note);
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app.open_in_editor()?;
+        app.focus = Focus::Explorer;
+        app.active_terminal = None;
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        app.attach_preview_service(tx);
+        app.poll_terminal_tasks().await;
+        let notification = app.notifications.current().expect("interactive notice");
+        assert!(notification.message.contains("interactive"));
+        assert!(notification.message.contains("Task #1"));
+        // A second poll without new output does not repeat the notice.
+        app.notifications.dismiss_all();
+        app.poll_terminal_tasks().await;
+        assert!(app.notifications.current().is_none());
+        app.enter_tasks_view().await;
+        assert!(app.task_details_text().contains("Interaction : TTY"));
+        if let Some(task) = app.task_manager.tasks().last() {
+            app.cancel_task_by_id(task.id);
+        }
         Ok(())
     }
 

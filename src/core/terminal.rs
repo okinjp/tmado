@@ -2,7 +2,7 @@ use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use vt100::Parser;
 
@@ -13,6 +13,7 @@ pub struct TerminalSession {
     pub child: Box<dyn Child + Send + Sync>,
     exited: bool,
     output_version: Arc<AtomicU64>,
+    output_done: Arc<AtomicBool>,
 }
 
 impl TerminalSession {
@@ -37,6 +38,8 @@ impl TerminalSession {
         let mut reader = pty_pair.master.try_clone_reader()?;
         let output_version = Arc::new(AtomicU64::new(0));
         let version_clone = Arc::clone(&output_version);
+        let output_done = Arc::new(AtomicBool::new(false));
+        let done_clone = Arc::clone(&output_done);
 
         thread::spawn(move || {
             let mut buffer = [0u8; 8192];
@@ -46,6 +49,7 @@ impl TerminalSession {
                 parser.process(&buffer[..n]);
                 version_clone.fetch_add(1, Ordering::Release);
             }
+            done_clone.store(true, Ordering::Release);
         });
 
         Ok(Self {
@@ -55,6 +59,7 @@ impl TerminalSession {
             child,
             exited: false,
             output_version,
+            output_done,
         })
     }
 
@@ -72,6 +77,10 @@ impl TerminalSession {
 
     pub fn version(&self) -> u64 {
         self.output_version.load(Ordering::Acquire)
+    }
+
+    pub fn output_finished(&self) -> bool {
+        self.output_done.load(Ordering::Acquire)
     }
 
     pub fn send_input(&mut self, input: &[u8]) -> Result<()> {
@@ -95,10 +104,41 @@ impl TerminalSession {
         }
     }
 
+    /// Return non-empty trailing lines of the terminal screen, capped by
+    /// line count and byte size. Used only for in-memory task failure details.
+    pub fn screen_tail(&self, max_lines: usize, max_bytes: usize) -> String {
+        let parser = self.parser.lock().unwrap();
+        let contents = parser.screen().contents();
+        let mut lines: Vec<&str> = contents
+            .lines()
+            .map(|line| line.trim_end())
+            .filter(|line| !line.trim().is_empty())
+            .rev()
+            .take(max_lines)
+            .collect();
+        lines.reverse();
+        let joined = lines.join("\n");
+        if joined.len() <= max_bytes {
+            return joined;
+        }
+        let mut start = joined.len().saturating_sub(max_bytes);
+        while start < joined.len() && !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("…{}", &joined[start..])
+    }
+
     pub fn kill(&mut self) -> Result<()> {
         if !self.exited {
             self.exited = true;
-            self.child.kill()?;
+            #[cfg(unix)]
+            if let Some(pid) = self.child.process_id() {
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+                    libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                }
+            }
+            let _ = self.child.kill();
         }
         Ok(())
     }
@@ -118,6 +158,38 @@ mod tests {
         assert_eq!(session.parser.lock().unwrap().screen().size(), (12, 40));
         Ok(())
     }
+
+    #[test]
+    fn test_terminal_prompt_echo_suppression_and_screen_tail() -> Result<()> {
+        let dir = tempdir()?;
+        let mut session = TerminalSession::new(
+            "stty -echo; printf 'Password: '; read pw; echo \"LEN:${#pw}\"",
+            dir.path(),
+            5,
+            60,
+        )?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        session.send_input(b"secret\n")?;
+        let mut found = false;
+        for _ in 0..200 {
+            {
+                let parser = session.parser.lock().unwrap();
+                if parser.screen().contents().contains("LEN:6") {
+                    found = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(found, "prompt command did not finish");
+        let contents = session.parser.lock().unwrap().screen().contents();
+        assert!(contents.contains("Password:"));
+        assert!(!contents.contains("secret"));
+        let tail = session.screen_tail(10, 1024);
+        assert!(tail.contains("LEN:6"));
+        session.kill()?;
+        Ok(())
+    }
 }
 
 impl Drop for TerminalSession {
@@ -126,4 +198,6 @@ impl Drop for TerminalSession {
             let _ = self.child.kill();
         }
     }
+
+
 }

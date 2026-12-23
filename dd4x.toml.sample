@@ -107,3 +107,5 @@ deduplicate = true
 # confirm = true
 # bulk = true
 # separator = " "
+# elevation = "optional"   # none | sudo | optional (ask per run, default off)
+# interactive = true       # force a PTY for multi-command bulk actions

@@ -108,6 +108,13 @@ impl Component for SearchComponent {
                         app.toggle_guide_overlay();
                         return Ok(Message::Consume);
                     }
+                    KeyCode::Char('i') => {
+                        let selected = app.list_state.selected().unwrap_or(0);
+                        if let Some(path) = app.search_results.get(selected).cloned() {
+                            app.open_file_info_for_path(path);
+                        }
+                        return Ok(Message::Consume);
+                    }
                     KeyCode::Char('e') => {
                         let selected = app.list_state.selected().unwrap_or(0);
                         if let Some(path) = app.search_results.get(selected).cloned() {

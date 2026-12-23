@@ -94,6 +94,7 @@ dd4x --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 - **s**: ファイル内容の検索。
 - **d**: 現在のディレクトリで重複ファイル検索を開始。
 - **e**: 外部エディタで開く。
+- **i**: 選択項目のファイル情報（サイズ・権限・owner/group・timestamps等）を表示。
 - **a**: アクションメニューを表示。
 - **g**: 指定したパスへ移動。
 - **t**: タスク一覧を表示。
@@ -112,6 +113,7 @@ dd4x --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 - **n / p**: 次の画像 / 前の画像。
 - **s**: スライドショー開始・停止。
 - **e**: 編集 / ターミナルを開く。
+- **i**: 現在の Preview 対象のファイル情報を表示。
 - **h / ?**: ガイド表示。
 - **Tab / Esc**: エクスプローラーへ戻る。
 - **Previewペインのダブルクリック** (`double_click_to_edit = true`): テキスト/通常ファイルをEditへ（画像表示中は無効）。Filesフォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動。
@@ -145,12 +147,20 @@ dd4x --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 - **Esc**: Details → 一覧 → Explorer の順に戻る。
 - **Ctrl-C**: タスク画面では選択中タスク、それ以外では最新の実行中タスクをキャンセル。
 - タスク追加・進捗・完了に追従し、選択中タスクはTask IDで保持されます。
+- 失敗したタスクはStatusBarにエラー通知され、Task Detailsに終了コードと端末出力末尾が表示されます。
+- 対話タスクは一覧に `[TTY]` と表示され、選択して Enter で Terminal へ再アタッチできます。`sudo` 等のパスワードプロンプトは Terminal 上で直接入力します。
 
 #### マウス操作
 - **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasksでは開く/位置へジャンプ）。
-- **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定Action）。
+- **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定Action）。
 - **ホイール**: 一覧は1ノッチ1行、Preview/Detailsはスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません。
 - **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックでGuide表示 / 再取得。
+
+### ファイル情報ポップアップ
+- Explorer / Search Results / Duplicates / Preview で `i`、または右クリックメニューの `Info` で表示します。
+- サイズ（bytes + IEC 単位）、パーミッション（`-rw-r--r-- (0644)`）、owner/group（名前 + uid/gid）、リンク数、inode/blocks、modified/accessed/changed、symlink target、取得済みハッシュを表示します。
+- バックエンドにより取得できない項目は省略されます（例: OneDrive は POSIX 権限/owner なし、SSH は SFTP attrs から取得できる範囲 + owner/group 名は best-effort）。
+- `Up/Down` / `PageUp/PageDown` / `Home/End` / ホイールでスクロール、`R` で再取得、`Esc` / `q` / `i` で閉じます。
 
 ## 設定
 
@@ -262,6 +272,26 @@ deduplicate = true
 | `tasks.max_terminals` | `4` | ターミナル/エディタ/アクションの同時実行数上限 |
 | `tasks.history_limit` | `100` | 完了タスク履歴の保持件数 |
 | `tasks.deduplicate` | `true` | 同じ検索・重複探索の実行中タスクの重複起動を抑止 |
+
+### Action の対話実行・特権昇格
+
+`[[actions]]` に以下のフィールドを追加できます。
+
+```toml
+[[actions]]
+name = "Deploy"
+command = "systemctl restart myapp"
+confirm = true
+bulk = false
+elevation = "optional"   # none (既定) | sudo | optional
+interactive = true       # 複数コマンドでも PTY で対話実行
+```
+
+- `elevation = "optional"`: 実行のたびに ActionForm の `Run with sudo` トグル（既定OFF）で通常実行/`sudo`実行を選択します。
+- `elevation = "sudo"`: 常に `sudo -- sh -c '<command>'` で実行します（ローカル/SSH共通）。
+- パスワードは dd4x に保存せず、`sudo` の通常の端末プロンプトを Terminal ペインで入力します。`sudo` の認証キャッシュは OS/リモート側の sudoers 設定に従います。
+- `interactive = true`（または sudo 選択時）の複数コマンドは、1つの PTY で順次実行し、途中失敗で停止します。通常の BulkAction は非対話で stdout/stderr を捕捉します。
+- 端末終了時は raw mode / alternate screen / マウスモードを復元し、終了時の未読キー入力は破棄します。SIGKILL 等の捕捉不能な終了時のみ `reset` が必要です。
 
 ## 開発
 

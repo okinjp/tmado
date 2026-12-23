@@ -187,6 +187,12 @@ impl Component for PreviewComponent {
                         app.toggle_guide_overlay();
                         return Ok(Message::Consume);
                     }
+                    KeyCode::Char('i') => {
+                        if let Some(path) = app.current_preview_path() {
+                            app.open_file_info_for_path(path);
+                        }
+                        return Ok(Message::Consume);
+                    }
                     KeyCode::Char('e') => {
                         if let Some(path) = app.current_preview_path() {
                             if let Err(e) = app.open_in_editor_for_path(&path) {

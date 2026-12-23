@@ -193,6 +193,13 @@ impl Component for ExplorerComponent {
                     }
                     
                     KeyCode::Char('h') | KeyCode::Char('?') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
+                    KeyCode::Char('i') => {
+                        let selected = app.table_state.selected().unwrap_or(0);
+                        if let Some(entry) = app.entries.get(selected).cloned() {
+                            app.open_file_info_for_path(entry.path);
+                        }
+                        return Ok(Message::Consume);
+                    }
                     
                     KeyCode::Char('n') => { app.set_sort(SortBy::Name); return Ok(Message::Consume); }
                     KeyCode::Char('z') => { app.set_sort(SortBy::Size); return Ok(Message::Consume); }
