@@ -375,27 +375,384 @@ struct TerminalInfo {
   - 最小サイズ未満では列を詰める/ステータスを省略するなどのフォールバックを定義する。
 
 ### 優先度 中
+詳細は次節「10. 優先度中項目の詳細設計」で定義する。
+
 - **マウス操作の一貫性向上**
-  - ActionMenuやGuideのスクロールバー/現在位置表示。
-  - 一覧のクリック列（ExplorerのName/Size/Modifiedヘッダー）でソート切替。
-  - Duplicatesのチェックボックス列クリックでマーク切替を明確化。
+  - ActionMenu / Guide のスクロール位置表示とウィンドウ計算の共通化
+  - Explorerヘッダークリックによるソート切替・方向表示
+  - Duplicatesチェックボックス列クリックによるマーク切替
 - **通知/ステータスの整理**
-  - エラーだけでなくタスク完了・キャンセル等の通知を区別し、トースト/バナーとして
-    自動消去またはEsc消去のルールを統一する。
-- **ヘルプの検索性・導線**
-  - 起動時のGuideに「マウス操作」「端末情報」「バージョン」のタブを設け、
-    最後に開いていたセクションを記憶する。
-  - ステータスバーの `[h] Guide` をクリック可能にする。
+  - 通知レベル・自動消去/手動消去・優先順位の統一
+- **ヘルプの導線**
+  - ステータスバーの `[h] Guide` をクリック可能にする
 - **キーボード/マウス操作の対応表をテストで維持**
-  - 画面ごとの操作一覧（キー・マウス・結果）をテストケース表として管理し、
-    新機能追加時に未対応操作を検出する。
+  - 本番と同じ入力ルーターを使う操作マトリクステスト
 
 ### 優先度 低（将来）
 - Terminalペインのリサイズ境界をマウスドラッグで変更可能にする。
 - 画像プレビューのダブルクリックでFit/Actual切替、ドラッグでパン。
 - 設定でマウスホイールのスクロール量・ダブルクリック間隔を調整可能にする。
 
-## 10. 未決事項
+## 10. 優先度中項目の詳細設計
+
+### 10.1 スクロールウィンドウと位置表示（ActionMenu / Guide）
+
+#### 共通モデル
+
+リスト・メニュー・Guideでスクロール計算を共通化する。
+
+```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScrollWindow {
+    offset: usize,
+    visible: usize,
+    total: usize,
+}
+
+fn scroll_window_for_selection(
+    selected: usize,
+    current_offset: usize,
+    total: usize,
+    viewport: usize,
+) -> ScrollWindow;
+```
+
+- `selected` が常に `[offset, offset + visible)` に入るよう offset を調整する。
+- `offset` は `total.saturating_sub(visible)` でクランプ。
+- 空リスト/`viewport == 0` は `offset=0, visible=0`。
+- ページ移動量は `visible.saturating_sub(1).max(1)`。
+
+#### 位置表示
+
+- タイトルに現在範囲と総数を表示する。
+  - ActionMenu: ` Actions (4-10/18) `
+  - Guide: ` Guide [Keys 1/2] (lines 6-20/35) `
+- コンテンツ領域右端に1セル幅のスクロールバーを描画する（オーバーフロー時のみ）。
+  - 上端に `▲`、下端に `▼`、トラックに `│`、サムに `█`。
+  - サム高さ = `max(1, viewport * viewport / total)`
+  - サム位置 = `offset * (viewport - thumb_height) / max(1, max_offset)`
+  - 内側コンテンツ幅から1列を予約し、狭い場合はバーを省略してタイトルの数値のみ残す。
+- 表示計算は `ScrollWindow` から行い、クリック行計算と描画で同じ値を使う。
+
+#### ActionMenu
+
+- 最大高さは端末高さからクランプ（`min(actions.len(), 12)` 件 + 枠2行）。
+- ホイール上/下: 選択を1件上下（クランプ、末尾で止まる）。
+  PageUp/PageDownはビューポート分。
+- クリック: `Window.offset` を加味して項目indexを算出。
+- スクロールで選択が変わっても `action_menu_state` の選択と表示を同期する。
+- 外側クリックは消費して何もしない（第3章の決定通り）。
+
+#### Guide
+
+- セクションごとに `ScrollState { offset_lines: usize, max_lines: usize }` を保持する。
+- 折り返し後の総行数は現在幅の `Paragraph::line_count(inner_width)` 相当で求める。
+  幅変更時は再計算し、offsetをクランプする。
+- スクロール操作:
+  - ホイール: 3行
+  - Up/Down: 1行
+  - PageUp/PageDown / Space / BackSpace: 1ページ（`viewport - 1` 行）
+- セクション切り替え時は対象セクションのoffsetを維持（初回は0）。
+  Guideを閉じて再度開いた場合は、最後に選択していたセクションを保持する
+  （アプリ起動中のみ。再起動時は `Keys` から開始）。
+- タブはヘッダー行に描画し、各タブの `Rect` を保存してクリック切り替え可能にする。
+  `Tab` / `Shift-Tab` / `Left` / `Right` でも切り替える。
+
+#### テスト
+
+- `scroll_window_for_selection`: 先頭/中央/末尾/空/0高さ/選択移動時のoffset。
+- スクロールバー計算: オーバーフローなし、サム1セル最小、末尾で下端一致。
+- ActionMenu: 12件超でホイール/PageUp/Down/クリックのindexが一致し、
+  外側クリックで選択・開閉状態が変わらない。
+- Guide: 長文を小さい領域で描画し、ホイール/ページ移動/セクション切替/再オープン時の
+  offsetとタイトル表示を検証する。
+
+### 10.2 Explorerヘッダークリックによるソート
+
+#### ソート状態
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+pub struct SortState {
+    pub by: SortBy,
+    pub direction: SortDirection,
+}
+```
+
+- 列ごとの初期方向:
+  - Name: `Ascending`
+  - Size: `Descending`
+  - Date: `Descending`
+- キーボード `n` / `z` / `D` は対応する列を選び、その列が既に選択中なら方向を
+  トグルする（ヘッダークリックと同じ規則にする）。
+- 比較時のタイブレークは名前（同値ならパス）で常に昇順にし、ソート結果を安定させる。
+- `..` / `.` の特殊エントリは従来通りソート対象外。
+
+#### 描画とヒット領域
+
+- ヘッダーの各列ラベルに方向マーカーを付ける:
+  - `Name ▲` / `Name ▼` / `Size ▲` / `Size ▼` / `Modified ▲` / `Modified ▼`
+  - アクティブ列はボールド、非アクティブは通常。
+- Tableの列制約（55% / 15% / 30%）と同じ `Layout::horizontal` でヘッダー行を分割し、
+  各列の `Rect` を `UiLayout.explorer_header_columns: [Rect; 3]` に保存する。
+  - 枠線内側の先頭行（`area.y + 1`）がヘッダー。
+  - 描画とヒットテストの両方で同じ分割結果を使う。
+- クリック動作（左ボタンのみ）:
+  - 非アクティブ列: `sort_by` をその列、方向を初期方向に設定
+  - アクティブ列: 方向を反転
+  - ソート後は `sort_entries()` とキャッシュ無効化（`explorer_revision`）のみ行い、
+    **バックエンドの再一覧取得は行わない**。
+  - 選択中パスを保持し、可能なら再ソート後も同じファイルを選択する。
+  - ソートで選択位置が変わってもPreviewの再読込は不要（同じファイルなら）。
+- 右クリック/ホイール/ヘッダー外クリックは通常のExplorer処理へ（行選択など）。
+
+#### テスト
+
+- 各列クリックで `SortState` が期待通りになり、一覧順序が変わる。
+- 同じ列を再クリックすると昇順/降順が反転し、マーカーが一致する。
+- 再ソート後も選択中ファイルが保持される。
+- ヘッダークリックで行選択・ディレクトリ移動が発生しない。
+- 狭い幅でも列Rectが枠内に収まり、描画列とクリック列が一致する。
+
+### 10.3 Duplicatesのチェックボックス列クリック
+
+#### レイアウトと行構造
+
+- Duplicates画面の矩形を `UiLayout` に保存:
+  - `duplicate_groups: Rect`
+  - `duplicate_paths: Rect`
+  - `duplicate_preview: Option<Rect>`
+- Pathsリストの各行は先頭4セルをマーク列とする:
+  - 未マーク: `[ ] `
+  - マーク済み: `[x] `
+  - マーク列の幅は `MARK_COLUMN_WIDTH = 4` 定数。
+- 行の当たり判定は共通 `list_row_at(paths_area, &path_list_state, paths_len, has_header=false, y)` で行う。
+- マーク列Rectは `x = paths_area.x + 1`（枠線内側）、幅4セル、
+  y = 行の描画位置。行Rectから `x < row.x + 4` で判定する。
+
+#### クリック動作
+
+| クリック位置 | 動作 |
+|---|---|
+| Groups行 | そのグループを選択、Paths先頭へリセット、Preview更新、フォーカスをGroupsへ |
+| Paths行のマーク列 | その行を選択しフォーカスをPathsへ。`marked_paths` の該当パスをトグル。Preview更新 |
+| Paths行のそれ以外 | その行を選択しフォーカスをPathsへ。マークは変更しない。Preview更新 |
+| Preview領域 | Previewフォーカス |
+| リスト/Preview外 | 消費して何もしない |
+
+- ホイールはポインタ位置に応じてGroups/Pathsの選択移動（+Preview更新）またはPreviewスクロール。
+- チェックボックスのトグル後は同じ行を選択状態に保ち、即座に再描画する。
+- マーク切替はキーボード `Space` と同じ `App::toggle_mark` 経路を通す。
+
+#### テスト
+
+- Groups行クリックでグループ・Paths選択・Previewが更新される。
+- Pathsのマーク列クリックで該当行だけがトグルし、選択とPreviewが追随する。
+- Pathsのテキスト部分クリックではマークが変わらない。
+- スクロール後の行でも、マーク列を含めて正しい行を選択/トグルする。
+- Previewクリックでフォーカス移動し、背後のExplorer選択が変わらない。
+
+### 10.4 通知/バナー管理
+
+#### データモデル
+
+`error_message: Option<String>` を置き換え、通知をレベル別に扱う。
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotificationLevel {
+    Info = 0,
+    Success = 1,
+    Warning = 2,
+    Error = 3,
+}
+
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub id: u64,
+    pub level: NotificationLevel,
+    pub message: String,
+    pub expires_at: Option<Instant>,
+    pub dismissible: bool,
+}
+
+pub struct NotificationCenter {
+    active: Option<Notification>,
+    next_id: u64,
+}
+
+impl App {
+    pub fn notify(&mut self, level: NotificationLevel, message: impl Into<String>);
+    pub fn notify_with_ttl(
+        &mut self,
+        level: NotificationLevel,
+        message: impl Into<String>,
+        ttl: Option<Duration>,
+    );
+    pub fn dismiss_notifications(&mut self);
+}
+```
+
+#### 自動消去ルール
+
+| レベル | 既定TTL | 手動消去 | 用途例 |
+|---|---:|---|---|
+| `Error` | なし（永続） | Esc / Ctrl+] | タスク失敗、ファイル削除失敗、起動エラー |
+| `Warning` | 6秒 | Esc / Ctrl+] | 一部失敗、注意を要する状態 |
+| `Success` | 4秒 | Esc / Ctrl+] | ファイル削除成功、アクション完了 |
+| `Info` | 4秒 | Esc / Ctrl+] | タスクキャンセル、キャンセル受付 |
+
+- `NotificationLevel` の優先順位:
+  - `Error` は常に現在の通知を置き換える（最新のエラーを優先）
+  - `Warning` は `Error` 以外を置き換える
+  - `Success` / `Info` は `Error` / `Warning` 表示中は置き換えず破棄（ログのみ）
+  - 同レベルは新しい通知で置き換える
+- 自動消去は `Instant` の期限で管理し、固定Tickを追加しない:
+  - `App::next_tick_delay()` が最近の `expires_at` までの残り時間を返す
+  - `Tick` 処理で期限切れを確認し、通知が変わったら再描画
+- Terminalフォーカス中:
+  - Escは子プロセスへ送るため通知を消さない
+  - ステータスバーの案内は `(Esc to clear)` ではなく `(Ctrl+] to clear)` または無表示にする
+  - `Ctrl+]` のグローバル復旧で通知もクリアする
+
+#### 既存メッセージの移行
+
+- 成功/失敗/情報を分類して移行する:
+  - `Deleted N file(s)` → `Success`
+  - 一部削除失敗 → `Error`（永続）
+  - `Task '...' cancelled` / `Cancelling task '...'` → `Info`
+  - `Task already running` / `Task is still running` / `Terminal is no longer running` → `Error`
+  - バックグラウンドタスクの `TaskUpdate::Failed` → `Error`
+  - タスク完了は原則バナーを出さない（Tasks画面で確認）が、必要なら `Success` TTL付き。
+- 既存の `error_message` 参照は `NotificationCenter` の現在通知へ置換し、
+  テスト用に `current_notification()` ヘルパーを設ける。
+
+#### ステータスバー表示
+
+- 通知表示時:
+  - ` Error: <msg> (Esc to clear) ` 赤背景・白文字
+  - ` Warning: <msg> ... ` 黄色系
+  - ` OK: <msg> ` 緑系
+  - ` Info: <msg> ` 青/シアン系
+  - 色だけでなくラベル文字列でレベルを判別可能にする。
+- 実行中タスク表示・通常ステータス表示は通知がない時のみ従来通り。
+
+#### テスト
+
+- レベル優先順位と置換/破棄規則。
+- TTL経過による自動消去と `next_tick_delay()` の期限計算（期限なしならNone）。
+- Escで消去、Terminalフォーカス中はEscで消えず子へ転送、Ctrl+]で消去。
+- ステータスバーのラベル/色/ヒント表示（Terminal時含む）。
+- 既存のタスクキャンセル・削除・エラー系テストの期待値更新。
+
+### 10.5 ステータスバーの `[h] Guide` クリック
+
+#### 実装
+
+- ステータスバーの右側ヒントを固定文字列から構造化する:
+
+```rust
+struct StatusHint {
+    key: &'static str,
+    label: &'static str,
+    action: StatusHintAction,
+}
+
+enum StatusHintAction {
+    OpenGuide,
+    // 将来: CancelTask, ToggleSlideshow, Detach 等
+}
+```
+
+- `[h] Guide` は全ビュー/フォーカスで常に右端に表示する
+  （Tasksビュー等で現在欠けているヒントにも追加）。
+- 描画時に `UiLayout.status_guide_rect` を計算して保存する:
+  - `guide_width = "[h] Guide ".chars().count()`（ASCIIなので文字数=表示幅）
+  - 右端から `guide_width` を確保し、そのRectをクリック領域とする。
+  - 他のヒントが幅に収まらない場合は左側から省略し、Guideヒントは常に残す。
+- マウス動作:
+  - StatusBar領域内の左クリックが `status_guide_rect` 内なら Guideを開く。
+    （既に開いている場合は何もしない）
+  - それ以外のStatusBarクリックは消費して何もしない（背後の画面へ渡さない）。
+  - モーダル表示中は排他レイヤーが優先されるため、StatusBarへは届かない。
+- キーボード `h` / `?` と同一の `App::toggle_guide_overlay` / open処理を使う。
+- 開く際のセクションは、前回最後に表示していたセクションを保持する
+  （未表示なら `Keys`）。
+
+#### テスト
+
+- 各フォーカス/ビューで `[h] Guide` が描画され、クリックでGuideが開く。
+- 極端に狭い幅でもGuideヒントのRectと描画位置が一致する。
+- StatusBarの他領域クリックで状態が変化しない。
+- Popup/モーダル表示中のStatusBarクリックはモーダルに消費され、Guideは開かない。
+
+### 10.6 キーボード/マウス操作マトリクステスト
+
+#### 目的
+
+画面・ポップアップごとの「キー操作」と「マウス操作」の対応表をテストで維持し、
+新機能追加時に操作の抜けやクリック突き抜けを検出する。
+
+#### 構造
+
+- `run_app` 内の入力ルーティングをテスト可能な `InputRouter` / `route_input_event`
+  へ抽出し、本番とテストで同じ経路を使う。
+- テスト用の共通ハーネス `UiTestHarness` を用意する:
+  - 一時ディレクトリの `App`
+  - `TestBackend` 端末で描画し、`UiLayout` を確定させる
+  - `click_rect_center(rect)` / `click(row, col)` / `scroll(row, col, Up/Down)` /
+    `key_event(code, modifiers)` を生成
+  - 描画後の `UiLayout` からクリック座標を取得し、テストにハードコード座標を書かない
+
+- テスト表のケース型:
+
+```rust
+struct MatrixCase {
+    context: &'static str,
+    action: &'static str,
+    keys: Vec<KeyEvent>,
+    mouse: Option<MouseGesture>,
+    verify: fn(&UiTestHarness) -> bool,
+}
+```
+
+- カバレッジ確認:
+  - `InputLayer` の全バリアントがテスト表に登場すること。
+  - 主要なコンテキスト（QuitConfirm / Guide / ActionMenu / ActionForm / InputBox /
+    Explorer / Preview / Search / Tasks / Duplicates / Terminal）ごとに、
+    キー操作とマウス操作を最低1ケースずつ持つこと。
+  - キーとマウスで同じ意味の操作（選択移動、実行、キャンセル、ソート、マーク等）は
+    同じ最終状態になることを検証する。
+
+#### 必須ケース例
+
+- QuitConfirm: `y`/Yesクリックで終了、`n`/Esc/Noクリックで維持、外側クリック無反応
+- Guide: `h`/Esc/qで閉じる、Tab/矢印/タブクリックで切替、ホイール/キーでスクロール、
+  外側クリック無反応
+- ActionMenu: 矢印/ホイール/項目クリック、Enter/クリック実行、Esc/qで閉じる、
+  外側クリック無反応＋背後選択不変
+- ActionForm: Tab/クリックでフィールド移動、Run/Cancel、Esc
+- InputBox: 文字入力/Enter/Esc、外側クリック無反応
+- Explorer: 矢印/クリック選択、Enter/ダブルクリックで開く、右クリックメニュー、
+  ヘッダークリックソート、ホイール
+- Preview: フォーカス、画像パン/テキストスクロール、Preview/Editタイトル
+- Search/Tasks: 行選択、Enter/ダブルクリック、キャンセル、詳細スクロール
+- Duplicates: Groups/Paths選択、チェックボックスクリック、Previewフォーカス
+- Terminal: キー転送、Esc単発/二度押し、Ctrl+]、マウス転送（有効/無効）、
+  SGR/Defaultエンコーディング
+
+#### 実行
+
+- 通常の `cargo test` で実行できる純粋な単体/UIテストとして実装する。
+- `feature/e2e-tests` には代表ケースのみPTY + SGRマウス入力で追加し、
+  実端末でのイベント変換を確認する。
+
+## 11. 未決事項
 
 - Preview/Editタイトルで長いファイル名を省略する方式（末尾/中央、何文字から省略か）。
 - Guideのセクション切り替えキーを `Tab` / `Left` / `Right` / 数字のどれに割り当てるか
@@ -404,3 +761,8 @@ struct TerminalInfo {
   （SGRが一般的だが、Default/Utf8も基本対応する方針）。
 - マウス移動イベント（Moved）を常時処理するか、子プロセスがAnyMotionを有効にした場合のみ
   有効化するか（後者を推奨）。
+- 通知の既定TTL（Error永続、Warning6秒、Success/Info4秒案）と、
+  Success/InfoをError表示中に破棄するかキューに積むか（本設計では破棄案）。
+- スクロールバーの見た目（枠内1列バー）と、ActionMenuの最大表示件数（12件案）。
+- Explorerソートでキーボード入力を「同じ列を再指定したらトグル」に変更してよいか
+  （既存のn/z/Dの挙動との互換性確認が必要）。
