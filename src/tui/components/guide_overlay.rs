@@ -10,7 +10,7 @@ use anyhow::Result;
 use ratatui_image::picker::ProtocolType;
 use crate::tui::app::{App, Focus, ViewMode, PreviewPaneMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{page_step, rect_contains, render_scroll_indicator, wrapped_line_count};
+use crate::tui::ui::{centered_rect_in, page_step, popup_bounds, rect_contains, render_scroll_indicator, wrapped_line_count};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuideSection {
@@ -209,6 +209,11 @@ impl GuideOverlayComponent {
 
 impl GuideOverlayComponent {
     #[cfg(test)]
+    pub fn last_area(&self) -> Option<Rect> {
+        self.last_area
+    }
+
+    #[cfg(test)]
     pub fn current_section(&self) -> GuideSection {
         self.section
     }
@@ -252,7 +257,10 @@ impl Component for GuideOverlayComponent {
             self.was_open = true;
         }
 
-        let area = crate::tui::utils::centered_rect(80, 80, f.area());
+        let bounds = popup_bounds(f.area());
+        let width = ((bounds.width as u32 * 80 / 100) as u16).max(1).min(bounds.width);
+        let height = ((bounds.height as u32 * 80 / 100) as u16).max(1).min(bounds.height);
+        let area = centered_rect_in(bounds, width, height);
         self.last_area = Some(area);
         f.render_widget(Clear, area);
         let block = Block::default()
@@ -266,12 +274,25 @@ impl Component for GuideOverlayComponent {
             return;
         }
 
-        // Tab row
+        // Tab row (compact labels on narrow screens)
+        let full_labels = ["[1 Files]", "[2 Preview/Edit]", "[3 Information]"];
+        let compact_labels = ["[1 F]", "[2 P/E]", "[3 i]"];
+        let tiny_labels = ["[1]", "[2]", "[3]"];
+        let line_width = |labels: &[&str; 3]| -> usize {
+            labels.iter().map(|l| l.chars().count()).sum::<usize>() + labels.len() - 1
+        };
+        let labels = if line_width(&full_labels) <= inner.width as usize {
+            full_labels
+        } else if line_width(&compact_labels) <= inner.width as usize {
+            compact_labels
+        } else {
+            tiny_labels
+        };
         let mut spans = Vec::new();
         let mut x = inner.x;
         self.tab_rects.clear();
         for (i, section) in GuideSection::ALL.iter().enumerate() {
-            let label = format!("[{} {}]", i + 1, section.label());
+            let label = labels[i].to_string();
             let width = label.chars().count() as u16;
             let rect = Rect::new(x, inner.y, width.min(inner.width.saturating_sub(x.saturating_sub(inner.x))), 1);
             self.tab_rects.push((*section, rect));

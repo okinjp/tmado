@@ -125,6 +125,9 @@ deduplicate = true   # 同一スキャンの実行中重複を抑止
   - Preview/Edit: タイトルは `Preview: <filename>` / `Edit: <filename>`。画像プロトコル名はGuideのInformationへ移動。画像表示中はダブルクリックと `e` によるEdit遷移を抑止する。
   - Guideは `Files` / `Preview/Edit` / `Information` の3セクション。`Tab`/矢印/数字/タブクリックで切替、Informationで画像プロトコルを一時切替（`p`/`Shift-p`/`Backspace`/チップクリック）。
   - ソートキー `n/z/D` は同一列再指定で方向トグル（フロントエンドソートのみ）。再取得は `R` または `[input] refresh_alt_key`（既定`F5`）。`r` は従来通り最後の検索結果ジャンプ。
+  - 一覧ホイールは1ノッチ1行（reverse_scroll対応、クランプ時はプレビュー再読込なし）。StatusBarの `[R/F5] Refresh` はクリックでも再取得可能。
+  - Explorer右クリックメニューは File（Open/Edit/Preview/Mark）/ Tools（Refresh/Search/Duplicate/GoTo/Tasks）/ Actions（設定action）をセクション表示し、ショートカットを併記する。画像表示中のEditは無効。
+  - 狭い画面でもポップアップは全画面化せず、`popup_bounds` 内へのクランプ、内部スクロール、ショートカット列省略、Guideタブ短縮、Quitボタン縦配置で適応する。
 
 ## TUI・プレビュー
 

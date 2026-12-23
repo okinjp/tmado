@@ -186,17 +186,8 @@ impl Component for ExplorerComponent {
                         return Ok(Message::Consume);
                     }
                     KeyCode::Right | KeyCode::Enter => {
-                        let selected = app.table_state.selected().unwrap_or(0);
-                        if let Some(entry) = app.entries.get(selected).cloned() {
-                            if entry.is_dir {
-                                app.current_dir = entry.path;
-                                if let Err(e) = app.refresh().await { return Ok(Message::Error(e.to_string())); }
-                            } else if app.is_archive_file(&entry.path) {
-                                // For archives, Enter moves focus to preview to scroll the file list
-                                app.focus = Focus::Preview;
-                            } else {
-                                if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); }
-                            }
+                        if let Err(e) = app.activate_selected_entry().await {
+                            return Ok(Message::Error(e.to_string()));
                         }
                         return Ok(Message::Consume);
                     }

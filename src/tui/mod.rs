@@ -24,7 +24,7 @@ pub use app::{App, Focus, ViewMode, InputMode};
 use components::{Component, Message};
 use components::explorer::ExplorerComponent;
 use components::preview::PreviewComponent;
-use components::status_bar::StatusBarComponent;
+use components::status_bar::{StatusBarAction, StatusBarComponent};
 use components::action_menu::ActionMenuComponent;
 use components::guide_overlay::GuideOverlayComponent;
 use components::input_box::InputBoxComponent;
@@ -240,8 +240,22 @@ async fn run_app(path: PathBuf, skip_confirm: bool, config_path: Option<PathBuf>
 
                     // Mouse routing is pointer/view based, not focus based.
                     if let Event::Mouse(mouse) = &event {
-                        if StatusBarComponent::handle_mouse(&mut app, mouse) {
-                            continue;
+                        match StatusBarComponent::handle_mouse(&app, mouse) {
+                            StatusBarAction::OpenGuide => {
+                                app.show_guide_overlay = true;
+                                continue;
+                            }
+                            StatusBarAction::Refresh => {
+                                if let Err(error) = app.refresh_current_view().await {
+                                    app.notify(
+                                        crate::tui::notifications::NotificationLevel::Error,
+                                        format!("Refresh failed: {}", error),
+                                    );
+                                }
+                                continue;
+                            }
+                            StatusBarAction::Consume => continue,
+                            StatusBarAction::None => {}
                         }
                         let msg = match app.view_mode {
                             ViewMode::Explorer => {
@@ -2592,21 +2606,32 @@ mod tests {
             bar.draw(f, Rect::new(0, 19, 100, 1), &mut app);
         })?;
         let guide_rect = app.ui_layout.status_guide_rect.expect("guide hint rect");
+        let refresh_rect = app.ui_layout.status_refresh_rect.expect("refresh hint rect");
         app.show_guide_overlay = false;
-        assert!(StatusBarComponent::handle_mouse(
-            &mut app,
-            &mouse_left_down(
-                guide_rect.x + guide_rect.width / 2,
-                guide_rect.y,
-            )
-        ));
-        assert!(app.show_guide_overlay);
-        app.show_guide_overlay = false;
-        assert!(StatusBarComponent::handle_mouse(
-            &mut app,
-            &mouse_left_down(10, 19)
-        ));
-        assert!(!app.show_guide_overlay);
+        assert_eq!(
+            StatusBarComponent::handle_mouse(
+                &app,
+                &mouse_left_down(
+                    guide_rect.x + guide_rect.width / 2,
+                    guide_rect.y,
+                )
+            ),
+            StatusBarAction::OpenGuide
+        );
+        assert_eq!(
+            StatusBarComponent::handle_mouse(
+                &app,
+                &mouse_left_down(
+                    refresh_rect.x + refresh_rect.width / 2,
+                    refresh_rect.y,
+                )
+            ),
+            StatusBarAction::Refresh
+        );
+        assert_eq!(
+            StatusBarComponent::handle_mouse(&app, &mouse_left_down(10, 19)),
+            StatusBarAction::Consume
+        );
 
         app.notify(NotificationLevel::Error, "boom");
         terminal.draw(|f| {
@@ -2633,6 +2658,269 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("Ctrl+] to clear"));
+        assert!(app.ui_layout.status_refresh_rect.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_files_wheel_moves_one_row_and_skips_reload_at_bounds() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("f{}.txt", i)), b"x")?;
+        }
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.explorer_area = Rect::new(0, 0, 40, 20);
+        app.preview_area = Rect::new(40, 0, 60, 20);
+        app.ui_layout.list = app.explorer_area;
+        app.ui_layout.preview = Some(app.preview_area);
+        app.table_state.select(Some(2));
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        };
+        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown)).await?;
+        assert_eq!(app.table_state.selected(), Some(3));
+        let request_before = app.preview_request_id;
+        app.table_state.select(Some(app.entries.len() - 1));
+        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown)).await?;
+        assert_eq!(app.table_state.selected(), Some(app.entries.len() - 1));
+        assert_eq!(app.preview_request_id, request_before);
+
+        app.config.reverse_scroll = true;
+        app.table_state.select(Some(2));
+        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown)).await?;
+        assert_eq!(app.table_state.selected(), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_context_menu_items_and_actions() -> Result<()> {
+        use crate::tui::components::action_menu::{ActionMenuComponent, ContextMenuAction};
+        use crate::tui::components::Component;
+        use crossterm::event::Event;
+        use ratatui::backend::TestBackend;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        let file_path = dir.path().join("note.txt");
+        std::fs::write(&file_path, "data")?;
+        let image_path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(&image_path)?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file_path);
+        app.refresh().await?;
+
+        app.action_menu_open = true;
+        app.action_menu_state.select(Some(0));
+        app.menu_position = Some((0, 0));
+        let mut menu = ActionMenuComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let items = menu.items().to_vec();
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Open"));
+        assert!(labels.contains(&"Edit"));
+        assert!(labels.contains(&"Refresh"));
+        assert!(labels.contains(&"Keyword Search"));
+        assert!(labels.contains(&"Duplicate Search"));
+        assert!(labels.contains(&"Go to Path"));
+        assert!(labels.contains(&"Task History"));
+        assert!(items.iter().any(|i| i.action == ContextMenuAction::Refresh
+            && i.shortcut.as_deref().unwrap_or("").starts_with("R /")));
+        let edit = items.iter().find(|i| i.action == ContextMenuAction::Edit).unwrap();
+        assert!(edit.enabled);
+
+        // ToggleMark action from menu.
+        let mark_index = items
+            .iter()
+            .filter(|i| i.enabled)
+            .position(|i| i.action == ContextMenuAction::ToggleMark)
+            .unwrap();
+        app.action_menu_state.select(Some(mark_index));
+        menu.handle_event(
+            &Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )),
+            &mut app,
+        )
+        .await?;
+        assert!(app.selected_paths.contains(&file_path));
+        assert!(!app.action_menu_open);
+
+        // Refresh action picks up a newly created file.
+        let new_file = dir.path().join("new.txt");
+        std::fs::write(&new_file, "new")?;
+        app.action_menu_open = true;
+        app.menu_position = Some((0, 0));
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let items = menu.items().to_vec();
+        let refresh_index = items
+            .iter()
+            .filter(|i| i.enabled)
+            .position(|i| i.action == ContextMenuAction::Refresh)
+            .unwrap();
+        app.action_menu_state.select(Some(refresh_index));
+        menu.handle_event(
+            &Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )),
+            &mut app,
+        )
+        .await?;
+        assert!(app.entries.iter().any(|e| e.path == new_file));
+
+        // Keyword search action enters Search input mode.
+        app.action_menu_open = true;
+        app.menu_position = Some((0, 0));
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let items = menu.items().to_vec();
+        let search_index = items
+            .iter()
+            .filter(|i| i.enabled)
+            .position(|i| i.action == ContextMenuAction::KeywordSearch)
+            .unwrap();
+        app.action_menu_state.select(Some(search_index));
+        menu.handle_event(
+            &Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.input_mode, InputMode::Search);
+        app.input_mode = InputMode::Normal;
+
+        // Edit is disabled while an image preview is displayed.
+        select_path(&mut app, &image_path);
+        app.refresh().await?;
+        app.apply_preview_data(
+            image_path.clone(),
+            crate::tui::events::PreviewData::Image(image::open(&image_path)?),
+        );
+        app.action_menu_open = true;
+        app.menu_position = Some((0, 0));
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let edit = menu
+            .items()
+            .iter()
+            .find(|i| i.action == ContextMenuAction::Edit)
+            .unwrap();
+        assert!(!edit.enabled);
+        assert!(edit
+            .disabled_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("image"));
+        app.action_menu_open = false;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_narrow_screen_popups_stay_windowed_and_clamped() -> Result<()> {
+        use crate::tui::components::action_form::ActionFormComponent;
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::guide_overlay::GuideOverlayComponent;
+        use crate::tui::components::input_box::InputBoxComponent;
+        use crate::tui::components::quit_confirm::QuitConfirmComponent;
+        use crate::tui::components::Component;
+        use crate::tui::ui::{popup_bounds, rect_contains};
+        use crate::core::config::ActionConfig;
+        use ratatui::backend::TestBackend;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("note.txt"), "data")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+
+        for (w, h) in [(40u16, 12u16), (20u16, 5u16)] {
+            let frame = Rect::new(0, 0, w, h);
+            let bounds = popup_bounds(frame);
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(w, h))?;
+
+            app.menu_position = Some((w.saturating_sub(1), h.saturating_sub(1)));
+            app.action_menu_open = true;
+            let mut menu = ActionMenuComponent::new();
+            terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+            let area = menu.last_area().expect("menu area");
+            assert!(rect_contains(bounds, area.x, area.y));
+            assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
+            assert!(area.bottom() <= h.saturating_sub(1) + 1 || h == 1);
+            app.action_menu_open = false;
+
+            app.waiting_to_quit = true;
+            let mut quit = QuitConfirmComponent::new();
+            terminal.draw(|f| quit.draw(f, f.area(), &mut app))?;
+            if let Some(area) = quit.area() {
+                assert!(rect_contains(bounds, area.x, area.y));
+                assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
+            }
+            app.waiting_to_quit = false;
+
+            app.input_mode = InputMode::Search;
+            app.input_value = "abcdefghijklmnopqrstuvwxyz0123456789".to_string();
+            let mut input = InputBoxComponent::new();
+            terminal.draw(|f| input.draw(f, f.area(), &mut app))?;
+            let area = input.last_area().expect("input area");
+            assert!(rect_contains(bounds, area.x, area.y));
+            assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
+            app.input_mode = InputMode::Normal;
+
+            app.show_guide_overlay = true;
+            let mut guide = GuideOverlayComponent::new();
+            terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+            let area = guide.last_area().expect("guide area");
+            assert!(rect_contains(bounds, area.x, area.y));
+            assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
+            app.show_guide_overlay = false;
+            let _ = terminal.draw(|f| guide.draw(f, f.area(), &mut app));
+        }
+
+        // Guide tabs compact on a narrow terminal.
+        app.show_guide_overlay = true;
+        let mut guide = GuideOverlayComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 12))?;
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("[1 F]"));
+        app.show_guide_overlay = false;
+
+        // ActionForm with fields on a narrow/short terminal stays within bounds.
+        app.pending_action = Some(ActionConfig {
+            name: "Test".to_string(),
+            command: "echo {0} {1}".to_string(),
+            shortcut: None,
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+        });
+        app.action_placeholders = vec![(0, "first".to_string()), (1, "second".to_string())];
+        app.action_inputs = vec!["a".to_string(), "b".to_string()];
+        app.action_focus_idx = 1;
+        app.input_mode = InputMode::Action;
+        let mut form = ActionFormComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 12))?;
+        terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
+        let area = form.last_full_area().expect("form area");
+        let bounds = popup_bounds(Rect::new(0, 0, 40, 12));
+        assert!(rect_contains(bounds, area.x, area.y));
+        assert!(area.right() <= bounds.right() && area.bottom() <= bounds.bottom());
         Ok(())
     }
 

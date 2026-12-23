@@ -1,19 +1,57 @@
 use ratatui::{
     widgets::{Block, Borders, List, ListItem, Clear},
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Style, Modifier},
+    text::{Line, Span},
     Frame,
 };
 use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
-use crate::tui::app::App;
+use unicode_width::UnicodeWidthStr;
 use crate::core::ActionRunner;
+use crate::tui::app::{App, Focus, InputMode, ViewMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{page_step, rect_contains, render_scroll_indicator, scroll_window_for_selection, ScrollWindow};
+use crate::tui::ui::{
+    centered_rect_in, clamp_popup_rect, page_step, popup_bounds, rect_contains,
+    render_scroll_indicator, truncate_end_width, ScrollWindow,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    Open,
+    Edit,
+    FocusPreview,
+    ToggleMark,
+    Refresh,
+    KeywordSearch,
+    DuplicateSearch,
+    GoToPath,
+    TaskHistory,
+    ConfiguredAction(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub group: &'static str,
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+    pub disabled_reason: Option<String>,
+    pub action: ContextMenuAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuRow {
+    Header(&'static str),
+    Item(usize),
+}
 
 pub struct ActionMenuComponent {
     last_area: Option<Rect>,
     last_window: Option<ScrollWindow>,
+    last_rows: Vec<MenuRow>,
+    selectable_rows: Vec<usize>,
+    items: Vec<ContextMenuItem>,
 }
 
 impl ActionMenuComponent {
@@ -21,39 +59,279 @@ impl ActionMenuComponent {
         Self {
             last_area: None,
             last_window: None,
+            last_rows: Vec::new(),
+            selectable_rows: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn items(&self) -> &[ContextMenuItem] {
+        &self.items
+    }
+
+    #[cfg(test)]
+    pub fn last_area(&self) -> Option<Rect> {
+        self.last_area
+    }
+
+    pub fn build_items(app: &App) -> Vec<ContextMenuItem> {
+        let selected = app.table_state.selected().unwrap_or(0);
+        let entry = app.entries.get(selected);
+        let exists = entry.is_some();
+        let is_dir = entry.map(|e| e.is_dir).unwrap_or(true);
+        let path = entry.map(|e| e.path.clone());
+        let is_image = path.as_ref().map(|p| app.is_image_file(p)).unwrap_or(false);
+        let is_archive = path.as_ref().map(|p| app.is_archive_file(p)).unwrap_or(false);
+        let image_guard = app.is_image_preview_active();
+        let marked = path
+            .as_ref()
+            .map(|p| app.selected_paths.contains(p))
+            .unwrap_or(false);
+        let alt_label = app
+            .refresh_alt_key
+            .as_ref()
+            .map(|k| k.label())
+            .unwrap_or_default();
+        let refresh_shortcut = if alt_label.is_empty() {
+            "R".to_string()
+        } else {
+            format!("R / {}", alt_label)
+        };
+
+        let edit_enabled = exists && !is_dir && !is_archive && !image_guard && !is_image;
+        let edit_reason = if !exists {
+            Some("No selection".to_string())
+        } else if is_dir {
+            Some("Directory cannot be edited".to_string())
+        } else if is_archive {
+            Some("Archive preview cannot enter Edit".to_string())
+        } else if image_guard || is_image {
+            Some("Edit is disabled while viewing an image".to_string())
+        } else {
+            None
+        };
+
+        let mut items = vec![
+            ContextMenuItem {
+                group: "File",
+                label: "Open".to_string(),
+                shortcut: Some("Enter".to_string()),
+                enabled: exists,
+                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                action: ContextMenuAction::Open,
+            },
+            ContextMenuItem {
+                group: "File",
+                label: "Edit".to_string(),
+                shortcut: Some("e".to_string()),
+                enabled: edit_enabled,
+                disabled_reason: edit_reason,
+                action: ContextMenuAction::Edit,
+            },
+            ContextMenuItem {
+                group: "File",
+                label: "Preview".to_string(),
+                shortcut: Some("Tab".to_string()),
+                enabled: exists,
+                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                action: ContextMenuAction::FocusPreview,
+            },
+            ContextMenuItem {
+                group: "File",
+                label: if marked { "Unmark" } else { "Mark" }.to_string(),
+                shortcut: Some("Space".to_string()),
+                enabled: exists,
+                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                action: ContextMenuAction::ToggleMark,
+            },
+            ContextMenuItem {
+                group: "Tools",
+                label: "Refresh".to_string(),
+                shortcut: Some(refresh_shortcut),
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::Refresh,
+            },
+            ContextMenuItem {
+                group: "Tools",
+                label: "Keyword Search".to_string(),
+                shortcut: Some("s".to_string()),
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::KeywordSearch,
+            },
+            ContextMenuItem {
+                group: "Tools",
+                label: "Duplicate Search".to_string(),
+                shortcut: Some("d".to_string()),
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::DuplicateSearch,
+            },
+            ContextMenuItem {
+                group: "Tools",
+                label: "Go to Path".to_string(),
+                shortcut: Some("g".to_string()),
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::GoToPath,
+            },
+            ContextMenuItem {
+                group: "Tools",
+                label: "Task History".to_string(),
+                shortcut: Some("t".to_string()),
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::TaskHistory,
+            },
+        ];
+        for (idx, action) in app.config.actions.iter().enumerate() {
+            items.push(ContextMenuItem {
+                group: "Actions",
+                label: action.name.clone(),
+                shortcut: action.shortcut.map(|c| c.to_string()),
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::ConfiguredAction(idx),
+            });
+        }
+        items
+    }
+
+    fn sync_items(&mut self, app: &mut App) {
+        self.items = Self::build_items(app);
+        self.last_rows.clear();
+        self.selectable_rows.clear();
+        let mut current_group = "";
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.group != current_group {
+                current_group = item.group;
+                self.last_rows.push(MenuRow::Header(current_group));
+            }
+            let row_idx = self.last_rows.len();
+            self.last_rows.push(MenuRow::Item(idx));
+            if item.enabled {
+                self.selectable_rows.push(row_idx);
+            }
+        }
+        if self.selectable_rows.is_empty() {
+            app.action_menu_state.select(None);
+        } else {
+            let selected = app
+                .action_menu_state
+                .selected()
+                .unwrap_or(0)
+                .min(self.selectable_rows.len() - 1);
+            app.action_menu_state.select(Some(selected));
         }
     }
 
     fn move_selection(&mut self, app: &mut App, delta: i32) {
-        let total = app.config.actions.len();
-        if total == 0 {
+        if self.selectable_rows.is_empty() {
             return;
         }
+        let total = self.selectable_rows.len();
         let current = app.action_menu_state.selected().unwrap_or(0) as i32;
         let next = (current + delta).clamp(0, total as i32 - 1) as usize;
         app.action_menu_state.select(Some(next));
     }
 
+    fn selected_item(&self, app: &App) -> Option<ContextMenuItem> {
+        let selected = app.action_menu_state.selected()?;
+        let row_idx = *self.selectable_rows.get(selected)?;
+        let item_idx = match self.last_rows.get(row_idx) {
+            Some(MenuRow::Item(idx)) => *idx,
+            _ => return None,
+        };
+        self.items.get(item_idx).cloned()
+    }
+
+    async fn execute_configured_action(&mut self, app: &mut App, idx: usize) -> Message {
+        let Some(action) = app.config.actions.get(idx).cloned() else {
+            return Message::Consume;
+        };
+        let placeholders = ActionRunner::get_placeholders(&action.command);
+        if !action.confirm && placeholders.is_empty() {
+            if let Err(e) = app.execute_action_task(&action, &[]) {
+                return Message::Error(e.to_string());
+            }
+        } else {
+            app.pending_action = Some(action);
+            app.action_placeholders = placeholders;
+            app.action_inputs = vec!["".to_string(); app.action_placeholders.len()];
+            app.action_focus_idx = 0;
+            app.input_mode = InputMode::Action;
+        }
+        Message::Consume
+    }
+
     async fn execute_selected(&mut self, app: &mut App) -> Result<Message> {
-        let idx = app.action_menu_state.selected().unwrap_or(0);
-        let action = app.config.actions.get(idx).cloned();
+        self.sync_items(app);
+        let Some(item) = self.selected_item(app) else {
+            return Ok(Message::Consume);
+        };
+        if !item.enabled {
+            return Ok(Message::Consume);
+        }
         app.action_menu_open = false;
         app.menu_position = None;
-        if let Some(a) = action {
-            let placeholders = ActionRunner::get_placeholders(&a.command);
-            if !a.confirm && placeholders.is_empty() {
-                if let Err(e) = app.execute_action_task(&a, &[]) {
-                    return Ok(Message::Error(e.to_string()));
+        let msg = match item.action {
+            ContextMenuAction::Open => match app.activate_selected_entry().await {
+                Ok(()) => Message::Consume,
+                Err(e) => Message::Error(e.to_string()),
+            },
+            ContextMenuAction::Edit => match app.open_in_editor() {
+                Ok(()) => Message::Consume,
+                Err(e) => Message::Error(e.to_string()),
+            },
+            ContextMenuAction::FocusPreview => {
+                if app.focus == Focus::Explorer {
+                    app.toggle_focus();
+                } else {
+                    app.focus = Focus::Preview;
                 }
-            } else {
-                app.pending_action = Some(a);
-                app.action_placeholders = placeholders;
-                app.action_inputs = vec!["".to_string(); app.action_placeholders.len()];
-                app.action_focus_idx = 0;
-                app.input_mode = crate::tui::app::InputMode::Action;
+                Message::Consume
             }
-        }
-        Ok(Message::Consume)
+            ContextMenuAction::ToggleMark => {
+                app.toggle_mark();
+                let _ = app.update_preview().await;
+                Message::Consume
+            }
+            ContextMenuAction::Refresh => match app.refresh_current_view().await {
+                Ok(()) => Message::Consume,
+                Err(e) => Message::Error(e.to_string()),
+            },
+            ContextMenuAction::KeywordSearch => {
+                app.notify_clear();
+                app.input_mode = InputMode::Search;
+                app.input_value.clear();
+                Message::Consume
+            }
+            ContextMenuAction::DuplicateSearch => {
+                app.notify_clear();
+                match app.run_duplicate_search().await {
+                    Ok(()) => Message::Consume,
+                    Err(e) => Message::Error(format!("Search failed: {}", e)),
+                }
+            }
+            ContextMenuAction::GoToPath => {
+                app.input_mode = InputMode::Path;
+                app.input_value = app.current_dir.to_string_lossy().to_string();
+                app.completions.clear();
+                app.completion_index = None;
+                Message::Consume
+            }
+            ContextMenuAction::TaskHistory => {
+                app.view_mode = ViewMode::Tasks;
+                app.list_state.select(Some(0));
+                let _ = app.update_preview().await;
+                Message::Consume
+            }
+            ContextMenuAction::ConfiguredAction(idx) => {
+                self.execute_configured_action(app, idx).await
+            }
+        };
+        Ok(msg)
     }
 }
 
@@ -62,24 +340,52 @@ impl Component for ActionMenuComponent {
         if !app.action_menu_open {
             self.last_area = None;
             self.last_window = None;
+            self.last_rows.clear();
+            self.selectable_rows.clear();
+            self.items.clear();
             return;
         }
-
+        self.sync_items(app);
         let frame_area = f.area();
-        let item_count = app.config.actions.len();
-        let max_items = 12usize;
-        let max_height = frame_area.height.max(3);
-        let desired_items = item_count.min(max_items).min(max_height.saturating_sub(2) as usize);
-        let h = (desired_items as u16 + 2).min(max_height);
-        let w = 25u16.min(frame_area.width.max(1));
-        let menu_area = if let Some((x, y)) = app.menu_position {
-            let x = x.min(frame_area.width.saturating_sub(w));
-            let y = y.min(frame_area.height.saturating_sub(h));
-            Rect::new(x, y, w, h)
+        let bounds = popup_bounds(frame_area);
+        let content_width_available = bounds.width.saturating_sub(4).max(1) as usize;
+
+        let max_label_width = self
+            .items
+            .iter()
+            .map(|item| item.label.width())
+            .max()
+            .unwrap_or(1);
+        let max_shortcut_width = self
+            .items
+            .iter()
+            .filter_map(|item| item.shortcut.as_ref().map(|s| s.width()))
+            .max()
+            .unwrap_or(0);
+        let full_width = max_label_width + 2 + max_shortcut_width;
+        let show_shortcuts = full_width <= content_width_available;
+        let needed_content = if show_shortcuts {
+            full_width
         } else {
-            crate::tui::utils::centered_rect(30, 40, frame_area)
+            max_label_width
         };
+        let width = (needed_content + 4)
+            .min(bounds.width as usize)
+            .max(1) as u16;
+
+        let max_visible_rows = 12usize.min(bounds.height.saturating_sub(2).max(1) as usize);
+        let desired_rows = self.last_rows.len().min(max_visible_rows).max(1);
+        let height = (desired_rows as u16 + 2)
+            .min(bounds.height.max(1))
+            .max(1);
+        let preferred = if let Some((x, y)) = app.menu_position {
+            Rect::new(x, y, width, height)
+        } else {
+            centered_rect_in(bounds, width, height)
+        };
+        let menu_area = clamp_popup_rect(bounds, preferred);
         self.last_area = Some(menu_area);
+
         let inner = Rect::new(
             menu_area.x.saturating_add(1),
             menu_area.y.saturating_add(1),
@@ -88,41 +394,111 @@ impl Component for ActionMenuComponent {
         );
         let visible = inner.height as usize;
         let selected = app.action_menu_state.selected().unwrap_or(0);
-        let window = scroll_window_for_selection(
-            selected,
-            app.action_menu_state.offset(),
-            item_count,
-            visible,
-        );
+        let selected_row = self.selectable_rows.get(selected).copied().unwrap_or(0);
+        let total_rows = self.last_rows.len();
+        let window = if total_rows == 0 || visible == 0 {
+            ScrollWindow {
+                offset: 0,
+                visible: 0,
+                total: total_rows,
+            }
+        } else {
+            let mut offset = app.action_menu_state.offset().min(total_rows.saturating_sub(1));
+            if selected_row < offset {
+                offset = selected_row;
+            } else if selected_row >= offset.saturating_add(visible) {
+                offset = selected_row.saturating_add(1).saturating_sub(visible);
+            }
+            offset = offset.min(total_rows.saturating_sub(visible.min(total_rows)));
+            ScrollWindow {
+                offset,
+                visible: visible.min(total_rows),
+                total: total_rows,
+            }
+        };
         self.last_window = Some(window);
 
+        let content_width = inner.width as usize;
         let start = window.offset;
         let end = window.end();
-        let items: Vec<ListItem> = app
-            .config
-            .actions
+        let rows: Vec<ListItem> = self
+            .last_rows
             .iter()
             .skip(start)
             .take(end.saturating_sub(start))
-            .map(|a| {
-                let shortcut = a.shortcut.map(|c| format!("({}) ", c)).unwrap_or_default();
-                ListItem::new(format!("{}{}", shortcut, a.name))
+            .map(|row| match row {
+                MenuRow::Header(name) => ListItem::new(Line::from(vec![Span::styled(
+                    format!("─ {} ", name),
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+                )])),
+                MenuRow::Item(idx) => {
+                    let item = &self.items[*idx];
+                    let style = if item.enabled {
+                        Style::default()
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    };
+                    let label = if show_shortcuts {
+                        item.label.as_str()
+                    } else {
+                        // Labels are truncated at render time if needed.
+                        item.label.as_str()
+                    };
+                    if show_shortcuts {
+                        let shortcut = item.shortcut.as_deref().unwrap_or("");
+                        let used = label.width() + shortcut.width();
+                        let pad = content_width.saturating_sub(used);
+                        let line = if pad >= 1 && !shortcut.is_empty() {
+                            Line::from(vec![
+                                Span::styled(label.to_string(), style),
+                                Span::raw(" ".repeat(pad)),
+                                Span::styled(
+                                    shortcut.to_string(),
+                                    Style::default().fg(Color::Gray),
+                                ),
+                            ])
+                        } else if !shortcut.is_empty() && content_width > label.width() + shortcut.width() {
+                            Line::from(vec![
+                                Span::styled(label.to_string(), style),
+                                Span::raw(" "),
+                                Span::styled(shortcut.to_string(), Style::default().fg(Color::Gray)),
+                            ])
+                        } else {
+                            Line::from(Span::styled(
+                                truncate_end_width(label, content_width),
+                                style,
+                            ))
+                        };
+                        ListItem::new(line)
+                    } else {
+                        ListItem::new(Line::from(Span::styled(
+                            truncate_end_width(label, content_width),
+                            style,
+                        )))
+                    }
+                }
             })
             .collect();
+
         let title = if window.can_scroll() {
-            format!(" Actions ({}-{}/{}) ", start + 1, end.max(start + 1), item_count)
+            format!(
+                " Actions & Shortcuts ({}-{}/{}) ",
+                start + 1,
+                end.max(start + 1),
+                total_rows
+            )
         } else {
-            " Actions ".to_string()
+            " Actions & Shortcuts ".to_string()
         };
         f.render_widget(Clear, menu_area);
         let mut render_state = ratatui::widgets::ListState::default();
-        render_state.select(if end > start && selected >= start {
-            Some((selected - start).min(end - start - 1))
+        render_state.select(if window.visible > 0 && selected_row >= start && selected_row < end {
+            Some(selected_row - start)
         } else {
             None
         });
         f.render_stateful_widget(
-            List::new(items)
+            List::new(rows)
                 .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black))
                 .block(Block::default().title(title).borders(Borders::ALL)),
             menu_area,
@@ -135,35 +511,37 @@ impl Component for ActionMenuComponent {
     }
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if !app.action_menu_open {
+            return Ok(Message::Consume);
+        }
+        self.sync_items(app);
         match event {
-            Event::Key(key) => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => {
-                        app.action_menu_open = false;
-                        app.menu_position = None;
-                    }
-                    KeyCode::Up => self.move_selection(app, -1),
-                    KeyCode::Down => self.move_selection(app, 1),
-                    KeyCode::PageUp => {
-                        let step = self
-                            .last_window
-                            .map(|w| page_step(w.visible) as i32)
-                            .unwrap_or(5);
-                        self.move_selection(app, -step);
-                    }
-                    KeyCode::PageDown => {
-                        let step = self
-                            .last_window
-                            .map(|w| page_step(w.visible) as i32)
-                            .unwrap_or(5);
-                        self.move_selection(app, step);
-                    }
-                    KeyCode::Enter => {
-                        return self.execute_selected(app).await;
-                    }
-                    _ => {}
+            Event::Key(key) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.action_menu_open = false;
+                    app.menu_position = None;
                 }
-            }
+                KeyCode::Up => self.move_selection(app, -1),
+                KeyCode::Down => self.move_selection(app, 1),
+                KeyCode::Home => self.move_selection(app, i16::MIN as i32),
+                KeyCode::End => self.move_selection(app, i16::MAX as i32),
+                KeyCode::PageUp => {
+                    let step = self
+                        .last_window
+                        .map(|w| page_step(w.visible) as i32)
+                        .unwrap_or(5);
+                    self.move_selection(app, -step);
+                }
+                KeyCode::PageDown => {
+                    let step = self
+                        .last_window
+                        .map(|w| page_step(w.visible) as i32)
+                        .unwrap_or(5);
+                    self.move_selection(app, step);
+                }
+                KeyCode::Enter => return self.execute_selected(app).await,
+                _ => {}
+            },
             Event::Mouse(mouse) => {
                 if let Some(area) = self.last_area {
                     let (x, y) = (mouse.column, mouse.row);
@@ -171,12 +549,21 @@ impl Component for ActionMenuComponent {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 let offset = self.last_window.map(|w| w.offset).unwrap_or(0);
-                                let top_offset = area.y.saturating_add(1);
-                                if y >= top_offset {
-                                    let clicked_row = offset + y.saturating_sub(top_offset) as usize;
-                                    if clicked_row < app.config.actions.len() {
-                                        app.action_menu_state.select(Some(clicked_row));
-                                        return self.execute_selected(app).await;
+                                let inner_y = area.y.saturating_add(1);
+                                if y >= inner_y {
+                                    let row_idx = offset + y.saturating_sub(inner_y) as usize;
+                                    if let Some(MenuRow::Item(item_idx)) = self.last_rows.get(row_idx) {
+                                        let item = &self.items[*item_idx];
+                                        if item.enabled {
+                                            if let Some(selectable) = self
+                                                .selectable_rows
+                                                .iter()
+                                                .position(|r| *r == row_idx)
+                                            {
+                                                app.action_menu_state.select(Some(selectable));
+                                                return self.execute_selected(app).await;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -185,7 +572,6 @@ impl Component for ActionMenuComponent {
                             _ => {}
                         }
                     }
-                    // Outside clicks and all other mouse events are consumed as no-ops.
                 }
                 return Ok(Message::Consume);
             }

@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
 use anyhow::Result;
 use crate::tui::app::App;
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::rect_contains;
+use crate::tui::ui::{centered_rect_in, popup_bounds, rect_contains, truncate_end_width};
 
 pub struct QuitConfirmComponent {
     area: Option<Rect>,
@@ -24,9 +24,12 @@ impl QuitConfirmComponent {
             no_rect: None,
         }
     }
-}
 
-impl QuitConfirmComponent {
+    #[cfg(test)]
+    pub fn area(&self) -> Option<Rect> {
+        self.area
+    }
+
     #[cfg(test)]
     pub fn yes_rect(&self) -> Option<Rect> {
         self.yes_rect
@@ -46,15 +49,16 @@ impl Component for QuitConfirmComponent {
             self.no_rect = None;
             return;
         }
-        let area = crate::tui::utils::centered_rect(40, 20, f.area());
-        let h = area.height.max(5).min(f.area().height);
-        let w = area.width.max(30).min(f.area().width);
-        let area = Rect::new(
-            area.x.min(f.area().width.saturating_sub(w)),
-            area.y.min(f.area().height.saturating_sub(h)),
-            w,
-            h,
-        );
+        let bounds = popup_bounds(f.area());
+        let width = ((bounds.width as u32 * 40 / 100) as u16)
+            .max(30)
+            .min(bounds.width)
+            .max(1);
+        let height = ((bounds.height as u32 * 20 / 100) as u16)
+            .max(5)
+            .min(bounds.height)
+            .max(1);
+        let area = centered_rect_in(bounds, width, height);
         self.area = Some(area);
         f.render_widget(Clear, area);
         let block = Block::default()
@@ -63,36 +67,84 @@ impl Component for QuitConfirmComponent {
             .border_style(Style::default().fg(Color::Red));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height == 0 {
+        if inner.height == 0 || inner.width == 0 {
             self.yes_rect = None;
             self.no_rect = None;
             return;
         }
-        let lines = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
-        f.render_widget(
-            Paragraph::new("Are you sure you want to quit?")
-                .alignment(Alignment::Center),
-            lines[0],
-        );
-        let buttons = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(lines[1]);
-        let yes = Rect::new(buttons[0].x, buttons[0].y, buttons[0].width, 1);
-        let no = Rect::new(buttons[1].x, buttons[1].y, buttons[1].width, 1);
+
+        let vertical_buttons = inner.width < 30;
+        let (question_area, buttons_area) = if vertical_buttons {
+            let buttons_height = inner.height.min(2);
+            let question_height = inner.height.saturating_sub(buttons_height);
+            (
+                Rect::new(inner.x, inner.y, inner.width, question_height),
+                Rect::new(
+                    inner.x,
+                    inner.y.saturating_add(question_height),
+                    inner.width,
+                    buttons_height,
+                ),
+            )
+        } else {
+            let buttons_height = inner.height.min(1);
+            let question_height = inner.height.saturating_sub(buttons_height);
+            (
+                Rect::new(inner.x, inner.y, inner.width, question_height),
+                Rect::new(
+                    inner.x,
+                    inner.y.saturating_add(question_height),
+                    inner.width,
+                    buttons_height,
+                ),
+            )
+        };
+
+        if question_area.height > 0 {
+            f.render_widget(
+                Paragraph::new("Are you sure you want to quit?")
+                    .alignment(Alignment::Center)
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+                question_area,
+            );
+        }
+        if buttons_area.height == 0 {
+            self.yes_rect = None;
+            self.no_rect = None;
+            return;
+        }
+        let (yes, no) = if vertical_buttons && buttons_area.height >= 2 {
+            (
+                Rect::new(buttons_area.x, buttons_area.y, buttons_area.width, 1),
+                Rect::new(buttons_area.x, buttons_area.y + 1, buttons_area.width, 1),
+            )
+        } else {
+            let chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(Rect::new(
+                    buttons_area.x,
+                    buttons_area.y,
+                    buttons_area.width,
+                    1,
+                ));
+            (
+                Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, 1),
+                Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1),
+            )
+        };
         self.yes_rect = Some(yes);
         self.no_rect = Some(no);
+        let yes_text = truncate_end_width("[ Yes (y) ]", yes.width as usize);
+        let no_text = truncate_end_width("[ No (n) ]", no.width as usize);
         f.render_widget(
-            Paragraph::new("[ Yes (y) ]")
+            Paragraph::new(yes_text)
                 .alignment(Alignment::Center)
                 .style(Style::default().bg(Color::Green).fg(Color::Black)),
             yes,
         );
         f.render_widget(
-            Paragraph::new("[ No (n) ]")
+            Paragraph::new(no_text)
                 .alignment(Alignment::Center)
                 .style(Style::default().bg(Color::Red).fg(Color::White)),
             no,

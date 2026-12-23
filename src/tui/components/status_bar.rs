@@ -9,6 +9,14 @@ use crate::tui::components::Component;
 use crate::tui::notifications::NotificationLevel;
 use crate::tui::ui::rect_contains;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusBarAction {
+    None,
+    Consume,
+    OpenGuide,
+    Refresh,
+}
+
 pub struct StatusBarComponent;
 
 impl StatusBarComponent {
@@ -16,17 +24,27 @@ impl StatusBarComponent {
         Self
     }
 
-    pub fn handle_mouse(app: &mut App, mouse: &crossterm::event::MouseEvent) -> bool {
+    pub fn handle_mouse(app: &App, mouse: &crossterm::event::MouseEvent) -> StatusBarAction {
+        let (x, y) = (mouse.column, mouse.row);
+        let in_status = rect_contains(app.ui_layout.status, x, y);
         if !matches!(mouse.kind, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
-            return rect_contains(app.ui_layout.status, mouse.column, mouse.row);
+            return if in_status { StatusBarAction::Consume } else { StatusBarAction::None };
         }
-        if let Some(rect) = app.ui_layout.status_guide_rect {
-            if rect_contains(rect, mouse.column, mouse.row) {
-                app.show_guide_overlay = true;
-                return true;
+        if let Some(rect) = app.ui_layout.status_refresh_rect {
+            if rect_contains(rect, x, y) {
+                return StatusBarAction::Refresh;
             }
         }
-        rect_contains(app.ui_layout.status, mouse.column, mouse.row)
+        if let Some(rect) = app.ui_layout.status_guide_rect {
+            if rect_contains(rect, x, y) {
+                return StatusBarAction::OpenGuide;
+            }
+        }
+        if in_status {
+            StatusBarAction::Consume
+        } else {
+            StatusBarAction::None
+        }
     }
 }
 
@@ -79,11 +97,14 @@ impl Component for StatusBarComponent {
             .as_ref()
             .map(|k| k.label())
             .unwrap_or_default();
-        let refresh_hint = if app.focus == Focus::Terminal || alt_label.is_empty() {
-            "[R] Refresh ".to_string()
+        let refresh_text = if app.focus == Focus::Terminal {
+            None
+        } else if alt_label.is_empty() {
+            Some("[R] Refresh ".to_string())
         } else {
-            format!("[R/{}] Refresh ", alt_label)
+            Some(format!("[R/{}] Refresh ", alt_label))
         };
+        let refresh_hint = refresh_text.clone().unwrap_or_default();
 
         let hints = match app.focus {
             Focus::Preview if app.has_image_preview() => {
@@ -98,17 +119,16 @@ impl Component for StatusBarComponent {
                 format!("[Arrows] Nav [Right] Jump {}[h] Guide ", refresh_hint)
             }
             Focus::Explorer if app.view_mode == ViewMode::Tasks => {
-                format!("[Arrows] Nav [x/c] Cancel [Enter] Open [h] Guide ")
+                format!("[Arrows] Nav [x/c] Cancel [Enter] Open {}[h] Guide ", refresh_hint)
             }
             Focus::DuplicateGroups | Focus::DuplicatePaths => {
                 format!("[Arrows] Nav [Space] Mark {}[h] Guide ", refresh_hint)
             }
             Focus::Terminal => "[Ctrl+]] Detach [Esc,Esc] Detach [h] Guide ".to_string(),
-            _ => "[h] Guide ".to_string(),
+            _ => format!("{}[h] Guide ", refresh_hint),
         };
 
         let guide_text = "[h] Guide ";
-        let guide_width = guide_text.chars().count() as u16;
         let max_hint_width = area.width;
         let total_hint_width = hints.chars().count() as u16;
         let hint_width = total_hint_width.min(max_hint_width);
@@ -118,6 +138,18 @@ impl Component for StatusBarComponent {
         } else {
             hints.clone()
         };
+        let hint_x = area.x.saturating_add(area.width).saturating_sub(hint_width);
+        let rect_for = |needle: &str| -> Option<Rect> {
+            display_hints.find(needle).map(|byte_idx| {
+                let char_idx = display_hints[..byte_idx].chars().count() as u16;
+                Rect::new(
+                    hint_x.saturating_add(char_idx),
+                    area.y,
+                    needle.chars().count() as u16,
+                    1,
+                )
+            })
+        };
 
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
@@ -125,16 +157,9 @@ impl Component for StatusBarComponent {
             .split(area);
 
         app.ui_layout.status = area;
-        app.ui_layout.status_guide_rect = if hint_width >= guide_width {
-            Some(Rect::new(
-                area.x.saturating_add(area.width).saturating_sub(guide_width),
-                area.y,
-                guide_width,
-                1,
-            ))
-        } else {
-            None
-        };
+        app.ui_layout.status_guide_rect = rect_for(guide_text);
+        app.ui_layout.status_refresh_rect =
+            refresh_text.as_deref().and_then(|text| rect_for(text));
 
         let style_for_level = |level: NotificationLevel| match level {
             NotificationLevel::Error => Style::default().bg(Color::Red).fg(Color::White),

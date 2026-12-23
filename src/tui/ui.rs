@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLayer {
@@ -25,6 +25,7 @@ pub struct UiLayout {
     pub status: Rect,
     pub explorer_header_columns: [Rect; 3],
     pub status_guide_rect: Option<Rect>,
+    pub status_refresh_rect: Option<Rect>,
     pub terminal_inner: Option<Rect>,
 }
 
@@ -39,6 +40,7 @@ impl UiLayout {
         self.status = Rect::default();
         self.explorer_header_columns = [Rect::default(); 3];
         self.status_guide_rect = None;
+        self.status_refresh_rect = None;
         self.terminal_inner = None;
     }
 }
@@ -121,6 +123,8 @@ pub fn scroll_window_for_selection(
         total,
     }
 }
+
+pub const LIST_WHEEL_STEP: i32 = 1;
 
 pub fn page_step(visible: usize) -> usize {
     visible.saturating_sub(1).max(1)
@@ -283,4 +287,97 @@ pub fn wrapped_line_count(text: &str, width: u16) -> usize {
         .sum::<usize>()
         .max(1)
 }
+pub const POPUP_MARGIN_X: u16 = 1;
+pub const POPUP_MARGIN_Y: u16 = 1;
 
+/// Usable area for modal popups: status bar is always preserved below, and a
+/// one-cell margin is kept when the terminal is large enough.
+pub fn popup_bounds(frame: Rect) -> Rect {
+    let content_height = frame.height.saturating_sub(1).max(1);
+    let content = Rect::new(frame.x, frame.y, frame.width.max(1), content_height);
+    let margin_x = if content.width > POPUP_MARGIN_X * 2 {
+        POPUP_MARGIN_X
+    } else {
+        0
+    };
+    let margin_y = if content.height > POPUP_MARGIN_Y * 2 {
+        POPUP_MARGIN_Y
+    } else {
+        0
+    };
+    Rect::new(
+        content.x.saturating_add(margin_x),
+        content.y.saturating_add(margin_y),
+        content.width.saturating_sub(margin_x * 2).max(1),
+        content.height.saturating_sub(margin_y * 2).max(1),
+    )
+}
+
+pub fn clamp_popup_rect(bounds: Rect, preferred: Rect) -> Rect {
+    let width = preferred.width.min(bounds.width).max(1);
+    let height = preferred.height.min(bounds.height).max(1);
+    let max_x = bounds.x.saturating_add(bounds.width.saturating_sub(width));
+    let max_y = bounds.y.saturating_add(bounds.height.saturating_sub(height));
+    Rect::new(
+        preferred.x.clamp(bounds.x, max_x),
+        preferred.y.clamp(bounds.y, max_y),
+        width,
+        height,
+    )
+}
+
+pub fn centered_rect_in(bounds: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(bounds.width).max(1);
+    let height = height.min(bounds.height).max(1);
+    Rect::new(
+        bounds.x.saturating_add(bounds.width.saturating_sub(width) / 2),
+        bounds.y.saturating_add(bounds.height.saturating_sub(height) / 2),
+        width,
+        height,
+    )
+}
+
+pub fn truncate_end_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max_width - 1 {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+pub fn tail_for_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in text.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max_width {
+            break;
+        }
+        used += w;
+        chars.push(ch);
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}

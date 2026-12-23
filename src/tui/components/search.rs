@@ -225,15 +225,21 @@ impl Component for SearchComponent {
                         return Ok(Message::Consume);
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                        let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                         if rect_contains(list_rect, x, y) {
                             if app.focus == Focus::Preview {
                                 app.focus = Focus::Explorer;
                             }
-                            app.move_selection(delta);
-                            let _ = app.update_preview().await;
+                            let delta = if up {
+                                -crate::tui::ui::LIST_WHEEL_STEP
+                            } else {
+                                crate::tui::ui::LIST_WHEEL_STEP
+                            };
+                            if app.move_selection(delta) {
+                                let _ = app.update_preview().await;
+                            }
                         } else if rect_contains(detail_rect, x, y) {
-                            app.scroll_preview_by(delta);
+                            app.scroll_preview_by(if up { -3 } else { 3 });
                         }
                         return Ok(Message::Consume);
                     }

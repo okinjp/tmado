@@ -201,28 +201,44 @@ impl Component for DuplicateComponent {
                         return Ok(Message::Consume);
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                        let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                         if rect_contains(groups_rect, x, y) {
                             app.focus = Focus::DuplicateGroups;
-                            app.move_selection(delta);
-                            app.path_list_state.select(Some(0));
-                            let _ = app.update_preview().await;
+                            let delta = if up {
+                                -crate::tui::ui::LIST_WHEEL_STEP
+                            } else {
+                                crate::tui::ui::LIST_WHEEL_STEP
+                            };
+                            if app.move_selection(delta) {
+                                app.path_list_state.select(Some(0));
+                                let _ = app.update_preview().await;
+                            }
                         } else if rect_contains(paths_rect, x, y) {
                             let group_idx = app.list_state.selected().unwrap_or(0);
                             let paths_len = app.duplicates.get(group_idx).map(|(_, p)| p.len()).unwrap_or(0);
                             let current = app.path_list_state.selected().unwrap_or(0);
                             if paths_len > 0 {
+                                let mut delta = if up {
+                                    -crate::tui::ui::LIST_WHEEL_STEP
+                                } else {
+                                    crate::tui::ui::LIST_WHEEL_STEP
+                                };
+                                if app.config.reverse_scroll {
+                                    delta = -delta;
+                                }
                                 let next = if delta > 0 {
                                     current.saturating_add(delta as usize).min(paths_len - 1)
                                 } else {
                                     current.saturating_sub(delta.unsigned_abs() as usize)
                                 };
-                                app.path_list_state.select(Some(next));
-                                app.focus = Focus::DuplicatePaths;
-                                let _ = app.update_preview().await;
+                                if next != current {
+                                    app.path_list_state.select(Some(next));
+                                    app.focus = Focus::DuplicatePaths;
+                                    let _ = app.update_preview().await;
+                                }
                             }
                         } else if rect_contains(preview_rect, x, y) {
-                            app.scroll_preview_by(delta);
+                            app.scroll_preview_by(if up { -3 } else { 3 });
                         }
                         return Ok(Message::Consume);
                     }

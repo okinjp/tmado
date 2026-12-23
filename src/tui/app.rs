@@ -1825,18 +1825,20 @@ impl App {
         Ok(())
     }
 
-    pub fn move_selection(&mut self, mut delta: i32) {
+    pub fn move_selection(&mut self, mut delta: i32) -> bool {
         if self.config.reverse_scroll { delta = -delta; }
         if (self.focus == Focus::Preview || self.focus == Focus::Terminal) && self.original_image.is_none() {
+            let old = self.preview_scroll;
             if delta > 0 { self.preview_scroll = self.preview_scroll.saturating_add(delta as u16); }
             else { self.preview_scroll = self.preview_scroll.saturating_sub(delta.unsigned_abs() as u16); }
-            return;
+            return self.preview_scroll != old;
         }
         if self.focus == Focus::Preview && self.original_image.is_some() {
             let (_, step_y) = self.preview_pan_step();
+            let old = self.preview_pan.1;
             self.preview_pan.1 += delta * step_y;
             self.clamp_preview_pan();
-            return;
+            return self.preview_pan.1 != old;
         }
         let (current, max): (usize, usize) = match self.view_mode {
             ViewMode::Explorer => {
@@ -1855,9 +1857,10 @@ impl App {
             ViewMode::Search => (self.list_state.selected().unwrap_or(0), self.search_results.len()),
             ViewMode::Tasks => (self.list_state.selected().unwrap_or(0), self.task_manager.tasks().len()),
         };
-        if max == 0 { return; }
+        if max == 0 { return false; }
         let next = if delta > 0 { (current + delta as usize).min(max.saturating_sub(1)) } 
                    else { current.saturating_sub(delta.unsigned_abs() as usize) };
+        if next == current { return false; }
         match self.view_mode {
             ViewMode::Explorer => {
                 if self.action_menu_open { self.action_menu_state.select(Some(next)); }
@@ -1869,6 +1872,7 @@ impl App {
             },
             ViewMode::Search | ViewMode::Tasks => self.list_state.select(Some(next)),
         }
+        true
     }
 
     pub fn move_preview_horizontal(&mut self, mut delta: i32) {
@@ -2126,7 +2130,6 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
                 let preview_rect = if self.ui_layout.preview.unwrap_or_default().width > 0 {
                     self.ui_layout.preview.unwrap()
                 } else {
@@ -2134,10 +2137,17 @@ impl App {
                 };
                 let over_preview = rect_contains(preview_rect, x, y);
                 if self.focus == Focus::Preview || over_preview {
-                    self.scroll_preview_by(delta);
+                    let preview_delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                    self.scroll_preview_by(preview_delta);
                 } else {
-                    self.move_selection(delta);
-                    let _ = self.update_preview().await;
+                    let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                        -crate::tui::ui::LIST_WHEEL_STEP
+                    } else {
+                        crate::tui::ui::LIST_WHEEL_STEP
+                    };
+                    if self.move_selection(delta) {
+                        let _ = self.update_preview().await;
+                    }
                 }
             }
             _ => {}
@@ -2740,6 +2750,21 @@ impl App {
                 self.notify(NotificationLevel::Error, format!("Failed to start terminal: {}", error));
             }
         }
+    }
+
+    pub async fn activate_selected_entry(&mut self) -> Result<()> {
+        let selected = self.table_state.selected().unwrap_or(0);
+        if let Some(entry) = self.entries.get(selected).cloned() {
+            if entry.is_dir {
+                self.current_dir = entry.path;
+                self.refresh().await?;
+            } else if self.is_archive_file(&entry.path) {
+                self.focus = Focus::Preview;
+            } else {
+                self.open_in_editor()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn open_in_editor(&mut self) -> Result<()> {

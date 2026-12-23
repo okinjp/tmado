@@ -8,19 +8,29 @@ use crossterm::event::{Event, KeyCode};
 use anyhow::Result;
 use crate::tui::app::{App, InputMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::utils::centered_rect;
+use crate::tui::ui::{centered_rect_in, popup_bounds, tail_for_width};
 
-pub struct InputBoxComponent;
+pub struct InputBoxComponent {
+    last_area: Option<Rect>,
+}
 
 impl InputBoxComponent {
     pub fn new() -> Self {
-        Self
+        Self { last_area: None }
+    }
+
+    #[cfg(test)]
+    pub fn last_area(&self) -> Option<Rect> {
+        self.last_area
     }
 }
 
 impl Component for InputBoxComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
-        if app.input_mode == InputMode::Normal || app.input_mode == InputMode::Action { return; }
+        if app.input_mode == InputMode::Normal || app.input_mode == InputMode::Action {
+            self.last_area = None;
+            return;
+        }
 
         let title = match app.input_mode {
             InputMode::Search => " Search Keyword ".to_string(),
@@ -28,10 +38,20 @@ impl Component for InputBoxComponent {
             _ => " Input ".to_string(),
         };
 
-        let input_area = centered_rect(50, 3, f.area());
+        let bounds = popup_bounds(f.area());
+        let width = ((bounds.width as u32 * 50 / 100) as u16).max(1).min(bounds.width);
+        let height = 3u16.min(bounds.height).max(1);
+        let input_area = centered_rect_in(bounds, width, height);
+        self.last_area = Some(input_area);
         f.render_widget(Clear, input_area);
+        let inner_width = input_area.width.saturating_sub(2) as usize;
+        let display = if inner_width == 0 {
+            String::new()
+        } else {
+            tail_for_width(&app.input_value, inner_width)
+        };
         f.render_widget(
-            Paragraph::new(app.input_value.as_str())
+            Paragraph::new(display)
                 .block(Block::default().title(title).borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), 
             input_area
         );
