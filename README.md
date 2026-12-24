@@ -193,13 +193,12 @@ tmado --onedrive-auth
 
 `client_id` 未設定のまま実行した場合や認証サーバーがエラーを返した場合は、原因が分かるエラーメッセージが表示されます。`redirect_uri` は `device_flow` では不要で、未設定・空文字でも動作します。
 
-認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に保存されます。Unix では `0600` 権限で作成されます。
+認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json` に保存されます。`XDG_STATE_HOME` 未設定時は Linux では `~/.local/state/tmado/onedrive_token.json`、macOS では `~/Library/Application Support/tmado/onedrive_token.json` です（macOS では旧 `~/.local/state/tmado/onedrive_token.json` の既存トークンも読み込みます）。Unix では `0600` 権限で作成されます。
 
 - 起動のたびに再認証は不要です。トークンが有効ならそのまま利用します
 - アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します
 - リフレッシュトークンは Microsoft Entra ID の既定では未使用90日で失効し、利用のたびに新しいトークンへ更新されます。ただしテナントポリシー・条件付きアクセス・ユーザーによる取り消しなどで早期に無効になることがあります
 - リフレッシュトークンが失効・削除された場合や認証情報を消した場合のみ、`tmado --onedrive-auth` で再認証してください
-- 権限追加後は既存トークンに `Sites.ReadWrite.All` が含まれないため、`tmado --onedrive-auth` の再実行が必要です
 
 認証後の仮想パス:
 
@@ -252,13 +251,34 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 - **e**: 外部エディタで開く。`.`（カレントディレクトリ）を選択している場合は既定シェルを Terminal で開く（Local / SSH のみ）
 - **i**: 選択項目のファイル情報を表示
 - **a**: アクションメニューを表示（削除はメニューの Delete から確認付きで実行できます）
-- **g**: 指定したパスへ移動
+- **g**: 指定したパスへ移動（Go to Path。ファイルパスは親ディレクトリで選択＋プレビュー）
 - **t**: タスク一覧を表示
 - **r**: 最後の検索結果にジャンプ
 - **n / z / D**: 名前順 / サイズ順 / 日付順でソート（再指定で昇順・降順切替）
 - **h / ?**: ガイドの表示切替
 - **Esc**: ステータス/エラーバナーをクリア
 - **q**: 終了
+
+#### パスジャンプ（Go to Path）
+
+- Explorer に限らず、Terminal / 編集画面 / モーダル表示中を除いて `g` で開けます
+- 入力欄には現在のパスが初期値として入ります。ステータスバーの `Dir:` をクリックしても同じ画面を開けます
+- 相対パスは現在のディレクトリ基準、`~` はホームディレクトリとして解決します
+- ディレクトリへ移動するほか、ファイルパスを指定すると親ディレクトリを開いてそのファイルを選択・プレビューします
+- 入力中は候補一覧を表示し、Local・現在のバックエンド（SSH / OneDrive / rclone）のパスを非同期で補完します
+  - SSH モードでもリモートパスを補完します
+  - ローカルモードで `ssh://` と入力すると `~/.ssh/config` の Host を候補表示します
+- 操作:
+  - **Tab**: 選択中の候補（未選択なら先頭）で補完
+  - **Up / Down**: 候補選択（ホイールでも移動可能）
+  - **Enter**: 入力したパス、または選択中の候補へジャンプ
+  - **Esc**: キャンセル
+  - **← / → / Home / End / Delete / BackSpace**: 入力位置の編集
+  - **Ctrl+A / Ctrl+E / Ctrl+U / Ctrl+W**: 行頭 / 行末 / 全消去 / 単語削除
+  - **貼り付け**: 改行を除いてカーソル位置へ挿入
+- 入力欄を空にすると、そのセッション内で移動した最近のパスを候補表示します（バックエンド切替時にクリア）
+- 存在しないパスなどは入力欄を閉じずにエラー表示するため、そのまま修正できます
+- SSH モードでは同一接続先のリモートパスのみ指定できます。別ホスト・別バックエンドは新しい tmado を起動してください
 
 #### プレビュー画面
 
@@ -316,7 +336,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 - **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）。`.` では Edit が Shell として表示されます
 - **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）
 - **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません
-- **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックで Guide 表示 / 再取得
+- **ステータスバーの `[h] Guide` / `[R/F5] Refresh` / `Dir: ...`**: クリックで Guide 表示 / 再取得 / パスジャンプ表示
 
 ### アーカイブプレビュー
 
@@ -518,7 +538,7 @@ marquee_max_cycles = 2
 - ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）の単一 SQLite DB に保存します。削除しても次回起動時に自動再生成されます
 - キャッシュを開けない場合は警告を出し、永続キャッシュなしで起動・処理を継続します
 - 起動時に期限切れ削除・上限超過分の LRU 削除を行い、実行中も定期的に整理します
-- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存します
+- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json` に `0600` で保存します（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）
 - 旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません
 
 | キー | 既定値 | 説明 |
@@ -595,7 +615,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 - **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
 - **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）
 - **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
-- **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json` を削除して `tmado --onedrive-auth` を再実行してください
+- **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）を削除して `tmado --onedrive-auth` を再実行してください
 - **設定ファイルを初期状態に戻したい**: ユーザー設定ファイルを削除するか、`--config` で別ファイルを指定してください
 
 ## 開発に参加する

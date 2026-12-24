@@ -1,5 +1,6 @@
 use crate::core::{ssh::SshConnectionSpec, FileInfo, FileMetadata, StorageBackend};
 use crate::tui::app::DirectoryLoadMode;
+use crate::tui::path_input::PathSuggestion;
 use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
 use crossterm::event::Event;
 use std::path::PathBuf;
@@ -55,6 +56,11 @@ pub enum BackendEvent {
         version: Option<String>,
         elapsed_ms: u64,
     },
+    /// Asynchronous path completion result for the Go to Path input.
+    PathSuggestions {
+        request_id: u64,
+        result: Result<Vec<PathSuggestion>, String>,
+    },
     /// Asynchronous directory load result for backends where listing may block.
     DirectoryLoaded {
         request_id: u64,
@@ -62,6 +68,7 @@ pub enum BackendEvent {
         mode: DirectoryLoadMode,
         result: Result<Vec<FileMetadata>, String>,
         opened: Option<OpenedBackend>,
+        select_path: Option<PathBuf>,
     },
 }
 

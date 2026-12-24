@@ -35,6 +35,11 @@ use crate::core::{
 use crate::tui::handler::InputControl;
 use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::notifications::{NotificationCenter, NotificationLevel};
+use crate::tui::path_input::{
+    backend_path_suggestions, build_path_query, clamp_char_boundary, input_cursor_layout,
+    local_path_suggestions, next_char_boundary, prev_char_boundary, recent_path_suggestions,
+    record_recent_path, ssh_host_suggestions, PathSuggestion,
+};
 use crate::tui::preview_service::{
     build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey, PreviewImage,
     PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
@@ -62,7 +67,6 @@ pub struct PendingDirectoryLoad {
     pub target_path: PathBuf,
     pub previous_dir: PathBuf,
     pub mode: DirectoryLoadMode,
-    pub select_path: Option<PathBuf>,
     pub modal: bool,
     pub started_at: Instant,
     pub cancel: CancellationToken,
@@ -72,6 +76,7 @@ struct DirectoryJobOutcome {
     path: PathBuf,
     result: std::result::Result<Vec<FileMetadata>, String>,
     opened: Option<crate::tui::events::OpenedBackend>,
+    select_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -200,8 +205,14 @@ pub struct App {
     pub pending_delete_confirm: Option<Vec<PathBuf>>,
     pub marked_paths: HashSet<PathBuf>,
     pub selected_paths: HashSet<PathBuf>,
-    pub completions: Vec<String>,
-    pub completion_index: Option<usize>,
+    pub path_cursor: usize,
+    pub path_suggestions: Vec<PathSuggestion>,
+    pub path_suggestion_index: Option<usize>,
+    pub path_suggestion_request_id: u64,
+    pub path_suggestion_cancel: Option<CancellationToken>,
+    pub path_suggestions_loading: bool,
+    pub path_error: Option<String>,
+    pub recent_paths: Vec<String>,
     pub action_menu_open: bool,
     pub active_terminal: Option<PathBuf>,
     pub terminals: HashMap<PathBuf, TerminalSession>,
@@ -365,7 +376,7 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         } else {
             PathBuf::from("/").join(trimmed)
         };
-        let token_path = crate::core::onedrive::default_token_path().ok_or_else(|| {
+        let token_path = crate::core::onedrive::existing_token_path().ok_or_else(|| {
             anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)")
         })?;
         let token_data = if token_path.exists() {
@@ -373,6 +384,8 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         } else {
             anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
         };
+        let token_save_path =
+            crate::core::onedrive::default_token_path().unwrap_or_else(|| token_path.clone());
         let auth_client = crate::core::onedrive::auth::create_client(
             config
                 .storage
@@ -386,7 +399,7 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
             Arc::new(crate::core::onedrive::OneDriveBackend::new(
                 token_data,
                 auth_client,
-                Some(token_path),
+                Some(token_save_path),
             )),
             relative_path,
             "OneDrive".to_string(),
@@ -419,6 +432,49 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         ssh_connection: None,
         ssh_home: None,
     })
+}
+
+fn resolve_local_jump_target(
+    input: &str,
+    current_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    if input.is_empty() {
+        anyhow::bail!("Path is empty");
+    }
+    let input_path = Path::new(input);
+    let target = if input.starts_with('~') {
+        crate::core::expand_path(input_path)
+    } else if input_path.is_absolute() {
+        input_path.to_path_buf()
+    } else {
+        current_dir.join(input_path)
+    };
+    let metadata = std::fs::metadata(&target).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!("Path not found: {}", input),
+        std::io::ErrorKind::PermissionDenied => {
+            anyhow::anyhow!("Permission denied: {}", target.display())
+        }
+        _ => anyhow::anyhow!("Cannot access {}: {}", target.display(), error),
+    })?;
+    if metadata.is_dir() {
+        let canonical = std::fs::canonicalize(&target)
+            .map_err(|error| anyhow::anyhow!("Cannot access {}: {}", target.display(), error))?;
+        return Ok((canonical, None));
+    }
+    if metadata.is_file() {
+        let Some(file_name) = target.file_name() else {
+            anyhow::bail!("Invalid file path: {}", input);
+        };
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"));
+        let canonical_parent = std::fs::canonicalize(parent)
+            .map_err(|error| anyhow::anyhow!("Cannot access {}: {}", parent.display(), error))?;
+        let select = canonical_parent.join(file_name);
+        return Ok((canonical_parent, Some(select)));
+    }
+    anyhow::bail!("Path is not a file or directory: {}", input)
 }
 
 async fn open_ssh_location(
@@ -766,6 +822,14 @@ impl App {
             input_mode: InputMode::Normal,
             input_value: String::new(),
             filter_original: None,
+            path_cursor: 0,
+            path_suggestions: Vec::new(),
+            path_suggestion_index: None,
+            path_suggestion_request_id: 0,
+            path_suggestion_cancel: None,
+            path_suggestions_loading: false,
+            path_error: None,
+            recent_paths: Vec::new(),
             notifications: NotificationCenter::new(),
             task_manager,
             selected_task_id: None,
@@ -780,8 +844,6 @@ impl App {
             pending_delete_confirm: None,
             marked_paths: HashSet::new(),
             selected_paths: HashSet::new(),
-            completions: Vec::new(),
-            completion_index: None,
             action_menu_open: false,
             active_terminal: None,
             terminals: HashMap::new(),
@@ -866,8 +928,74 @@ impl App {
         }
     }
 
+    fn path_input_home(&self) -> Option<PathBuf> {
+        if self.ssh_connection.is_some() {
+            self.ssh_home.clone()
+        } else if self.backend.kind() == BackendKind::Local {
+            std::env::var("HOME")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        }
+    }
+
+    pub fn current_path_for_input(&self) -> String {
+        self.compact_current_dir()
+    }
+
+    fn uses_current_backend_for_input(&self, input: &str) -> bool {
+        if self.backend.kind() == BackendKind::Local {
+            return false;
+        }
+        if !input.starts_with('/') && !input.starts_with('~') {
+            return true;
+        }
+        let current = self.current_path_for_input();
+        let with_slash = format!("{}/", current.trim_end_matches('/'));
+        if input == current || input.starts_with(&with_slash) {
+            return true;
+        }
+        if self.backend.kind() == BackendKind::OneDrive {
+            if input == "/" {
+                return true;
+            }
+            for root in ["/onedrive", "/sites", "/shared"] {
+                if input == root || input.starts_with(&format!("{}/", root)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) async fn resolve_backend_jump_target(
+        backend: &Arc<dyn StorageBackend>,
+        target: PathBuf,
+    ) -> (PathBuf, Option<PathBuf>) {
+        if target.as_os_str().is_empty() || target == Path::new("/") {
+            return (target, None);
+        }
+        if let Ok(metadata) = backend.get_metadata(&target).await {
+            if !metadata.is_dir {
+                let parent = target
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("/"))
+                    .to_path_buf();
+                let select = target.file_name().map(|name| parent.join(name));
+                return (parent, select);
+            }
+        }
+        (target, None)
+    }
+
     pub async fn navigate_to(&mut self, path_str: &str) -> Result<()> {
         log::debug!("Attempting to navigate to: {}", path_str);
+        if path_str.is_empty() {
+            anyhow::bail!("Path is empty");
+        }
 
         if let Some(current) = self.ssh_connection.clone() {
             let home = self.ssh_home.clone().unwrap_or_else(|| PathBuf::from("/"));
@@ -892,13 +1020,34 @@ impl App {
                 ssh::resolve_remote_path(path_str, &self.current_dir, &home)
             };
             let previous_dir = self.current_dir.clone();
+            let display = PathBuf::from(path_str);
+            let cancel = CancellationToken::new();
+            let cancel_for_job = cancel.clone();
+            let backend = Arc::clone(&self.backend);
+            let target_for_job = target_path.clone();
+            let job = async move {
+                let (dir, select_path) =
+                    App::resolve_backend_jump_target(&backend, target_for_job).await;
+                let result = backend
+                    .list_directory_cancellable(&dir, cancel_for_job)
+                    .await
+                    .map_err(|error| format!("{:#}", error));
+                DirectoryJobOutcome {
+                    path: dir,
+                    result,
+                    opened: None,
+                    select_path,
+                }
+            };
             return self
-                .begin_directory_load_with_presentation(
-                    target_path,
+                .begin_custom_directory_load(
+                    display,
                     DirectoryLoadMode::Navigate,
                     None,
                     previous_dir,
                     true,
+                    cancel,
+                    job,
                 )
                 .await;
         }
@@ -919,14 +1068,18 @@ impl App {
                 };
                 match opened {
                     Ok(opened) => {
-                        let path = opened.start_path.clone();
+                        let (dir, select_path) = App::resolve_backend_jump_target(
+                            &opened.backend,
+                            opened.start_path.clone(),
+                        )
+                        .await;
                         let result = opened
                             .backend
-                            .list_directory_cancellable(&path, cancel_for_job.clone())
+                            .list_directory_cancellable(&dir, cancel_for_job.clone())
                             .await
                             .map_err(|error| format!("{:#}", error));
                         DirectoryJobOutcome {
-                            path,
+                            path: dir,
                             result,
                             opened: Some(crate::tui::events::OpenedBackend {
                                 backend: opened.backend,
@@ -934,12 +1087,14 @@ impl App {
                                 ssh_home: opened.ssh_home,
                                 label: opened.label,
                             }),
+                            select_path,
                         }
                     }
                     Err(error) => DirectoryJobOutcome {
                         path: display_for_job,
                         result: Err(format!("{:#}", error)),
                         opened: None,
+                        select_path: None,
                     },
                 }
             };
@@ -956,79 +1111,135 @@ impl App {
                 .await;
         }
 
+        if path_str.starts_with("od://") || path_str.starts_with("rc://") {
+            let cancel = CancellationToken::new();
+            let cancel_for_job = cancel.clone();
+            let path_str_owned = path_str.to_string();
+            let config = self.config.clone();
+            let display = PathBuf::from(path_str);
+            let display_for_job = display.clone();
+            let previous_dir = self.current_dir.clone();
+            let job = async move {
+                let opened = match open_non_ssh_location(&path_str_owned, &config) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        return DirectoryJobOutcome {
+                            path: display_for_job,
+                            result: Err(format!("{:#}", error)),
+                            opened: None,
+                            select_path: None,
+                        };
+                    }
+                };
+                let (dir, select_path) =
+                    App::resolve_backend_jump_target(&opened.backend, opened.start_path.clone())
+                        .await;
+                let result = opened
+                    .backend
+                    .list_directory_cancellable(&dir, cancel_for_job.clone())
+                    .await
+                    .map_err(|error| format!("{:#}", error));
+                DirectoryJobOutcome {
+                    path: dir,
+                    result,
+                    opened: Some(crate::tui::events::OpenedBackend {
+                        backend: opened.backend,
+                        ssh_connection: opened.ssh_connection,
+                        ssh_home: opened.ssh_home,
+                        label: opened.label,
+                    }),
+                    select_path,
+                }
+            };
+            return self
+                .begin_custom_directory_load(
+                    display,
+                    DirectoryLoadMode::Navigate,
+                    None,
+                    previous_dir,
+                    true,
+                    cancel,
+                    job,
+                )
+                .await;
+        }
+
+        let current_is_local = self.backend.kind() == BackendKind::Local;
+        let use_current_backend =
+            !current_is_local && self.uses_current_backend_for_input(path_str);
+        let local_target = current_is_local
+            || (!use_current_backend && (path_str.starts_with('/') || path_str.starts_with('~')));
+        if local_target {
+            let previous_dir = self.current_dir.clone();
+            let (target_dir, select_path) = resolve_local_jump_target(path_str, &self.current_dir)?;
+            if current_is_local {
+                return self
+                    .begin_directory_load_with_presentation(
+                        target_dir,
+                        DirectoryLoadMode::Navigate,
+                        select_path,
+                        previous_dir,
+                        true,
+                    )
+                    .await;
+            }
+            let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
+            let backend_for_job = Arc::clone(&backend);
+            let cancel = CancellationToken::new();
+            let cancel_for_job = cancel.clone();
+            let target_for_job = target_dir.clone();
+            let display = target_dir.clone();
+            let job = async move {
+                let result = backend_for_job
+                    .list_directory_cancellable(&target_for_job, cancel_for_job)
+                    .await
+                    .map_err(|error| format!("{:#}", error));
+                DirectoryJobOutcome {
+                    path: target_for_job,
+                    result,
+                    opened: Some(crate::tui::events::OpenedBackend {
+                        backend,
+                        ssh_connection: None,
+                        ssh_home: None,
+                        label: "Local".to_string(),
+                    }),
+                    select_path: None,
+                }
+            };
+            return self
+                .begin_custom_directory_load(
+                    display,
+                    DirectoryLoadMode::Navigate,
+                    select_path,
+                    previous_dir,
+                    true,
+                    cancel,
+                    job,
+                )
+                .await;
+        }
+
+        let backend = Arc::clone(&self.backend);
+        let target = if path_str.starts_with('/') {
+            PathBuf::from(path_str)
+        } else {
+            self.current_dir.join(path_str)
+        };
         let cancel = CancellationToken::new();
         let cancel_for_job = cancel.clone();
-        let path_str_owned = path_str.to_string();
-        let config = self.config.clone();
-        let current_backend = Arc::clone(&self.backend);
-        let current_dir = self.current_dir.clone();
-        let previous_dir = self.current_dir.clone();
         let display = PathBuf::from(path_str);
+        let previous_dir = self.current_dir.clone();
         let job = async move {
-            let fallback_path = PathBuf::from(&path_str_owned);
-            let parsed: Result<(Option<Arc<dyn StorageBackend>>, PathBuf, String, bool)> = (|| {
-                if path_str_owned.starts_with("od://") || path_str_owned.starts_with("rc://") {
-                    let opened = open_non_ssh_location(&path_str_owned, &config)?;
-                    Ok((Some(opened.backend), opened.start_path, opened.label, true))
-                } else if path_str_owned.starts_with('/')
-                    || path_str_owned.starts_with('~')
-                    || path_str_owned.starts_with('.')
-                {
-                    let path = crate::core::expand_path(&PathBuf::from(&path_str_owned));
-                    let canon = std::fs::canonicalize(&path)?;
-                    if !canon.is_dir() {
-                        anyhow::bail!("Path is not a directory");
-                    }
-                    Ok((
-                        Some(Arc::new(LocalBackend) as Arc<dyn StorageBackend>),
-                        canon,
-                        "Local".to_string(),
-                        true,
-                    ))
-                } else {
-                    let path = current_dir.join(&path_str_owned);
-                    let canon = std::fs::canonicalize(&path)?;
-                    if !canon.is_dir() {
-                        anyhow::bail!("Path is not a directory");
-                    }
-                    Ok((
-                        None,
-                        canon,
-                        current_backend.kind().label().to_string(),
-                        false,
-                    ))
-                }
-            })(
-            );
-            let (new_backend, new_dir, label, switched) = match parsed {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    return DirectoryJobOutcome {
-                        path: fallback_path,
-                        result: Err(format!("{:#}", error)),
-                        opened: None,
-                    }
-                }
-            };
-            let backend = new_backend.unwrap_or_else(|| Arc::clone(&current_backend));
+            let (dir, select_path) = App::resolve_backend_jump_target(&backend, target).await;
             let result = backend
-                .list_directory_cancellable(&new_dir, cancel_for_job.clone())
+                .list_directory_cancellable(&dir, cancel_for_job)
                 .await
                 .map_err(|error| format!("{:#}", error));
-            let opened = if switched {
-                Some(crate::tui::events::OpenedBackend {
-                    backend,
-                    ssh_connection: None,
-                    ssh_home: None,
-                    label,
-                })
-            } else {
-                None
-            };
             DirectoryJobOutcome {
-                path: new_dir,
+                path: dir,
                 result,
-                opened,
+                opened: None,
+                select_path,
             }
         };
         self.begin_custom_directory_load(
@@ -2133,6 +2344,8 @@ impl App {
         }
 
         self.entries = entries;
+        let recent = self.current_path_for_input();
+        record_recent_path(&mut self.recent_paths, recent);
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
 
         if let Some(path) = selected_path {
@@ -2271,6 +2484,8 @@ impl App {
         self.sort_directory_entries();
         let entries = self.prepare_directory_entries(&dir);
         self.current_dir = dir;
+        let recent = self.current_path_for_input();
+        record_recent_path(&mut self.recent_paths, recent);
         self.entries = entries;
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         let mut default_idx = 0;
@@ -2355,6 +2570,7 @@ impl App {
                 path: target_for_job,
                 result,
                 opened: None,
+                select_path: None,
             }
         };
         self.begin_custom_directory_load(
@@ -2391,7 +2607,8 @@ impl App {
                 self.apply_opened_backend(opened);
             }
             let preview_before = self.current_preview_path();
-            self.apply_directory_entries(outcome.path, mode, entries, select_path);
+            let final_select_path = outcome.select_path.or(select_path);
+            self.apply_directory_entries(outcome.path, mode, entries, final_select_path);
             if let Some(preview) = preview_before {
                 self.invalidate_preview_cache_for(&preview);
             }
@@ -2419,17 +2636,18 @@ impl App {
             target_path: display_target,
             previous_dir,
             mode: mode.clone(),
-            select_path,
             modal,
             started_at,
             cancel: cancel.clone(),
         });
         let tx = self.event_tx.clone().expect("checked above");
+        let fallback_select_path = select_path;
         tokio::spawn(async move {
             let outcome = job.await;
             if cancel.is_cancelled() {
                 return;
             }
+            let select_path = outcome.select_path.or(fallback_select_path);
             let _ = tx
                 .send(crate::tui::events::TuiEvent::Backend(
                     crate::tui::events::BackendEvent::DirectoryLoaded {
@@ -2438,6 +2656,7 @@ impl App {
                         mode,
                         result: outcome.result,
                         opened: outcome.opened,
+                        select_path,
                     },
                 ))
                 .await;
@@ -2450,6 +2669,8 @@ impl App {
         self.ssh_connection = opened.ssh_connection;
         self.ssh_home = opened.ssh_home;
         self.terminal_info.backend = opened.label;
+        self.recent_paths.clear();
+        self.cancel_path_suggestions();
         if let Some(service) = &self.preview_service {
             service.clear_cache();
         }
@@ -2475,6 +2696,7 @@ impl App {
         mode: DirectoryLoadMode,
         result: std::result::Result<Vec<FileMetadata>, String>,
         opened: Option<crate::tui::events::OpenedBackend>,
+        select_path: Option<PathBuf>,
     ) {
         let Some(pending) = self.pending_directory_load.as_ref() else {
             return;
@@ -2482,7 +2704,6 @@ impl App {
         if pending.activity_id != request_id {
             return;
         }
-        let select_path = pending.select_path.clone();
         let previous_dir = pending.previous_dir.clone();
         self.pending_directory_load = None;
         self.activity = None;
@@ -5575,50 +5796,298 @@ impl App {
         Ok(())
     }
 
-    pub fn complete_path(&mut self) {
-        if self.ssh_connection.is_some() {
+    pub fn start_path_input(&mut self) {
+        self.notify_clear();
+        self.input_mode = InputMode::Path;
+        self.input_value = self.current_path_for_input();
+        self.path_cursor = self.input_value.len();
+        self.path_error = None;
+        self.path_suggestions.clear();
+        self.path_suggestion_index = None;
+        self.path_suggestions_loading = false;
+        self.request_path_suggestions();
+    }
+
+    pub fn cancel_path_suggestions(&mut self) {
+        if let Some(token) = self.path_suggestion_cancel.take() {
+            token.cancel();
+        }
+        self.path_suggestion_request_id = self.path_suggestion_request_id.wrapping_add(1);
+        self.path_suggestions.clear();
+        self.path_suggestion_index = None;
+        self.path_suggestions_loading = false;
+    }
+
+    pub fn cancel_path_input(&mut self) {
+        self.cancel_path_suggestions();
+        self.input_mode = InputMode::Normal;
+        self.input_value.clear();
+        self.path_cursor = 0;
+        self.path_error = None;
+    }
+
+    pub fn finish_path_input(&mut self) {
+        self.cancel_path_suggestions();
+        self.input_mode = InputMode::Normal;
+        self.input_value.clear();
+        self.path_cursor = 0;
+        self.path_error = None;
+        self.view_mode = ViewMode::Explorer;
+        self.focus = Focus::Explorer;
+        self.slideshow_active = false;
+    }
+
+    pub async fn submit_path_input(&mut self, target: String) -> Result<()> {
+        match self.navigate_to(&target).await {
+            Ok(()) => {
+                self.finish_path_input();
+                Ok(())
+            }
+            Err(error) => {
+                self.path_error = Some(format!("{:#}", error));
+                Err(error)
+            }
+        }
+    }
+
+    pub fn path_input_changed(&mut self) {
+        self.path_error = None;
+        self.path_suggestion_index = None;
+        self.request_path_suggestions();
+    }
+
+    pub fn request_path_suggestions(&mut self) {
+        if let Some(token) = self.path_suggestion_cancel.take() {
+            token.cancel();
+        }
+        let request_id = self.path_suggestion_request_id.wrapping_add(1);
+        self.path_suggestion_request_id = request_id;
+        self.path_suggestion_index = None;
+        self.path_suggestions.clear();
+        self.path_suggestions_loading = false;
+
+        let input = self.input_value.clone();
+        if input.is_empty() {
+            self.path_suggestions = recent_path_suggestions(&self.recent_paths);
             return;
         }
-        if self.completions.is_empty() {
-            let path = PathBuf::from(&self.input_value);
-            let (parent, partial) = if self.input_value.ends_with('/') {
-                (path.clone(), "")
-            } else {
-                (
-                    path.parent()
-                        .unwrap_or_else(|| std::path::Path::new("."))
-                        .to_path_buf(),
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                )
-            };
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                let mut matches: Vec<String> = entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with(partial) {
-                            let mut full = e.path().to_string_lossy().to_string();
-                            if e.path().is_dir() {
-                                full.push('/');
-                            }
-                            Some(full)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                matches.sort();
-                if !matches.is_empty() {
-                    self.completions = matches;
-                    self.completion_index = Some(0);
-                    self.input_value = self.completions[0].clone();
+
+        if self.ssh_connection.is_none()
+            && self.backend.kind() == BackendKind::Local
+            && input.starts_with("ssh://")
+        {
+            let config_text = self
+                .path_input_home()
+                .and_then(|home| std::fs::read_to_string(home.join(".ssh").join("config")).ok());
+            self.path_suggestions = ssh_host_suggestions(&input, config_text.as_deref());
+            return;
+        }
+
+        let home = self.path_input_home();
+        let Some(query) = build_path_query(&input, &self.current_dir, home.as_deref()) else {
+            return;
+        };
+        let is_local_fs =
+            self.ssh_connection.is_none() && self.backend.kind() == BackendKind::Local;
+        let Some(tx) = self.event_tx.clone() else {
+            if is_local_fs {
+                match local_path_suggestions(&query) {
+                    Ok(suggestions) => self.path_suggestions = suggestions,
+                    Err(error) => {
+                        log::debug!("Path completion failed: {}", error);
+                    }
                 }
             }
-        } else {
-            let idx = (self.completion_index.unwrap_or(0) + 1) % self.completions.len();
-            self.completion_index = Some(idx);
-            self.input_value = self.completions[idx].clone();
+            return;
+        };
+        self.path_suggestions_loading = true;
+        let token = CancellationToken::new();
+        self.path_suggestion_cancel = Some(token.clone());
+        let backend = Arc::clone(&self.backend);
+        tokio::spawn(async move {
+            let debounce_ms = if is_local_fs { 70 } else { 120 };
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(debounce_ms)) => {}
+                _ = token.cancelled() => return,
+            }
+            if token.is_cancelled() {
+                return;
+            }
+            let result = if is_local_fs {
+                let query_for_job = query.clone();
+                match tokio::task::spawn_blocking(move || local_path_suggestions(&query_for_job))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("Path completion failed: {}", error)),
+                }
+            } else {
+                match backend.list_directory(&query.actual_dir).await {
+                    Ok(entries) => Ok(backend_path_suggestions(&query, &entries)),
+                    Err(error) => {
+                        let text = format!("{:#}", error);
+                        let lower = text.to_ascii_lowercase();
+                        if lower.contains("no such file") || lower.contains("not found") {
+                            Ok(Vec::new())
+                        } else {
+                            Err(text)
+                        }
+                    }
+                }
+            };
+            if token.is_cancelled() {
+                return;
+            }
+            let _ = tx
+                .send(crate::tui::events::TuiEvent::Backend(
+                    crate::tui::events::BackendEvent::PathSuggestions { request_id, result },
+                ))
+                .await;
+        });
+    }
+
+    pub fn apply_path_suggestions_event(
+        &mut self,
+        request_id: u64,
+        result: std::result::Result<Vec<PathSuggestion>, String>,
+    ) {
+        if request_id != self.path_suggestion_request_id {
+            return;
         }
+        self.path_suggestion_cancel = None;
+        self.path_suggestions_loading = false;
+        match result {
+            Ok(suggestions) => {
+                self.path_suggestions = suggestions;
+                self.path_suggestion_index = None;
+            }
+            Err(error) => {
+                self.path_suggestions.clear();
+                self.path_suggestion_index = None;
+                self.path_error = Some(format!("Cannot list directory: {}", error));
+            }
+        }
+    }
+
+    pub fn move_path_suggestion(&mut self, delta: isize) {
+        if self.path_suggestions.is_empty() {
+            self.path_suggestion_index = None;
+            return;
+        }
+        let len = self.path_suggestions.len() as isize;
+        let index = match self.path_suggestion_index {
+            Some(current) => (current as isize + delta).rem_euclid(len) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    (len - 1) as usize
+                }
+            }
+        };
+        self.path_suggestion_index = Some(index);
+    }
+
+    pub fn selected_path_target(&self) -> String {
+        self.path_suggestion_index
+            .and_then(|index| self.path_suggestions.get(index))
+            .map(|suggestion| suggestion.value.clone())
+            .unwrap_or_else(|| self.input_value.clone())
+    }
+
+    pub fn complete_path(&mut self) {
+        let suggestion = self
+            .path_suggestion_index
+            .and_then(|index| self.path_suggestions.get(index))
+            .or_else(|| self.path_suggestions.first())
+            .cloned();
+        let Some(suggestion) = suggestion else {
+            return;
+        };
+        self.input_value = suggestion.value;
+        self.path_cursor = self.input_value.len();
+        self.path_error = None;
+        self.request_path_suggestions();
+    }
+
+    pub fn path_cursor_left(&mut self) {
+        self.path_cursor = prev_char_boundary(&self.input_value, self.path_cursor);
+    }
+
+    pub fn path_cursor_right(&mut self) {
+        self.path_cursor = next_char_boundary(&self.input_value, self.path_cursor);
+    }
+
+    pub fn path_cursor_home(&mut self) {
+        self.path_cursor = 0;
+    }
+
+    pub fn path_cursor_end(&mut self) {
+        self.path_cursor = self.input_value.len();
+    }
+
+    pub fn path_insert_text(&mut self, text: &str) {
+        let cursor = clamp_char_boundary(&self.input_value, self.path_cursor);
+        self.input_value.insert_str(cursor, text);
+        self.path_cursor = cursor + text.len();
+        self.path_input_changed();
+    }
+
+    pub fn path_backspace(&mut self) {
+        let cursor = clamp_char_boundary(&self.input_value, self.path_cursor);
+        let previous = prev_char_boundary(&self.input_value, cursor);
+        if previous != cursor {
+            self.input_value.drain(previous..cursor);
+            self.path_cursor = previous;
+            self.path_input_changed();
+        }
+    }
+
+    pub fn path_delete(&mut self) {
+        let cursor = clamp_char_boundary(&self.input_value, self.path_cursor);
+        let next = next_char_boundary(&self.input_value, cursor);
+        if next != cursor {
+            self.input_value.drain(cursor..next);
+            self.path_cursor = cursor;
+            self.path_input_changed();
+        }
+    }
+
+    pub fn path_clear(&mut self) {
+        self.input_value.clear();
+        self.path_cursor = 0;
+        self.path_input_changed();
+    }
+
+    pub fn path_delete_word(&mut self) {
+        let cursor = clamp_char_boundary(&self.input_value, self.path_cursor);
+        if cursor == 0 {
+            return;
+        }
+        let mut start = cursor;
+        while start > 0 {
+            let previous = prev_char_boundary(&self.input_value, start);
+            let ch = self.input_value[previous..start].chars().next();
+            if !ch.map(|c| c.is_whitespace()).unwrap_or(false) {
+                break;
+            }
+            start = previous;
+        }
+        while start > 0 {
+            let previous = prev_char_boundary(&self.input_value, start);
+            let ch = self.input_value[previous..start].chars().next();
+            if ch.map(|c| c.is_whitespace()).unwrap_or(false) {
+                break;
+            }
+            start = previous;
+        }
+        self.input_value.drain(start..cursor);
+        self.path_cursor = start;
+        self.path_input_changed();
+    }
+
+    pub fn path_input_cursor_layout(&self, width: usize) -> (String, String, String) {
+        input_cursor_layout(&self.input_value, self.path_cursor, width)
     }
 
     pub fn open_file_info_for_path(&mut self, path: PathBuf) {

@@ -16,12 +16,13 @@
 | データ | パス | 性質 |
 |---|---|---|
 | ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | 削除しても自動再生成される |
-| OneDrive 認証トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`） | 削除すると再認証が必要 |
+| OneDrive 認証トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時: macOS `~/Library/Application Support/tmado/onedrive_token.json`、その他 `~/.local/state/tmado/onedrive_token.json`） | 削除すると再認証が必要 |
 
-- 解決処理は `src/core/paths.rs` に集約する。`XDG_*` が空文字列の場合は未設定として HOME 配下へフォールバックする。
+- 解決処理は `src/core/paths.rs` に集約する。`XDG_*` が空文字列の場合は未設定としてフォールバックする。
+- macOS で `XDG_STATE_HOME` が未設定の場合、OneDrive トークンは Apple 標準の Application Support 配下へ保存する（`~/.local/state` が利用できない環境でも認証できるようにするため）。旧 `~/.local/state/tmado/onedrive_token.json` が存在し新パスに無い場合は読み込みのみフォールバックし、更新時は新パスへ保存する。
 - `XDG_CACHE_HOME` / `XDG_STATE_HOME` / `HOME` のいずれも解決できない場合、キャッシュは無効化して継続し、OneDrive 認証は明示エラーにする。
 - CWD や設定ディレクトリに実行時 DB を作らない。旧版の `./dd4x_cache.db` や `~/.cache/tmado/metadata.db` は読まない・移行しない。
-- 認証トークンは Unix で `0600` に設定し、既存ファイルの権限も保存時に補正する。
+- 認証トークンは Unix で `0600` に設定し、既存ファイルの権限も保存時に補正する。保存は同一ディレクトリ内の一時ファイルへの書き込み後に `rename` する原子的な方式とし、失敗時は対象パスを含むエラーを返す。
 
 ## キャッシュ DB
 
