@@ -2047,14 +2047,14 @@ impl App {
             self.directory_entries_dir = Some(self.current_dir.clone());
         }
         self.directory_entries = raw_entries;
-        let entries = self.prepare_directory_entries(&self.current_dir, self.directory_entries.clone());
+        self.sort_directory_entries();
+        let entries = self.prepare_directory_entries(&self.current_dir);
         
         let mut default_idx = 0;
         if self.config.show_dotdot && self.current_dir.parent().is_some() { default_idx += 1; }
         if self.config.show_current { default_idx += 1; }
 
         self.entries = entries;
-        self.sort_entries();
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         
         if let Some(path) = selected_path {
@@ -2107,22 +2107,24 @@ impl App {
         result
     }
 
-    fn prepare_directory_entries(
-        &self,
-        dir: &Path,
-        mut entries: Vec<FileMetadata>,
-    ) -> Vec<FileMetadata> {
-        if !self.config.show_hidden {
-            entries.retain(|e| {
-                e.path
-                    .file_name()
-                    .map(|name| !name.to_string_lossy().starts_with('.'))
-                    .unwrap_or(true)
-            });
-        }
+    fn prepare_directory_entries(&self, dir: &Path) -> Vec<FileMetadata> {
+        let show_hidden = self.config.show_hidden;
         let needle = self.name_filter.trim().to_lowercase();
-        if !needle.is_empty() {
-            entries.retain(|e| {
+        let mut entries: Vec<FileMetadata> = self
+            .directory_entries
+            .iter()
+            .filter(|e| {
+                if !show_hidden
+                    && e.path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().starts_with('.'))
+                        .unwrap_or(false)
+                {
+                    return false;
+                }
+                if needle.is_empty() {
+                    return true;
+                }
                 let file_name = e
                     .path
                     .file_name()
@@ -2130,8 +2132,11 @@ impl App {
                     .unwrap_or_default();
                 let display = e.display_name.as_deref().unwrap_or("").to_lowercase();
                 file_name.contains(&needle) || display.contains(&needle)
-            });
-        }
+            })
+            .cloned()
+            .collect();
+        // directory_entries is kept sorted; filtering preserves order. Prepend
+        // the virtual entries without re-sorting the whole filtered list.
         let mut extra = Vec::new();
         if self.config.show_dotdot {
             if let Some(parent) = dir.parent() {
@@ -2185,10 +2190,10 @@ impl App {
         }
         self.directory_entries_dir = Some(dir.clone());
         self.directory_entries = raw_entries;
-        let entries = self.prepare_directory_entries(&dir, self.directory_entries.clone());
+        self.sort_directory_entries();
+        let entries = self.prepare_directory_entries(&dir);
         self.current_dir = dir;
         self.entries = entries;
-        self.sort_entries();
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         let mut default_idx = 0;
         if self.config.show_dotdot && self.current_dir.parent().is_some() {
@@ -2527,6 +2532,7 @@ impl App {
             self.sort_by = by;
             self.sort_direction = Self::default_sort_direction(by);
         }
+        self.sort_directory_entries();
         self.resort_preserving_selection();
     }
 
@@ -2549,9 +2555,8 @@ impl App {
             .and_then(|index| self.entries.get(index))
             .map(|entry| entry.path.clone());
         self.name_filter = filter;
-        let entries = self.prepare_directory_entries(&self.current_dir, self.directory_entries.clone());
+        let entries = self.prepare_directory_entries(&self.current_dir);
         self.entries = entries;
-        self.sort_entries();
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         let mut default_idx = 0;
         if self.config.show_dotdot && self.current_dir.parent().is_some() {
@@ -2599,41 +2604,58 @@ impl App {
         }
     }
 
+    fn sort_file_slice(&self, to_sort: &mut [FileMetadata]) {
+        if to_sort.is_empty() {
+            return;
+        }
+        let dir = self.sort_direction;
+        match self.sort_by {
+            SortBy::Name => to_sort.sort_by(|a, b| {
+                let name_a = a
+                    .display_name
+                    .as_deref()
+                    .map(std::ffi::OsStr::new)
+                    .unwrap_or_else(|| a.path.file_name().unwrap_or_default());
+                let name_b = b
+                    .display_name
+                    .as_deref()
+                    .map(std::ffi::OsStr::new)
+                    .unwrap_or_else(|| b.path.file_name().unwrap_or_default());
+                let primary = name_a.cmp(name_b);
+                let primary = if dir == SortDirection::Ascending { primary } else { primary.reverse() };
+                primary.then_with(|| a.path.cmp(&b.path))
+            }),
+            SortBy::Size => to_sort.sort_by(|a, b| {
+                let primary = b.size.cmp(&a.size);
+                let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
+                primary.then_with(|| a.path.cmp(&b.path))
+            }),
+            SortBy::Date => to_sort.sort_by(|a, b| {
+                let primary = b.modified.cmp(&a.modified);
+                let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
+                primary.then_with(|| a.path.cmp(&b.path))
+            }),
+        }
+    }
+
+    fn sort_directory_entries(&mut self) {
+        if self.directory_entries.is_empty() {
+            return;
+        }
+        let mut entries = std::mem::take(&mut self.directory_entries);
+        self.sort_file_slice(&mut entries);
+        self.directory_entries = entries;
+    }
+
     pub fn sort_entries(&mut self) {
         if self.entries.is_empty() { return; }
         let mut skip = 0;
         if self.config.show_dotdot && self.current_dir.parent().is_some() { skip += 1; }
         if self.config.show_current { skip += 1; }
         if self.entries.len() > skip {
-            let to_sort = &mut self.entries[skip..];
-            let dir = self.sort_direction;
-            match self.sort_by {
-                SortBy::Name => to_sort.sort_by(|a, b| {
-                    let name_a = a
-                        .display_name
-                        .as_deref()
-                        .map(std::ffi::OsStr::new)
-                        .unwrap_or_else(|| a.path.file_name().unwrap_or_default());
-                    let name_b = b
-                        .display_name
-                        .as_deref()
-                        .map(std::ffi::OsStr::new)
-                        .unwrap_or_else(|| b.path.file_name().unwrap_or_default());
-                    let primary = name_a.cmp(name_b);
-                    let primary = if dir == SortDirection::Ascending { primary } else { primary.reverse() };
-                    primary.then_with(|| a.path.cmp(&b.path))
-                }),
-                SortBy::Size => to_sort.sort_by(|a, b| {
-                    let primary = b.size.cmp(&a.size);
-                    let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
-                    primary.then_with(|| a.path.cmp(&b.path))
-                }),
-                SortBy::Date => to_sort.sort_by(|a, b| {
-                    let primary = b.modified.cmp(&a.modified);
-                    let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
-                    primary.then_with(|| a.path.cmp(&b.path))
-                }),
-            }
+            let mut entries = std::mem::take(&mut self.entries);
+            self.sort_file_slice(&mut entries[skip..]);
+            self.entries = entries;
         }
     }
 
