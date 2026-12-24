@@ -52,11 +52,40 @@
 - SSH モードでリモートシェルコマンドとリモート cwd が使われること
 - 同じ `.` で既に Terminal が開いている場合に新規作成せず再アタッチすること
 
-## 4. 懸念点
+## 4. 懸念点の深掘り
 
-- `$SHELL` はユーザー環境依存であり、空文字・存在しないパス・引数付き文字列の扱いを統一する必要がある。既存実装同様、実行ファイルパスとして扱い、失敗時は TaskFailure に詳細を出す
-- `.` が `show_current = false` で一覧に表示されない設定では、マウス/キーで `.` を選択できないためシェルを開く導線がない。必要なら ActionMenu の Tools に常設の `Open Shell Here` を追加するか、`show_current` と独立したキーを設けるかを別途決める
-- Preview のダブルクリックは「ファイル編集」と「シェル起動」で意味が変わるため、タイトル/Guide の表示で誤認を防ぐ
-- Terminal 起動直後は接続・シェル起動完了までペインが空になる既存課題がある（`docs/loading-indicators-design.md` の Terminal 起動プレースホルダ未実装）。今回の設計では起動処理自体は既存経路を使う
-- `.` で起動したシェルと、同じディレクトリを対象にした別タスクの Terminal がパスキーで衝突しないか、`terminals` のキー設計を確認する必要がある
-- セキュリティ上、`$SHELL` / `[storage.ssh].shell_command` はユーザー設定由来のコマンドとして既存方針どおり扱い、シェル文字列の追加クォートは行わない（既存の `remote_shell_command` の仕様に合わせる）
+### 4.1 `$SHELL` / リモートシェルの解決とフォールバック
+
+- Local の `$SHELL` は環境依存。空文字・未設定時は `/bin/bash` にフォールバックする。`/bin/zsh -l` のように引数付きの値が入っている場合、現在の `TerminalSession::new` は単一の実行ファイルパスとして扱うため起動に失敗する。実行ファイルパスとして扱う方針を維持し、失敗時は TaskFailure に詳細を出して通知する（引数分割は行わない）
+- `$SHELL` が存在しないパスを指す場合も同様に失敗を通知する。存在チェックで別シェルへ暗黙フォールバックするかは環境差が大きいため、未設定時のみ `/bin/bash` とする
+- SSH は `[storage.ssh].shell_command` があればそれを優先し、なければリモート `$SHELL` を使う既存 `remote_shell_command` の挙動を維持する。リモートシェル起動失敗・権限エラーは既存の Task 失敗詳細に出す
+- シェル起動時の cwd: Local は `current_dir`、SSH は既存の `cd -- '<remote cwd>'` ラップを使う。SSH のローカル PTY cwd にはリモートパスを設定しない
+
+### 4.2 仮想バックエンドでは `.` シェルを許可しない
+
+- OneDrive / SharePoint / rclone の `current_dir` は仮想パスであり、ローカルシェルの cwd にはできない
+- `.` の Edit/シェル起動は **Local と SSH のみ**許可し、それ以外のバックエンドでは ActionMenu の Edit と `e` / ダブルクリックを無効化または「Shell is not available on <backend>」と通知する
+- これは新規ファイル作成を Terminal / Shell Action に委譲する場合の制約（クラウドでは空ファイルを作れない）にも直結する。[`new-file-delegation-design.md`](new-file-delegation-design.md) と整合させる
+
+### 4.3 `show_current = false` の導線
+
+- `.` が非表示の設定では `.` を選択できず、Explorer の `e` / Preview のダブルクリックからシェルへ入れない
+- 代替として ActionMenu の Tools に常設の `Open Shell Here` を追加するか、ユーザー定義 Shell Action を使う運用にする。`Open Shell Here` を追加する場合、選択中エントリに依存せず `current_dir` で Local/SSH シェルを起動し、実装を `open_current_dir_shell()` に集約する
+
+### 4.4 画像プレビューガードとの関係
+
+- 通常ファイルの Edit は画像表示中にブロックする既存仕様を維持する
+- `.` のシェル起動は画像編集ではないため、`is_image_preview_active()` のガードより先に「`path == current_dir` なら Shell」を判定して許可する
+- ただし Preview 上で選択中パスが `.` でない場合は従来どおり画像ガードが効く。`open_editor_target` の `is_current` 判定と `preview_target_is_shell_openable` を共通化し、入口間で判定がずれないようにする
+
+### 4.5 Terminal のパスキーと再アタッチ
+
+- `terminals` は `target_path` をキーにしている。現在ディレクトリのシェルは `current_dir` をキーにし、同じディレクトリで再度シェルを開くと既存セッションへ再アタッチされる
+- ファイル編集のターゲットはファイルパスなので衝突しないが、ユーザー定義 Action の PTY ターゲット（`__action_...`）や他のタスクと同一ディレクトリを共有した場合の扱いをテストする
+- シェル終了後は既存の `poll_terminal_tasks` が Refresh するため、Terminal で作成したファイルは終了後に一覧へ反映される。デタッチ後はバックグラウンド継続し、再度 `.` の Edit で再アタッチできる
+
+### 4.6 セキュリティ
+
+- `$SHELL` / `[storage.ssh].shell_command` はユーザー自身の設定・環境由来のコマンドとして既存方針どおり扱い、追加のサニタイズは行わない
+- パスや cwd はシェル文字列に連結せず、既存の `ssh::remote_shell_command` の `cd -- '<quoted path>'` 経路を使う
+- ユーザー定義 Shell Action で新規ファイルを作る場合は、`{1:...}` がシェルクォートされない既存仕様に注意する（[`new-file-delegation-design.md`](new-file-delegation-design.md) 参照）

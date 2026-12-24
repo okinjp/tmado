@@ -534,9 +534,29 @@ pub enum TaskData {
    - 失敗時に元のディレクトリ・一覧が維持されること
    - E2E でディレクトリ遷移中の StatusBar / タイトル表示を確認
 
-### 8.5 懸念点
+### 8.5 懸念点の深掘り
 
-- 全経路を非同期化すると、`Esc` キャンセル・連続入力・Refresh の競合状態が増える。`request_id` と `previous_dir` の管理を共通化しないと、古い結果が新しい画面へ適用される恐れがある
-- バックエンド切替（特に SSH 接続や OneDrive/SharePoint discovery）は `list_directory` だけでなく接続処理も時間がかかるため、Activity の開始位置を接続前まで前倒しする必要がある
-- 非同期化により既存テストの同期前提（`refresh().await` 後即座に entries を検証するテスト）が影響を受ける可能性がある。テスト用の同期フォールバックを維持しつつ、TUI 実動作では非同期ローダーを通す必要がある
-- ローディング中に古い一覧を操作可能にすると、遷移先と操作対象が食い違う危険がある。無効化するか、操作時に新しい遷移要求へ置き換えるかを明確にする必要がある
+#### 8.5.1 同期処理から非同期化する際の状態管理
+
+- `open_path_location()` は現在 `current_dir` を先に更新してから `begin_directory_load_from()` を呼ぶ。読み込み中に `Esc` でキャンセルした場合、`pending_directory_load` は消えるが `current_dir` は遷移先のまま残り、一覧は旧ディレクトリのままという不整合になり得る
+- 設計では Navigate 時に `current_dir` を確定前に書き換えず、`PendingDirectoryLoad.target_path` を表示用に使い、成功時のみ `current_dir` を更新する。既存の `open_path_location` / `open_task_at` など前倒し更新している箇所も統一する
+- `cancel_activity()` は `pending_directory_load.previous_dir` を復元できるようにし、古い要求の `DirectoryLoaded` は `activity_id` 不一致で破棄する。連続で遷移した場合は最新の要求だけを採用する
+- 読み込み中に旧一覧の操作を許可すると、操作対象と表示先が食い違う。**旧一覧は表示したまま操作を抑止**するか、操作時に新しい遷移要求へ置き換えるかをどちらかに統一する（推奨: 旧一覧は操作不可、キーは `Esc` キャンセルのみ受け付ける）
+
+#### 8.5.2 Activity の tick と描画
+
+- 現状 `next_tick_delay()` は `preview_loading` / 通知 / マーキー / タスク実行中 / アクティブ Terminal は見るが、`app.activity` だけでは短い tick を返さない。そのため StatusBar の `⠋` が回らず、Activity 中に再描画も起きにくい
+- `activity.is_some()` の間は `preview.loading_animation_ms`（既定 120ms）で tick を返し、フレームを進める。`preview.loading_animation = false` の場合は静止表示（または初期フレーム固定）とする
+- 通知が優先表示される間は StatusBar の Activity が隠れるが、Explorer タイトルの `Files [Loading...]` は残すため、狭い画面でもローディングを認識できるようにする
+
+#### 8.5.3 バックエンド切替と接続時間
+
+- `navigate_to()` で `od://` / `rc://` / `ssh://` へ切り替える場合、トークン読込・設定読込・SSH 接続・OneDrive/SharePoint の discovery が発生する。現在はバックエンド生成をその場で `await` してから `refresh` するため、Activity を出す前に UI が止まり得る
+- `navigate_to` のバックエンド解決もバックグラウンド化し、開始時点で `Connecting...` / `Loading...` を表示する。SSH は `SshBackend::connect` の完了を `BackendConnected` 系イベントで受け取る（[`loading-indicators-design.md`](loading-indicators-design.md) の既存方針を踏襲）
+- 接続中に `Esc` でキャンセルしても、バックグラウンド接続処理自体は完了して結果が破棄される（真の中断は SshBackend のキャンセル対応が必要）。キャンセル後は元のバックエンド・一覧を維持する
+
+#### 8.5.4 既存テストへの影響
+
+- 多くの既存テストは `App::new`（`event_tx = None`）で `refresh().await` を直接呼び、完了直後に `entries` を検証している。同期フォールバックを残すため影響を抑えられるが、`event_tx` ありのテストは `DirectoryLoaded` イベントを明示的に配送する必要がある
+- `activate_selected_entry` / `go_to_parent` の挙動を非同期化すると、既存の E2E テストの「キー送信直後に screen を見る」待ち条件と、`FileChanged` と競合するケースを再確認する必要がある
+- 遅延 mock を使った Activity 表示テストでは、完了前の `pending_directory_load` / `activity` / Explorer タイトルを検証するタイミングを明示的に待つ

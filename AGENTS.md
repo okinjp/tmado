@@ -199,7 +199,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 |---|---|
 | [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) | Backend Operation / Shell Action / capability / 任意 sudo の設計 |
 | [`docs/cache-storage-design.md`](docs/cache-storage-design.md) | キャッシュ DB・状態データの保存先、TTL/LRU 整理、障害時フォールバック |
-| [`docs/create-empty-file-design.md`](docs/create-empty-file-design.md) | 空の新規ファイル作成 Backend Operation と排他・上書き方針 |
+| [`docs/new-file-delegation-design.md`](docs/new-file-delegation-design.md) | 空ファイル作成を Terminal / ユーザー定義 Shell Action に委譲する方針と懸念 |
 | [`docs/current-directory-shell-design.md`](docs/current-directory-shell-design.md) | カレントディレクトリ (.) の Edit を既定シェル Terminal 起動へ置き換える設計 |
 | [`docs/edit-recovery-design.md`](docs/edit-recovery-design.md) | Edit/Terminal のエスケープ、デタッチ、復帰設計 |
 | [`docs/file-info-popup-design.md`](docs/file-info-popup-design.md) | ファイル情報ポップアップと取得項目 |
