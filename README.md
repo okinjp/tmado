@@ -178,6 +178,19 @@ od://shared/...                              共有されたファイル・フ�
 tmado --path rc://myremote/documents
 ```
 
+### クラウドバックエンド共通の制限
+
+rclone / OneDrive / SharePoint では以下は利用できません。
+
+- Shell Action（`Archive (tar.gz)` / `Create symlink` / ユーザー定義 Shell Action）
+- sudo 実行（`elevation`）
+- Chmod / Chown
+- POSIX メタデータ（mode / owner / group など）の表示
+- 空の新規ファイル作成の組み込み操作
+- バックエンド間コピー
+
+Copy / Move / Rename / Mkdir / Delete は利用できます。
+
 ### キー操作
 
 #### エクスプローラー画面
@@ -477,6 +490,8 @@ marquee_max_cycles = 2
 既定 Action は、バックエンド API を使う **Backend Operation** と、Local/SSH 向けの **Shell Action** に分かれています。
 
 - Backend Operation（全バックエンド、capability に応じて有効化）: `Copy` / `Move` / `Delete` / `Chmod` / `Chown`。`operation` で指定します
+  - `Copy` / `Move` / `Rename` / `Mkdir` / `Delete` は rclone / OneDrive / SharePoint でも利用できます
+  - `Chmod` / `Chown` は Local / SSH のみです
 - Shell Action（Local / SSH のみ）: `command` テンプレートで任意コマンドを実行します。既定例は `Archive (tar.gz)` と `Create symlink`。OneDrive/rclone では無効理由付きで ActionMenu に表示されます
 
 ```toml
@@ -496,7 +511,8 @@ overwrite = true
 backends = ["local", "ssh", "rclone", "onedrive"]
 ```
 
-- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"` はバックエンド API を使い、進捗・キャンセル・失敗詳細を管理します。`backends` で対象バックエンドを限定できます
+- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"` はバックエンド API を使い、進捗・キャンセル・失敗詳細を管理します。`backends` で対象バックエンドを限定できますが、バックエンドが未対応の操作を有効にすることはできません
+- クラウドバックエンド（rclone / OneDrive / SharePoint）での非対応操作と、カスタム Action 作成時の制約は「クラウドバックエンド共通の制限」を参照してください。実装上の細かい差分は開発者向けドキュメント [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) に記載しています
 - `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、Local/SSH の通常実行ではネイティブ操作、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存せず、通常の端末プロンプトを使います
 - `[[actions]]` は Action 一覧を置き換えます。既定 Action を残して追加する場合は `[[extra_actions]]` を使ってください
 - Shell Action の `command` では `{0}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます

@@ -110,9 +110,9 @@ pub struct BackendCapabilities {
 | Backend | shell | copy/move/rename/mkdir/delete | POSIX chmod/chown | 備考 |
 |---|---:|---:|---:|---|
 | Local | true | 実装 | 実装 | `elevation=true`。`tokio::fs` / `spawn_blocking`、メタデータ保持可 |
-| SSH (SFTP) | true | 実装 | `SETSTAT` 実装後に true | `elevation=true`（リモート sudo）。copy は SFTP 読み書き（将来 remote `cp` 高速化可） |
-| rclone | false | 実装 | false | `elevation=false`。`rclone copy` / `moveto` / `delete` / `mkdir` を引数配列で実行 |
-| OneDrive | false | 実装 | false | `elevation=false`。Graph API の copy / move / delete / mkdir。copy は非同期監視 |
+| SSH (SFTP) | true | 実装 | 実装（`SETSTAT`） | `elevation=true`（リモート sudo）。copy は SFTP 読み書き |
+| rclone | false | 実装 | false | `elevation=false`。`rclone` CLI を引数配列で実行（詳細は §11） |
+| OneDrive | false | 実装 | false | `elevation=false`。Graph API の copy / move / delete / mkdir。copy は非同期監視（詳細は §11） |
 
 ### 3.2 操作インターフェース
 
@@ -844,3 +844,105 @@ pub struct ScopedPath {
 - 競合時の自動リネーム（`file (1).txt`）等の高度な衝突解決（MVPは error/overwrite）
 - 生成済みユーザー設定の自動アップグレード/マージ（既存ファイルは尊重し、
   テンプレート更新はリリースノート/サンプルで案内する）
+
+## 11. バックエンド別実装差分（Action 作成者・開発者向け）
+
+この節は、ユーザー定義 Action の `operation` / `backends` を設計・追加する人向けの
+現行実装の詳細です。利用者向けの共通制約は README の「クラウドバックエンド共通の制限」に
+集約しています。
+
+### 11.1 rclone / OneDrive の capability
+
+`BackendCapabilities` は rclone と OneDrive / SharePoint で同一です。
+
+| Backend | shell | posix_metadata | create_dir | rename | copy | move_items | recursive_delete | chmod | chown | elevation |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| rclone | false | false | true | true | true | true | true | false | false | false |
+| OneDrive / SharePoint | false | false | true | true | true | true | true | false | false | false |
+
+そのため ActionMenu 上の有効・無効も共通です。
+
+| Action | rclone | OneDrive / SharePoint | 無効理由の例 |
+|---|---:|---:|---|
+| Copy / Move / Delete | 有効 | 有効 | — |
+| Rename / Mkdir（ユーザー定義 Backend Operation） | 有効 | 有効 | — |
+| Chmod / Chown | 無効 | 無効 | `chmod is not supported on ...` |
+| Archive / Create symlink / カスタム Shell Action | 無効 | 無効 | `Shell action is not available on ...` |
+| `elevation = "sudo"` の Backend Operation / Shell Action | 無効 | 無効 | `Elevation is not supported on ...` |
+| `elevation = "optional"` | 通常実行のみ | 通常実行のみ | sudo トグルは表示しない |
+
+- `backends = ["local", "ssh", "rclone", "onedrive"]` のように列挙しても、capability が
+  false の操作・Action は有効になりません。`backends` は「対応バックエンドの中から
+  対象を絞る」ためのフィルタです。
+- Shell Action は `capabilities().shell == true` かつ `BackendKind::Local | Ssh` の
+  場合のみ実行できます。rclone / OneDrive を `backends` に追加しても実行されません。
+- 新規空ファイル作成の Backend Operation は存在しません（§「新規ファイル作成の
+  Terminal / Shell Action 委譲設計」参照）。
+- バックエンド間コピー（Local → rclone / OneDrive など）は未実装です。同一バックエンド内の
+  Copy / Move のみ利用できます。
+
+### 11.2 rclone 実装の詳細
+
+- 外部の `rclone` コマンドを PATH から起動します（シェル経由ではなく引数配列）。
+- パスは `rc://<remote>/<path>`。1つの `RcloneBackend` は1つの remote に固定されます。
+  異なる rclone remote 間の copy/move は同一バックエンド操作では行えません。
+- 低レベル操作:
+  - 一覧: `rclone lsjson --hash <remote>:<path>`
+  - メタデータ: 親ディレクトリの `lsjson` 結果から名前を検索
+  - ハッシュ: `lsjson` の `Hashes` のうち最初の1件。存在しなければエラー
+  - 読込: `rclone cat` / 範囲読込は `rclone cat --offset N --count L`
+  - 書込: `rclone rcat`、削除: `rclone deletefile`
+- バックエンド操作:
+  - `create_dir`: `rclone mkdir`。`recursive` 引数は現行実装では使用しません
+  - `rename`: 宛先が存在し `overwrite = false` ならエラー。`overwrite = true` は
+    宛先を `purge` / `deletefile` してから `moveto`。`overwrite = false` の上書きは拒否
+  - `delete_entry`: ディレクトリ + `recursive = true` は `purge`、非再帰は `rmdir`、
+    ファイルは `deletefile`
+  - `copy_entry`: ディレクトリは `CopyOptions::recursive = true` が必要。
+    既定の Copy Action は `recursive = true`。宛先が存在し `overwrite = false` ならエラー
+  - `move_entry`: `moveto`。宛先が存在し `overwrite = false` ならエラー
+  - `set_mode` / `set_owner`: 明示的に非対応エラー
+- symlink 判定は常に false（`lsjson` の情報からは判定しない）。
+- キャンセル: 一覧の `lsjson` と copy/move/delete の子プロセスは `kill_on_drop` を付け、
+  キャンセル時に `kill` + `wait` で回収します。
+- プレビューは `PreviewPolicy::Remote`、キャッシュ scope は `rc://<remote>` です。
+
+### 11.3 OneDrive / SharePoint 実装の詳細
+
+- Microsoft Graph API を HTTP クライアントで呼び出します。仮想パスは
+  `od://onedrive/...`、`od://sites/<site>/<library>/...`、`od://shared/...` です。
+- 複数ドライブ（OneDrive / SharePoint サイトのライブラリ / Shared）を1つの
+  バックエンドで扱えます。
+- 低レベル操作:
+  - 一覧: Graph の children API。ページング（`@odata.nextLink`）対応
+  - メタデータ: drive item API / shared item API
+  - ハッシュ: Graph の SHA-1 ハッシュ（取得可能な場合）
+  - 読込・書込・削除は Graph の content / delete API
+- バックエンド操作:
+  - `create_dir`: `recursive = false` は指定パスの最終要素のみ作成。
+    `recursive = true` は不足している親ディレクトリを順に作成。仮想ルートや
+    ドライブルートの作成は拒否
+  - `delete_entry`: `recursive = false` でディレクトリを指定した場合は明示エラー。
+    `recursive = true` は Graph の delete（フォルダは再帰削除）。ドライブ root の削除は拒否
+  - `copy_entry`: Graph の copy API を開始し、返却された monitor URL を polling して完了待ち。
+    `CopyOptions::recursive` は現行実装では参照せず、フォルダも Graph 側で再帰コピーされる
+  - `move_entry` / `rename_entry`: 同一ドライブ内は item の `PATCH`。異なるドライブ間は
+    copy 完了後に元アイテムを削除。`overwrite = false` で宛先が存在すればエラー、
+    `overwrite = true` は宛先を先に削除
+  - 共有アイテム（`od://shared/...`）は item ID ベースで操作
+  - `set_mode` / `set_owner`: 明示的に非対応エラー
+- symlink 判定は常に false。POSIX の mode / uid / gid は取得しません。
+- キャンセル: 一覧は HTTP future の drop、copy monitor は `OperationContext::check_cancel` で
+  キャンセルを確認します。バックエンド切替を伴うディレクトリ遷移は、接続・一覧成功後にのみ
+  新しいバックエンドを反映します。
+- プレビューは `PreviewPolicy::Remote`、キャッシュ scope は drive 単位です。
+
+### 11.4 差分を追加・変更するときのチェックリスト
+
+- `BackendCapabilities` を変更する場合は、README の共通制限と ActionMenu の無効理由テストを
+  同時に更新する。
+- 操作の引数（`overwrite` / `recursive` など）の意味をバックエンド間で揃えるか、
+  差がある場合はこの節に明記する。
+- rclone / OneDrive のどちらかだけが対応する操作を追加する場合は、利用者向け README に
+  バックエンド別の説明を追加し、ここに実装差分を書く。
+- 新規ファイル作成やバックエンド間転送を追加する場合は、別途設計ドキュメントを作成する。

@@ -89,6 +89,8 @@ tmado.toml.sample    全設定のコメント付きサンプル
 | OneDrive / SharePoint | `od://onedrive/...`, `od://sites/<site>/<library>/...`, `od://shared/...` | ○ | ○ | ○ | ○ | ○ | ○ | - | - | - |
 
 - capability は `BackendCapabilities` で表現し、未対応操作は明示エラーにします。
+- rclone と OneDrive / SharePoint は capability が同一です（`shell` / `posix_metadata` / `chmod` / `chown` / `elevation` は false、`create_dir` / `rename` / `copy` / `move_items` / `recursive_delete` は true）。
+- バックエンドごとの実装条件（再帰コピー・削除、上書き、仮想ルート制約、キャンセル、ハッシュ取得元など）とユーザー定義 Action 作成者向けの制約は [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) の「バックエンド別実装差分」を参照してください。
 - SSH は OpenSSH バイナリと SFTP サブシステムを使い、リモートに tmado は不要です。
 
 ### 設計方針・不変条件
