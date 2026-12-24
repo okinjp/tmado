@@ -38,6 +38,7 @@ use components::search::SearchComponent;
 use components::task::TaskComponent;
 use components::quit_confirm::QuitConfirmComponent;
 use components::loading_popup::LoadingPopupComponent;
+use components::delete_confirm::DeleteConfirmComponent;
 use crate::tui::ui::{rect_contains, InputLayer};
 use crate::tui::events::{TuiEvent, BackendEvent};
 use crate::core::ssh::SshCliOptions;
@@ -206,6 +207,7 @@ async fn run_app(mut app: App) -> Result<()> {
     let mut task = TaskComponent::new();
     let mut quit_confirm = QuitConfirmComponent::new();
     let mut loading_popup = LoadingPopupComponent::new();
+    let mut delete_confirm = DeleteConfirmComponent::new();
 
     let mut ssh_watcher: Option<SshWatcher> = None;
     let mut ssh_watch_key: Option<(PathBuf, SshConnectionSpec)> = None;
@@ -272,6 +274,7 @@ async fn run_app(mut app: App) -> Result<()> {
                 guide_overlay.draw(f, f.area(), &mut app);
                 file_info.draw(f, f.area(), &mut app);
                 quit_confirm.draw(f, f.area(), &mut app);
+                delete_confirm.draw(f, f.area(), &mut app);
                 loading_popup.draw(f, f.area(), &mut app);
             })?;
             drop(_io_guard);
@@ -316,6 +319,13 @@ async fn run_app(mut app: App) -> Result<()> {
                     // the active layer and never fall through to underlying views.
                     if app.loading_popup_visible() {
                         let msg = loading_popup.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.pending_delete_confirm.is_some() {
+                        let msg = delete_confirm.handle_event(&event, &mut app).await?;
                         if handle_message(&mut app, msg) {
                             break;
                         }
@@ -690,6 +700,8 @@ fn detach_terminal(app: &mut App) {
 fn active_input_layer(app: &App) -> InputLayer {
     if app.loading_popup_visible() {
         InputLayer::DirectoryLoading
+    } else if app.pending_delete_confirm.is_some() {
+        InputLayer::DeleteConfirm
     } else if app.waiting_to_quit {
         InputLayer::QuitConfirm
     } else if app.show_guide_overlay {
@@ -750,6 +762,7 @@ fn handle_global_escape(app: &mut App) {
         app.cancel_activity();
         return;
     }
+    app.pending_delete_confirm = None;
     app.waiting_to_quit = false;
     app.notifications.dismiss_all();
     let had_modal = app.show_guide_overlay
@@ -1339,6 +1352,10 @@ mod tests {
         app.refresh().await?;
         app.selected_paths.insert(file_path.clone());
         app.delete_marked().await?;
+        assert!(app.pending_delete_confirm.is_some());
+        assert!(app.task_manager.tasks().is_empty());
+        app.confirm_pending_delete();
+        assert!(app.pending_delete_confirm.is_none());
         assert_eq!(app.task_manager.tasks().len(), 1);
         assert!(matches!(
             &app.task_manager.tasks()[0].kind,
@@ -1379,6 +1396,7 @@ mod tests {
         app.selected_paths.insert(file_path.clone());
         app.selected_paths.insert(missing_path.clone());
         app.delete_marked().await?;
+        app.confirm_pending_delete();
         assert!(matches!(
             &app.task_manager.tasks()[0].kind,
             TaskKind::DeleteFiles { .. }

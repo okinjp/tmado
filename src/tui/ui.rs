@@ -8,6 +8,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLayer {
     DirectoryLoading,
+    DeleteConfirm,
     QuitConfirm,
     Guide,
     FileInfo,

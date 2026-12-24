@@ -188,6 +188,7 @@ pub struct App {
     pub theme_set: Option<Arc<ThemeSet>>,
     pub picker: Option<ratatui_image::picker::Picker>,
     pub waiting_to_quit: bool,
+    pub pending_delete_confirm: Option<Vec<PathBuf>>,
     pub marked_paths: HashSet<PathBuf>,
     pub selected_paths: HashSet<PathBuf>,
     pub completions: Vec<String>,
@@ -744,6 +745,7 @@ impl App {
             theme_set: None,
             picker: Some(picker),
             waiting_to_quit: false,
+            pending_delete_confirm: None,
             marked_paths: HashSet::new(),
             selected_paths: HashSet::new(),
             completions: Vec::new(),
@@ -4249,13 +4251,40 @@ impl App {
             );
             return Ok(());
         }
+        self.pending_delete_confirm = Some(paths);
+        Ok(())
+    }
+
+    pub fn confirm_pending_delete(&mut self) {
+        let Some(paths) = self.pending_delete_confirm.take() else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(task) = self.task_manager.tasks().iter().find(|task| {
+            task.status.is_active()
+                && matches!(
+                    &task.kind,
+                    TaskKind::DeleteFiles { paths: active }
+                        if active.iter().any(|p| paths.contains(p))
+                )
+        }) {
+            self.notify(
+                NotificationLevel::Error,
+                format!("Delete task already running (id {})", task.id),
+            );
+            return;
+        }
         let host = self
             .ssh_connection
             .as_ref()
             .map(|s| format!(" on {}", s.display_destination()))
             .unwrap_or_default();
         let description = format!("Delete {} marked file(s){}", paths.len(), host);
-        self.submit_scan_task(TaskKind::DeleteFiles { paths }, description)
+        if let Err(error) = self.submit_scan_task(TaskKind::DeleteFiles { paths }, description) {
+            self.notify(NotificationLevel::Error, error.to_string());
+        }
     }
 
     pub fn cancel_task(&mut self) {
