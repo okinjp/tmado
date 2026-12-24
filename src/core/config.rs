@@ -554,6 +554,8 @@ impl ActionConfig {
             None
         } else if self.command.trim().is_empty() {
             Some("Shell action has an empty command".to_string())
+        } else if let Err(error) = crate::core::ActionRunner::validate_template(&self.command, self.bulk) {
+            Some(error.to_string())
         } else {
             None
         }

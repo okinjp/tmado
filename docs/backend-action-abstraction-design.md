@@ -481,7 +481,7 @@ OneDrive/rclone では ActionMenu に無効理由付きで表示されるよう�
 
 # 発展例:
 # Deploy (sudo): command = "systemctl restart myapp", elevation = "optional", interactive = true
-# Bulk convert:  command = "convert {0} {0}.webp", bulk = true, separator = " "
+# Bulk convert:  command = "convert {0} {0}.webp", bulk = false  # per-file repetition
 # ffmpeg scale:  command = "ffmpeg -i {0} -vf scale={1:width:-2} {2:output}", bulk = false
 ```
 

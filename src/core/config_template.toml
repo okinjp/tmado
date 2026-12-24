@@ -92,7 +92,8 @@
 
 # --- Actions ---
 # Built-in actions (no configuration needed):
-#   Copy / Move / Delete / Chmod / Chown  (backend operations; all backends)
+#   Copy / Move / Delete                  (backend operations; all backends)
+#   Chmod / Chown                         (backend operations; Local/SSH only)
 #   Archive (tar.gz) / Create symlink     (POSIX shell actions; Local/SSH only)
 #
 # Append a custom action without replacing built-ins:
@@ -106,7 +107,7 @@
 # More Shell Action examples:
 # [[extra_actions]]
 # name = "New empty file"
-# command = "touch -- '{1:file name}'"   # Local/SSH only; use set -C or : > for overwrite protection if needed
+# command = "touch -- {1:file name}"    # Local/SSH only; placeholders are shell-quoted automatically
 # confirm = false
 # bulk = false
 # backends = ["local", "ssh"]
@@ -121,7 +122,14 @@
 #
 # [[extra_actions]]
 # name = "Bulk convert"
-# command = "convert {0} {0}.webp"
+# command = "convert {0} {0}.webp"     # bulk=false runs once per selected file
+# bulk = false
+# backends = ["local", "ssh"]
+#
+# bulk = true passes all selected paths to a single command; {0} must be a standalone word:
+# [[extra_actions]]
+# name = "Checksum selected files"
+# command = "sha256sum {0}"
 # bulk = true
 # separator = " "
 # backends = ["local", "ssh"]

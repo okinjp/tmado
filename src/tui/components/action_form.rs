@@ -184,16 +184,30 @@ impl Component for ActionFormComponent {
                     (summary, title)
                 } else {
                     let selected_paths = app.selected_action_paths();
-                    let commands = ActionRunner::format_command(&action.command, &selected_paths, &app.action_inputs, action.bulk, &action.separator);
-                    let display_commands: Vec<String> = if elevated {
-                        commands.iter().map(|cmd| ssh::sudo_wrap_command(cmd)).collect()
-                    } else {
-                        commands
-                    };
-                    let cmd_preview = if display_commands.len() > 5 {
-                        format!("{} commands generated (e.g. {})", display_commands.len(), display_commands[0])
-                    } else {
-                        display_commands.join("\n")
+                    let cmd_preview = match ActionRunner::format_command(
+                        &action.command,
+                        &selected_paths,
+                        &app.action_inputs,
+                        action.bulk,
+                        &action.separator,
+                    ) {
+                        Ok(commands) => {
+                            let display_commands: Vec<String> = if elevated {
+                                commands.iter().map(|cmd| ssh::sudo_wrap_command(cmd)).collect()
+                            } else {
+                                commands
+                            };
+                            if display_commands.len() > 5 {
+                                format!(
+                                    "{} commands generated (e.g. {})",
+                                    display_commands.len(),
+                                    display_commands[0]
+                                )
+                            } else {
+                                display_commands.join("\n")
+                            }
+                        }
+                        Err(error) => format!("Invalid template: {}", error),
                     };
                     let title = if elevated { " Preview [sudo] " } else { " Preview " };
                     (format!("Command:\n{}", cmd_preview), title)

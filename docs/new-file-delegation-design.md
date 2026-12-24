@@ -45,7 +45,7 @@ touch newfile.txt
 ```toml
 [[extra_actions]]
 name = "New empty file"
-command = "touch -- '{1:file name}'"
+command = "touch -- {1:file name}"
 confirm = false
 bulk = false
 backends = ["local", "ssh"]
@@ -85,11 +85,12 @@ command = "sh -c 'set -C; : > \"$1\"' sh '{1:file name}'"
 - ただし現行 tmado は同一プロセス内のバックエンド間コピー（Local → OneDrive 等）を未実装のため、現時点では OS のファイルマネージャーや OneDrive Web、将来のクロスバックエンド転送に依存する。tmado 内で完結させる必要がある場合は、別途クロスバックエンドコピー設計が必要
 - この制約は README に明記し、組み込み操作がないことを誤認させない
 
-### 4.2 Shell Action のプレースホルダはシェルクォートを行わない
+### 4.2 Shell Action のプレースホルダは自動でシェルクォートされる
 
-- `ActionRunner::format_command()` は `{1:...}` を入力値で**そのまま置換**する。テンプレート側で `"..."` 等の引用符を付ける必要がある
-- 入力値に `"` や `$()` 等が含まれる場合、ユーザー定義コマンドの責任でシェル解釈される。Local/SSH の Terminal で直接操作する経路ではこの問題を避けられる
-- 既存 Shell Action の仕様であり、今回の委譲で新しい脆弱性を追加するものではないが、サンプル設定では危険な例（`rm` を `{1}` に直結する等）を載せない
+- `ActionRunner::format_command()` は `{0}` / `{}` のパスと `{1:...}` のフォーム入力を POSIX シェルクォートして展開する
+- テンプレート側で `"{1}"` や `'{1}'` のように引用符で囲むと検証エラーになる。コマンド置換・パラメータ展開・ヒアドキュメント内のプレースホルダも拒否する
+- `bulk = true` は複数パスを1コマンドへ渡すモードで、`{0}` / `{}` は単独引数としてのみ使用できる。1ファイルずつ実行する場合は `bulk = false` にして `{0}.webp` のような単語連結を使う
+- サンプル設定の `touch` 例は `command = "touch -- {1:file name}"` のように引用符なしで記述する
 
 ### 4.3 `touch` と上書き保護
 

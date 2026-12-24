@@ -5525,7 +5525,7 @@ impl App {
             return self.execute_backend_operation(action, args, elevated);
         }
         let selected = self.selected_action_paths();
-        let commands = ActionRunner::format_command(&action.command, &selected, args, action.bulk, &action.separator);
+        let commands = ActionRunner::format_command(&action.command, &selected, args, action.bulk, &action.separator)?;
         if commands.is_empty() { return Ok(()); }
 
         let needs_pty = commands.len() == 1 || action.interactive || elevated;

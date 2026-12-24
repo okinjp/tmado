@@ -514,7 +514,8 @@ backends = ["local", "ssh", "rclone", "onedrive"]
 - クラウドバックエンド（rclone / OneDrive / SharePoint）での非対応操作と、カスタム Action 作成時の制約は「クラウドバックエンド共通の制限」を参照してください。実装上の細かい差分は開発者向けドキュメント [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) に記載しています
 - `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、Local/SSH の通常実行ではネイティブ操作、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存せず、通常の端末プロンプトを使います
 - `[[actions]]` は Action 一覧を置き換えます。既定 Action を残して追加する場合は `[[extra_actions]]` を使ってください
-- Shell Action の `command` では `{0}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます
+- Shell Action の `command` では `{0}` / `{}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます。値は自動的に POSIX シェルクォートされるため、テンプレート側で `"{0}"` や `'{0}'` のように引用符で囲まないでください（引用符内・コマンド置換内のプレースホルダは検証エラーになります）
+- `bulk = true` は複数パスを1コマンドへ渡すモードで、`{0}` / `{}` は単独の引数としてのみ使用できます（`{0}.ext` は不可）。1ファイルごとにコマンドを繰り返す場合は `bulk = false` にし、`{0}.webp` のような単語連結を利用できます
 - `interactive = true` の複数コマンドは1つの PTY で順次実行し、途中失敗で停止します。通常の複数選択アクションは非対話で stdout/stderr を捕捉します
 
 ```toml
@@ -537,7 +538,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 - **SSH 接続できない**: 事前に `ssh <host>` で接続確認してください。パスワード入力は tmado 内で行わないため、鍵や ssh-agent を設定します
 - **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
 - **OneDrive / SharePoint / rclone の新規ファイル作成**: 組み込み操作はありません。別バックエンド（Local 等）で空ファイルを作成してコピーするか、Web UI 等の外部ツールを使用してください。現行 tmado はバックエンド間コピーを未実装です
-- **Local / SSH の新規ファイル作成**: `.` の編集から既定シェルを開いて `touch` 等を実行するか、`[[extra_actions]]` に `command = "touch -- '{1:file name}'"` のような Shell Action を追加してください（サンプル設定にコメント付きで記載）。Shell Action のプレースホルダは自動でシェルクォートされないため、テンプレート側でクォートし、上書き保護が必要なら `set -C` や `: >` の挙動を考慮してください
+- **Local / SSH の新規ファイル作成**: `.` の編集から既定シェルを開いて `touch` 等を実行するか、`[[extra_actions]]` に `command = "touch -- {1:file name}"` のような Shell Action を追加してください（サンプル設定にコメント付きで記載）。プレースホルダは自動でシェルクォートされるためテンプレート側で引用符を付けず、上書き保護が必要なら `set -C` や `: >` の挙動を考慮してください
 - **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
 - **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）
 - **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
