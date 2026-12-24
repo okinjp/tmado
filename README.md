@@ -525,6 +525,8 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 - **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
 - **SSH 接続できない**: 事前に `ssh <host>` で接続確認してください。パスワード入力は tmado 内で行わないため、鍵や ssh-agent を設定します
 - **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
+- **OneDrive / SharePoint / rclone の新規ファイル作成**: 組み込み操作はありません。別バックエンド（Local 等）で空ファイルを作成してコピーするか、Web UI 等の外部ツールを使用してください。現行 tmado はバックエンド間コピーを未実装です
+- **Local / SSH の新規ファイル作成**: `.` の編集から既定シェルを開いて `touch` 等を実行するか、`[[extra_actions]]` に `command = "touch -- '{1:file name}'"` のような Shell Action を追加してください（サンプル設定にコメント付きで記載）。Shell Action のプレースホルダは自動でシェルクォートされないため、テンプレート側でクォートし、上書き保護が必要なら `set -C` や `: >` の挙動を考慮してください
 - **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
 - **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）
 - **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます

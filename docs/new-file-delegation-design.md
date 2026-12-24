@@ -45,11 +45,13 @@ touch newfile.txt
 ```toml
 [[extra_actions]]
 name = "New empty file"
-command = "touch -- \"{1:file name}\""
+command = "touch -- '{1:file name}'"
 confirm = false
 bulk = false
 backends = ["local", "ssh"]
 ```
+
+この例はサンプル設定ではコメントアウトして提供する（`tmado.toml.sample` / `src/core/config_template.toml`）。
 
 - ActionForm に `file name` 入力欄が表示される
 - コマンドは現在ディレクトリで実行される（既存 Shell Action の cwd 規約）
@@ -59,7 +61,7 @@ backends = ["local", "ssh"]
 既存ファイルを保護したい場合はコマンド側で排他にする。
 
 ```toml
-command = "sh -c 'set -C; : > \"$1\"' sh \"{1:file name}\""
+command = "sh -c 'set -C; : > \"$1\"' sh '{1:file name}'"
 ```
 
 ## 3. 挙動の違い
@@ -78,8 +80,9 @@ command = "sh -c 'set -C; : > \"$1\"' sh \"{1:file name}\""
 
 ### 4.1 クラウドバックエンドでは空ファイルを作れない
 
-- OneDrive/SharePoint/rclone は Shell Action の対象外（`capabilities.shell = false`）であり、`. ` の Terminal 起動もローカル/SSH の cwd を前提とする
-- そのためクラウド上で空ファイルが必要な場合は、Web UI や別ツールを使うか、将来 `StorageBackend::create_file()` を排他作成込みで別途設計する必要がある
+- OneDrive/SharePoint/rclone は Shell Action の対象外（`capabilities.shell = false`）であり、`.` の Terminal 起動もローカル/SSH の cwd を前提とする
+- **OneDrive の新規ファイル作成は、別バックエンドで作成したファイルをコピーする操作で代替する**方針とする。例えば Local で空ファイルを作成し、それを OneDrive / SharePoint へコピーする
+- ただし現行 tmado は同一プロセス内のバックエンド間コピー（Local → OneDrive 等）を未実装のため、現時点では OS のファイルマネージャーや OneDrive Web、将来のクロスバックエンド転送に依存する。tmado 内で完結させる必要がある場合は、別途クロスバックエンドコピー設計が必要
 - この制約は README に明記し、組み込み操作がないことを誤認させない
 
 ### 4.2 Shell Action のプレースホルダはシェルクォートを行わない

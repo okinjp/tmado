@@ -105,6 +105,13 @@
 #
 # More Shell Action examples:
 # [[extra_actions]]
+# name = "New empty file"
+# command = "touch -- '{1:file name}'"   # Local/SSH only; use set -C or : > for overwrite protection if needed
+# confirm = false
+# bulk = false
+# backends = ["local", "ssh"]
+#
+# [[extra_actions]]
 # name = "Deploy (sudo)"
 # command = "systemctl restart myapp"
 # confirm = true
