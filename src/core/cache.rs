@@ -195,7 +195,7 @@ impl Cache {
                         modified = excluded.modified,
                         hash = excluded.hash,
                         last_used = excluded.last_used",
-                    params![key, size, modified_str, hash, now],
+                    params![key, size as i64, modified_str, hash, now],
                 )?;
                 Ok(())
             })
@@ -229,7 +229,7 @@ impl Cache {
                 .query_row(
                     "SELECT hash FROM file_metadata
                      WHERE path = ?1 AND size = ?2 AND modified IS ?3",
-                    params![key, size, modified_str],
+                    params![key, size as i64, modified_str],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -237,7 +237,7 @@ impl Cache {
                 conn.execute(
                     "UPDATE file_metadata SET last_used = ?1
                      WHERE path = ?2 AND size = ?3 AND modified IS ?4",
-                    params![now, key, size, modified_str],
+                    params![now, key, size as i64, modified_str],
                 )?;
             }
             Ok(hash)

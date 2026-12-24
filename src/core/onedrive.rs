@@ -6,13 +6,23 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oauth2::basic::BasicClient;
-use oauth2::{AuthUrl, ClientId, DeviceAuthorizationUrl, RedirectUrl, TokenUrl};
+use oauth2::{
+    AuthUrl, ClientId, DeviceAuthorizationUrl, EndpointNotSet, EndpointSet, RedirectUrl, TokenUrl,
+};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+
+pub type OneDriveAuthClient = oauth2::basic::BasicClient<
+    EndpointSet,
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointSet,
+>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TokenData {
@@ -126,7 +136,7 @@ enum ItemTarget {
 pub struct OneDriveBackend {
     client: Client,
     token_data: Arc<RwLock<TokenData>>,
-    auth_client: BasicClient,
+    auth_client: OneDriveAuthClient,
     token_path: Option<PathBuf>,
     base_url: String,
     sites: RwLock<Vec<SiteEntry>>,
@@ -138,7 +148,7 @@ pub struct OneDriveBackend {
 impl OneDriveBackend {
     pub fn new(
         token_data: TokenData,
-        auth_client: BasicClient,
+        auth_client: OneDriveAuthClient,
         token_path: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -1120,10 +1130,11 @@ impl OneDriveBackend {
 
         if let Some(refresh) = refresh_token {
             use oauth2::TokenResponse;
+            let http_client = auth::oauth_http_client()?;
             let token_res = self
                 .auth_client
                 .exchange_refresh_token(&oauth2::RefreshToken::new(refresh))
-                .request_async(oauth2::reqwest::async_http_client)
+                .request_async(&http_client)
                 .await
                 .context("Failed to refresh token")?;
 
@@ -1657,11 +1668,18 @@ pub mod auth {
     use super::*;
     use oauth2::TokenResponse;
 
+    pub fn oauth_http_client() -> Result<reqwest::Client> {
+        reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Failed to build OAuth HTTP client")
+    }
+
     pub fn create_client(
         client_id: &str,
         tenant_id: &str,
         redirect_uri: Option<&str>,
-    ) -> Result<BasicClient> {
+    ) -> Result<OneDriveAuthClient> {
         let tenant_id = tenant_id.trim();
         if tenant_id.is_empty() {
             anyhow::bail!("OneDrive tenant_id is not configured");
@@ -1688,13 +1706,10 @@ pub mod auth {
             anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error)
         })?;
 
-        let mut client = BasicClient::new(
-            ClientId::new(client_id.to_string()),
-            None,
-            auth_url,
-            Some(token_url),
-        )
-        .set_device_authorization_url(device_auth_url);
+        let mut client = BasicClient::new(ClientId::new(client_id.to_string()))
+            .set_auth_uri(auth_url)
+            .set_token_uri(token_url)
+            .set_device_authorization_url(device_auth_url);
 
         if let Some(uri) = redirect_uri
             .map(str::trim)
@@ -1712,13 +1727,14 @@ pub mod auth {
         Ok(client)
     }
 
-    pub async fn authenticate_device_flow(client: &BasicClient) -> Result<TokenData> {
+    pub async fn authenticate_device_flow(client: &OneDriveAuthClient) -> Result<TokenData> {
+        let http_client = oauth_http_client()?;
         let device_auth_res: oauth2::StandardDeviceAuthorizationResponse = client
-            .exchange_device_code()?
+            .exchange_device_code()
             .add_scope(oauth2::Scope::new("files.readwrite.all".to_string()))
             .add_scope(oauth2::Scope::new("sites.readwrite.all".to_string()))
             .add_scope(oauth2::Scope::new("offline_access".to_string()))
-            .request_async(oauth2::reqwest::async_http_client)
+            .request_async(&http_client)
             .await
             .map_err(|error| match error {
                 oauth2::RequestTokenError::ServerResponse(response) => {
@@ -1746,7 +1762,7 @@ pub mod auth {
 
         let token_res = client
             .exchange_device_access_token(&device_auth_res)
-            .request_async(oauth2::reqwest::async_http_client, tokio::time::sleep, None)
+            .request_async(&http_client, tokio::time::sleep, None)
             .await
             .map_err(|error| match error {
                 oauth2::RequestTokenError::ServerResponse(response) => {

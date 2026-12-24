@@ -18,14 +18,14 @@ ratatui = "0.30"
 crossterm = { version = "0.27", features = ["event-stream"] }
 
 # Database & Hashing
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = "1.5"
 
 # HTTP & API
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-oauth2 = "4.4"
+oauth2 = "5.0"
 
 # Previews & Utils
 syntect = { version = "5.2", default-features = false, features = ["parsing", "plist-load", "regex-onig", "default-syntaxes", "default-themes"] }
@@ -33,7 +33,6 @@ image = { version = "0.25" }
 ratatui-image = { version = "10.0", default-features = false, features = ["crossterm", "image-defaults", "tokio"] }
 notify = "6.1"
 
-zip = "2.2"
 tar = "0.4"
 flate2 = "1.0"
 chrono = "0.4"
@@ -54,6 +53,7 @@ vt100 = "0.15"
 mockall = "0.12"
 tempfile = "3.10"
 wiremock = "0.6"
+zip = "9"
 
 [profile.release]
 opt-level = "z"     # Optimize for size.
