@@ -5,7 +5,9 @@ use super::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::path::PathBuf;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use serde::Deserialize;
 
 pub struct RcloneBackend {
@@ -53,6 +55,60 @@ impl RcloneBackend {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         } else {
             let err = String::from_utf8_lossy(&output.stderr);
+            Err(anyhow!("rclone failed: {}", err))
+        }
+    }
+
+    async fn run_rclone_output_cancellable(
+        &self,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Directory loading cancelled");
+        }
+        let mut child = Command::new("rclone")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("rclone stdout unavailable"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("rclone stderr unavailable"))?;
+        let stdout_task = tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            let _ = stdout.read_to_end(&mut buffer).await;
+            buffer
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            let _ = stderr.read_to_end(&mut buffer).await;
+            buffer
+        });
+        let status = tokio::select! {
+            status = child.wait() => Some(status?),
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+        };
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
+        let Some(status) = status else {
+            anyhow::bail!("Directory loading cancelled");
+        };
+        if status.success() {
+            Ok(stdout)
+        } else {
+            let err = String::from_utf8_lossy(&stderr);
             Err(anyhow!("rclone failed: {}", err))
         }
     }
@@ -113,6 +169,19 @@ impl StorageBackend for RcloneBackend {
         let full_path = self.full_path(path);
         let output = self.run_rclone(&["lsjson", "--hash", &full_path]).await?;
         Self::parse_lsjson(&output, path)
+    }
+
+    async fn list_directory_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<Vec<FileMetadata>> {
+        let full_path = self.full_path(path);
+        let output = self
+            .run_rclone_output_cancellable(&["lsjson", "--hash", &full_path], &cancel)
+            .await?;
+        let text = String::from_utf8_lossy(&output).to_string();
+        Self::parse_lsjson(&text, path)
     }
 
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {

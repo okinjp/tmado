@@ -4,24 +4,47 @@ use ratatui::{
     style::{Color, Style},
     Frame,
 };
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use anyhow::Result;
 use crate::tui::app::{App, InputMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{centered_rect_in, popup_bounds, tail_for_width};
+use crate::tui::ui::{
+    centered_rect_in, popup_bounds, popup_title_budget, rect_contains,
+    render_popup_close_button, tail_for_width, truncate_end_width,
+};
 
 pub struct InputBoxComponent {
     last_area: Option<Rect>,
+    close_rect: Option<Rect>,
 }
 
 impl InputBoxComponent {
     pub fn new() -> Self {
-        Self { last_area: None }
+        Self {
+            last_area: None,
+            close_rect: None,
+        }
     }
 
     #[cfg(test)]
     pub fn last_area(&self) -> Option<Rect> {
         self.last_area
+    }
+
+    #[cfg(test)]
+    pub fn close_rect(&self) -> Option<Rect> {
+        self.close_rect
+    }
+
+    async fn cancel_input(&mut self, app: &mut App) {
+        let was_filter = app.input_mode == InputMode::Filter;
+        app.input_mode = InputMode::Normal;
+        app.input_value.clear();
+        if was_filter {
+            let restore = app.filter_original.take().unwrap_or_default();
+            app.set_name_filter(restore);
+            let _ = app.update_preview().await;
+        }
     }
 }
 
@@ -29,6 +52,7 @@ impl Component for InputBoxComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
         if app.input_mode == InputMode::Normal || app.input_mode == InputMode::Action {
             self.last_area = None;
+            self.close_rect = None;
             return;
         }
 
@@ -51,20 +75,23 @@ impl Component for InputBoxComponent {
         } else {
             tail_for_width(&app.input_value, inner_width)
         };
+        let title = truncate_end_width(&title, popup_title_budget(input_area));
         f.render_widget(
             Paragraph::new(display)
-                .block(Block::default().title(title).borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))), 
+                .block(Block::default().title(title).borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan))),
             input_area
         );
+        self.close_rect = render_popup_close_button(f, input_area);
     }
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
         if let Event::Key(key) = event {
             match key.code {
-                KeyCode::Enter => { 
-                    let mode = app.input_mode; 
-                    app.input_mode = InputMode::Normal; 
+                KeyCode::Enter => {
+                    let mode = app.input_mode;
+                    app.input_mode = InputMode::Normal;
                     if mode == InputMode::Filter {
+                        app.filter_original = None;
                         app.set_name_filter(app.input_value.clone());
                         let _ = app.update_preview().await;
                     } else if mode == InputMode::Search {
@@ -81,14 +108,8 @@ impl Component for InputBoxComponent {
                     app.complete_path(); 
                     return Ok(Message::Consume);
                 }
-                KeyCode::Esc => { 
-                    let was_filter = app.input_mode == InputMode::Filter;
-                    app.input_mode = InputMode::Normal; 
-                    app.input_value.clear(); 
-                    if was_filter {
-                        app.clear_name_filter();
-                        let _ = app.update_preview().await;
-                    }
+                KeyCode::Esc => {
+                    self.cancel_input(app).await;
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char(c) => { 
@@ -110,6 +131,14 @@ impl Component for InputBoxComponent {
                     return Ok(Message::Consume);
                 }
                 _ => {}
+            }
+        } else if let Event::Mouse(mouse) = event {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if let Some(rect) = self.close_rect {
+                    if rect_contains(rect, mouse.column, mouse.row) {
+                        self.cancel_input(app).await;
+                    }
+                }
             }
         }
         Ok(Message::Consume)

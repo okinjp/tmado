@@ -11,8 +11,8 @@ use crate::core::file_info::{sanitize_display, FileInfo};
 use crate::tui::app::App;
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{
-    centered_rect_in, popup_bounds, render_scroll_indicator, truncate_end_width,
-    wrapped_line_count, ScrollWindow,
+    centered_rect_in, popup_bounds, popup_title_budget, rect_contains, render_popup_close_button,
+    render_scroll_indicator, truncate_end_width, wrapped_line_count, ScrollWindow,
 };
 
 #[derive(Clone, Debug)]
@@ -32,6 +32,7 @@ pub struct FileInfoState {
 
 pub struct FileInfoComponent {
     last_area: Option<Rect>,
+    last_close_rect: Option<Rect>,
     last_max_scroll: u16,
     last_page: u16,
 }
@@ -40,6 +41,7 @@ impl FileInfoComponent {
     pub fn new() -> Self {
         Self {
             last_area: None,
+            last_close_rect: None,
             last_max_scroll: 0,
             last_page: 1,
         }
@@ -48,6 +50,11 @@ impl FileInfoComponent {
     #[cfg(test)]
     pub fn last_area(&self) -> Option<Rect> {
         self.last_area
+    }
+
+    #[cfg(test)]
+    pub fn close_rect(&self) -> Option<Rect> {
+        self.last_close_rect
     }
 
     #[cfg(test)]
@@ -71,6 +78,7 @@ impl Component for FileInfoComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
         if app.file_info.is_none() {
             self.last_area = None;
+            self.last_close_rect = None;
             self.last_max_scroll = 0;
             return;
         }
@@ -95,14 +103,19 @@ impl Component for FileInfoComponent {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| path.to_string_lossy().to_string());
-        let title_budget = area.width.saturating_sub(14) as usize;
+        let title_budget = area.width.saturating_sub(18) as usize;
         let title_name = truncate_end_width(&sanitize_display(&name), title_budget);
+        let title = truncate_end_width(
+            &format!(" File Info: {} ", title_name),
+            popup_title_budget(area),
+        );
         let block = Block::default()
-            .title(format!(" File Info: {} ", title_name))
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(app.theme_color()));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        self.last_close_rect = render_popup_close_button(f, area);
         if inner.width == 0 || inner.height == 0 {
             self.last_max_scroll = 0;
             return;
@@ -214,6 +227,15 @@ impl Component for FileInfoComponent {
                 _ => {}
             },
             Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                    let (x, y) = (mouse.column, mouse.row);
+                    if let Some(rect) = self.last_close_rect {
+                        if rect_contains(rect, x, y) {
+                            app.file_info = None;
+                            self.last_close_rect = None;
+                        }
+                    }
+                }
                 MouseEventKind::ScrollUp => self.scroll(app, -3),
                 MouseEventKind::ScrollDown => self.scroll(app, 3),
                 _ => {}

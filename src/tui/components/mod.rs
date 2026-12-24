@@ -32,3 +32,4 @@ pub mod duplicate;
 pub mod quit_confirm;
 pub mod search;
 pub mod task;
+pub mod loading_popup;

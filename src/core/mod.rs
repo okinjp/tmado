@@ -236,6 +236,20 @@ pub trait StorageBackend: Send + Sync {
         None
     }
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>>;
+    /// Cancellable directory listing used by the UI loading popup. Backends
+    /// that own protocol sessions or child processes should override this to
+    /// clean up safely when `cancel` fires. The default simply drops the
+    /// in-flight future, which is safe for local filesystem and HTTP I/O.
+    async fn list_directory_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<Vec<FileMetadata>> {
+        tokio::select! {
+            result = self.list_directory(path) => result,
+            _ = cancel.cancelled() => anyhow::bail!("Directory loading cancelled"),
+        }
+    }
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;
     /// Optional detailed metadata for the file-info popup. Backends that do
     /// not provide POSIX metadata fall back to the basic list metadata.

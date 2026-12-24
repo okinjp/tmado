@@ -37,6 +37,7 @@ use components::duplicate::DuplicateComponent;
 use components::search::SearchComponent;
 use components::task::TaskComponent;
 use components::quit_confirm::QuitConfirmComponent;
+use components::loading_popup::LoadingPopupComponent;
 use crate::tui::ui::{rect_contains, InputLayer};
 use crate::tui::events::{TuiEvent, BackendEvent};
 use crate::core::ssh::SshCliOptions;
@@ -204,6 +205,7 @@ async fn run_app(mut app: App) -> Result<()> {
     let mut search = SearchComponent::new();
     let mut task = TaskComponent::new();
     let mut quit_confirm = QuitConfirmComponent::new();
+    let mut loading_popup = LoadingPopupComponent::new();
 
     let mut ssh_watcher: Option<SshWatcher> = None;
     let mut ssh_watch_key: Option<(PathBuf, SshConnectionSpec)> = None;
@@ -270,6 +272,7 @@ async fn run_app(mut app: App) -> Result<()> {
                 guide_overlay.draw(f, f.area(), &mut app);
                 file_info.draw(f, f.area(), &mut app);
                 quit_confirm.draw(f, f.area(), &mut app);
+                loading_popup.draw(f, f.area(), &mut app);
             })?;
             drop(_io_guard);
             should_redraw = false;
@@ -311,6 +314,13 @@ async fn run_app(mut app: App) -> Result<()> {
                     }
                     // Exclusive modal/input layers: all events are consumed by
                     // the active layer and never fall through to underlying views.
+                    if app.loading_popup_visible() {
+                        let msg = loading_popup.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
                     if app.waiting_to_quit {
                         let msg = quit_confirm.handle_event(&event, &mut app).await?;
                         if handle_message(&mut app, msg) {
@@ -496,7 +506,7 @@ async fn run_app(mut app: App) -> Result<()> {
                                         && app.pending_directory_load.is_none()
                                     {
                                         let _ = app
-                                            .begin_directory_load(
+                                            .begin_directory_load_background(
                                                 target,
                                                 crate::tui::app::DirectoryLoadMode::Refresh,
                                                 None,
@@ -532,9 +542,10 @@ async fn run_app(mut app: App) -> Result<()> {
                             path,
                             mode,
                             result,
+                            opened,
                         } => {
                             app.apply_directory_loaded_event(
-                                request_id, path, mode, result,
+                                request_id, path, mode, result, opened,
                             )
                             .await;
                         }
@@ -562,7 +573,7 @@ async fn run_app(mut app: App) -> Result<()> {
                     if app.active_terminal.is_some() && app.active_terminal_changed() {
                         should_redraw = true;
                     }
-                    if app.loading_animation_active() {
+                    if app.loading_animation_active() || app.directory_loading_animation_active() {
                         should_redraw = true;
                     }
                     if app.marquee_animation_active() {
@@ -677,7 +688,9 @@ fn detach_terminal(app: &mut App) {
 }
 
 fn active_input_layer(app: &App) -> InputLayer {
-    if app.waiting_to_quit {
+    if app.loading_popup_visible() {
+        InputLayer::DirectoryLoading
+    } else if app.waiting_to_quit {
         InputLayer::QuitConfirm
     } else if app.show_guide_overlay {
         InputLayer::Guide
@@ -733,6 +746,10 @@ fn clear_error_on_escape(app: &mut App, event: &Event) -> bool {
 }
 
 fn handle_global_escape(app: &mut App) {
+    if app.loading_popup_visible() {
+        app.cancel_activity();
+        return;
+    }
     app.waiting_to_quit = false;
     app.notifications.dismiss_all();
     let had_modal = app.show_guide_overlay
@@ -1616,8 +1633,9 @@ mod tests {
                 path,
                 mode,
                 result,
+                opened,
             } => {
-                app.apply_directory_loaded_event(request_id, path, mode, result)
+                app.apply_directory_loaded_event(request_id, path, mode, result, opened)
                     .await;
             }
             BackendEvent::ProtocolChallengeDone {
@@ -5072,9 +5090,11 @@ mod tests {
                 path,
                 mode,
                 result,
+                opened,
             }) => {
                 assert!(result.is_ok());
-                app.apply_directory_loaded_event(request_id, path, mode, result)
+                assert!(opened.is_none());
+                app.apply_directory_loaded_event(request_id, path, mode, result, opened)
                     .await;
             }
             _ => panic!("unexpected event"),
@@ -5104,6 +5124,517 @@ mod tests {
         let notification = app.notifications.current().expect("still info");
         assert_eq!(notification.level, crate::tui::notifications::NotificationLevel::Info);
         app.cancel_task_by_id(task_id);
+        Ok(())
+    }
+
+    async fn recv_directory_loaded(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::tui::events::TuiEvent>,
+    ) -> Result<(
+        u64,
+        PathBuf,
+        crate::tui::app::DirectoryLoadMode,
+        std::result::Result<Vec<crate::core::FileMetadata>, String>,
+        Option<crate::tui::events::OpenedBackend>,
+    )> {
+        use crate::tui::events::{BackendEvent, TuiEvent};
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for directory event"))?
+                .ok_or_else(|| anyhow::anyhow!("directory event channel closed"))?;
+            match event {
+                TuiEvent::Backend(BackendEvent::DirectoryLoaded {
+                    request_id,
+                    path,
+                    mode,
+                    result,
+                    opened,
+                }) => return Ok((request_id, path, mode, result, opened)),
+                _ => continue,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_popup_close_buttons_and_choice_popups() -> Result<()> {
+        use crate::core::config::ActionConfig;
+        use crate::tui::components::action_form::ActionFormComponent;
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::file_info::FileInfoComponent;
+        use crate::tui::components::guide_overlay::GuideOverlayComponent;
+        use crate::tui::components::input_box::InputBoxComponent;
+        use crate::tui::components::quit_confirm::QuitConfirmComponent;
+        use crate::tui::components::Component;
+        use crate::tui::ui::rect_contains;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+
+        // Guide: outside click is consumed, [x] closes.
+        app.show_guide_overlay = true;
+        let mut guide = GuideOverlayComponent::new();
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let close = guide.close_rect().expect("guide close button");
+        guide
+            .handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert!(app.show_guide_overlay);
+        guide
+            .handle_event(
+                &Event::Mouse(mouse_left_down(close.x + 1, close.y)),
+                &mut app,
+            )
+            .await?;
+        assert!(!app.show_guide_overlay);
+
+        // FileInfo: [x] closes while outside click remains a consumed no-op.
+        app.open_file_info_for_path(file.clone());
+        let mut info = FileInfoComponent::new();
+        terminal.draw(|f| info.draw(f, f.area(), &mut app))?;
+        let close = info.close_rect().expect("file info close button");
+        info.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert!(app.file_info.is_some());
+        info.handle_event(
+            &Event::Mouse(mouse_left_down(close.x + 1, close.y)),
+            &mut app,
+        )
+        .await?;
+        assert!(app.file_info.is_none());
+
+        // InputBox Search: [x] closes without running search and clears input.
+        app.input_mode = InputMode::Search;
+        app.input_value = "abc".to_string();
+        let mut input = InputBoxComponent::new();
+        terminal.draw(|f| input.draw(f, f.area(), &mut app))?;
+        let close = input.close_rect().expect("input close button");
+        input.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_value, "abc");
+        input
+            .handle_event(
+                &Event::Mouse(mouse_left_down(close.x + 1, close.y)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.input_value.is_empty());
+
+        // Filter: cancel restores the filter value present when editing began.
+        app.set_name_filter("alpha".to_string());
+        app.filter_original = Some("alpha".to_string());
+        app.input_mode = InputMode::Filter;
+        app.input_value = "alpha".to_string();
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.name_filter, "alphax");
+        terminal.draw(|f| input.draw(f, f.area(), &mut app))?;
+        let close = input.close_rect().expect("filter close button");
+        input
+            .handle_event(
+                &Event::Mouse(mouse_left_down(close.x + 1, close.y)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.name_filter, "alpha");
+        assert!(app.input_value.is_empty());
+        assert!(app.filter_original.is_none());
+        app.clear_name_filter();
+        app.refresh().await?;
+
+        // ActionMenu: [x] closes; outside click is consumed and keeps it open.
+        app.action_menu_open = true;
+        app.action_menu_state.select(Some(0));
+        app.menu_position = Some((0, 0));
+        let mut menu = ActionMenuComponent::new();
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let close = menu.close_rect().expect("menu close button");
+        menu.handle_event(&Event::Mouse(mouse_left_down(99, 29)), &mut app)
+            .await?;
+        assert!(app.action_menu_open);
+        menu.handle_event(
+            &Event::Mouse(mouse_left_down(close.x + 1, close.y)),
+            &mut app,
+        )
+        .await?;
+        assert!(!app.action_menu_open);
+
+        // ActionForm has no [x]; outside click does not close, Cancel does.
+        app.pending_action = Some(ActionConfig {
+            name: "Noop".to_string(),
+            command: "true".to_string(),
+            shortcut: None,
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: crate::core::config::ElevationMode::None,
+            interactive: false,
+            operation: None,
+            overwrite: false,
+            recursive: false,
+            backends: Vec::new(),
+        });
+        app.action_placeholders.clear();
+        app.action_inputs.clear();
+        app.action_focus_idx = 0;
+        app.action_elevated_now = false;
+        app.input_mode = InputMode::Action;
+        let mut form = ActionFormComponent::new();
+        let mut form_terminal = ratatui::Terminal::new(TestBackend::new(80, 20))?;
+        form_terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
+        let text: String = form_terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!text.contains("[x]"));
+        form.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Action);
+        let cancel = form.cancel_rect().expect("cancel button");
+        form.handle_event(
+            &Event::Mouse(mouse_left_down(
+                cancel.x + cancel.width / 2,
+                cancel.y,
+            )),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.pending_action.is_none());
+
+        // QuitConfirm has no [x]; outside click keeps it open, No closes.
+        app.waiting_to_quit = true;
+        let mut quit = QuitConfirmComponent::new();
+        form_terminal.draw(|f| quit.draw(f, f.area(), &mut app))?;
+        let text: String = form_terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!text.contains("[x]"));
+        quit.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+            .await?;
+        assert!(app.waiting_to_quit);
+        let no = quit.no_rect().expect("no button");
+        quit.handle_event(
+            &Event::Mouse(mouse_left_down(no.x + no.width / 2, no.y)),
+            &mut app,
+        )
+        .await?;
+        assert!(!app.waiting_to_quit);
+
+        // Narrow Guide keeps the close target inside the popup.
+        app.show_guide_overlay = true;
+        let mut guide = GuideOverlayComponent::new();
+        let mut narrow = ratatui::Terminal::new(TestBackend::new(20, 5))?;
+        narrow.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let area = guide.last_area().expect("narrow guide area");
+        if let Some(close) = guide.close_rect() {
+            assert!(rect_contains(area, close.x, close.y));
+            assert!(close.right() <= area.right());
+            assert!(close.bottom() <= area.bottom());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_current_directory_edit_opens_shell_and_guards() -> Result<()> {
+        use crate::tui::components::action_menu::{ActionMenuComponent, ContextMenuAction};
+        use crate::tui::preview_service::PreviewImage;
+        use crate::tui::tasks::TaskKind;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::write(dir.path().join("note.txt"), "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let dot_idx = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == dir.path())
+            .expect("current directory entry");
+        app.table_state.select(Some(dot_idx));
+
+        let items = ActionMenuComponent::build_items(&app);
+        let edit = items
+            .iter()
+            .find(|item| item.action == ContextMenuAction::Edit)
+            .expect("edit item");
+        assert_eq!(edit.label, "Shell");
+        assert!(edit.enabled, "reason: {:?}", edit.disabled_reason);
+        assert!(edit.disabled_reason.is_none());
+
+        // The shell shortcut is allowed even if an image preview state is active.
+        app.original_image = Some(PreviewImage::new(
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2)),
+        ));
+        assert!(app.is_image_preview_active());
+        app.open_in_editor()?;
+        assert!(app.terminals.contains_key(dir.path()));
+        let task = app.task_manager.tasks().last().expect("terminal task");
+        assert!(matches!(&task.kind, TaskKind::Terminal { path, .. } if path == dir.path()));
+        assert!(task.description.starts_with("Shell:"), "{}", task.description);
+        let first_id = task.id;
+        let count = app.task_manager.tasks().len();
+        app.open_in_editor()?;
+        assert_eq!(app.task_manager.tasks().len(), count);
+        assert_eq!(app.active_terminal.as_deref(), Some(dir.path()));
+        app.cancel_task_by_id(first_id);
+        app.original_image = None;
+
+        // Preview `e` path uses the same current-directory shell branch.
+        app.focus = Focus::Preview;
+        app.open_in_editor_for_path(dir.path())?;
+        let task_id = app.task_manager.tasks().last().unwrap().id;
+        assert!(app.terminals.contains_key(dir.path()));
+        assert!(app.task_manager.tasks().last().unwrap().description.starts_with("Shell:"));
+        app.cancel_task_by_id(task_id);
+
+        // Preview double-click on `.` opens the shell.
+        app.focus = Focus::Preview;
+        app.preview_last_click = None;
+        app.preview_area = Rect::new(40, 0, 60, 20);
+        app.ui_layout.preview = Some(app.preview_area);
+        let click = mouse_left_down(50, 4);
+        let before = app.task_manager.tasks().len();
+        app.handle_mouse_event(click).await?;
+        assert_eq!(app.task_manager.tasks().len(), before);
+        app.handle_mouse_event(click).await?;
+        assert_eq!(app.task_manager.tasks().len(), before + 1);
+        let task_id = app.task_manager.tasks().last().unwrap().id;
+        assert!(app.task_manager.tasks().last().unwrap().description.starts_with("Shell:"));
+        app.cancel_task_by_id(task_id);
+
+        // `..` and normal directories remain non-editable.
+        if let Some(parent) = dir.path().parent() {
+            if let Some(idx) = app.entries.iter().position(|entry| entry.path == parent) {
+                app.table_state.select(Some(idx));
+                let items = ActionMenuComponent::build_items(&app);
+                let edit = items
+                    .iter()
+                    .find(|item| item.action == ContextMenuAction::Edit)
+                    .unwrap();
+                assert!(!edit.enabled);
+                assert_eq!(edit.disabled_reason.as_deref(), Some("Directory cannot be edited"));
+            }
+        }
+        app.refresh().await?;
+        let sub_idx = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == sub)
+            .expect("subdir entry");
+        app.table_state.select(Some(sub_idx));
+        let items = ActionMenuComponent::build_items(&app);
+        let edit = items
+            .iter()
+            .find(|item| item.action == ContextMenuAction::Edit)
+            .unwrap();
+        assert!(!edit.enabled);
+        assert_eq!(edit.disabled_reason.as_deref(), Some("Directory cannot be edited"));
+
+        // Virtual backends do not offer the current-directory shell.
+        use crate::core::onedrive::{auth, OneDriveBackend, TokenData};
+        use crate::core::StorageBackend;
+        let token = TokenData {
+            access_token: "token".to_string(),
+            refresh_token: None,
+            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        };
+        app.backend = Arc::new(OneDriveBackend::new(
+            token,
+            auth::create_client("id", "common", None).unwrap(),
+            None,
+        ));
+        app.table_state.select(Some(dot_idx));
+        let items = ActionMenuComponent::build_items(&app);
+        let edit = items
+            .iter()
+            .find(|item| item.action == ContextMenuAction::Edit)
+            .unwrap();
+        assert_eq!(edit.label, "Shell");
+        assert!(!edit.enabled);
+        assert!(edit
+            .disabled_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Shell is not available on OneDrive"));
+        let count = app.task_manager.tasks().len();
+        app.open_in_editor()?;
+        assert_eq!(app.task_manager.tasks().len(), count);
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("Shell is not available on OneDrive"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_modal_loading_popup_cancel_apply_and_failure() -> Result<()> {
+        use crate::tui::components::loading_popup::LoadingPopupComponent;
+        use crate::tui::components::Component;
+        use crate::tui::ui::{popup_bounds, rect_contains};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::write(sub.join("inside.txt"), "data")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        app.event_tx = Some(tx);
+
+        let sub_idx = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == sub)
+            .expect("subdir entry");
+        app.table_state.select(Some(sub_idx));
+        app.activate_selected_entry().await?;
+        assert!(app.loading_popup_visible());
+        assert!(app.pending_directory_load.is_some());
+        assert_eq!(app.current_dir, dir.path().to_path_buf());
+        assert_eq!(active_input_layer(&app), InputLayer::DirectoryLoading);
+
+        let mut popup = LoadingPopupComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 20))?;
+        terminal.draw(|f| popup.draw(f, f.area(), &mut app))?;
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Loading"));
+        let area = popup.last_area().expect("loading popup area");
+        let bounds = popup_bounds(Rect::new(0, 0, 80, 20));
+        assert!(rect_contains(bounds, area.x, area.y));
+        let cancel = popup.cancel_rect().expect("cancel button");
+        assert!(rect_contains(area, cancel.x, cancel.y));
+
+        // Other keys are consumed and do not dismiss the modal.
+        popup
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(app.loading_popup_visible());
+
+        // Immediate return on cancel keeps the previous directory.
+        popup
+            .handle_event(
+                &Event::Mouse(mouse_left_down(
+                    cancel.x + cancel.width / 2,
+                    cancel.y,
+                )),
+                &mut app,
+            )
+            .await?;
+        assert!(!app.loading_popup_visible());
+        assert!(app.activity.is_none());
+        assert_eq!(app.current_dir, dir.path().to_path_buf());
+
+        // A subsequent load applies the result on success.
+        app.table_state.select(Some(sub_idx));
+        app.activate_selected_entry().await?;
+        let (request_id, path, mode, result, opened) = recv_directory_loaded(&mut rx).await?;
+        assert!(result.is_ok());
+        app.apply_directory_loaded_event(request_id, path, mode, result, opened)
+            .await;
+        assert_eq!(app.current_dir, sub);
+        assert!(app.entries.iter().any(|entry| entry.path.ends_with("inside.txt")));
+        assert!(!app.loading_popup_visible());
+
+        // Go to parent uses the modal too; Esc cancels and preserves the dir.
+        app.go_to_parent().await?;
+        assert!(app.loading_popup_visible());
+        assert_eq!(app.current_dir, sub);
+        terminal.draw(|f| popup.draw(f, f.area(), &mut app))?;
+        popup
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(!app.loading_popup_visible());
+        assert_eq!(app.current_dir, sub);
+
+        // Failure keeps the current directory and reports an error notification.
+        let before = app.current_dir.clone();
+        app.navigate_to("/definitely/not/a/real/tmado/path").await?;
+        assert!(app.loading_popup_visible());
+        let (request_id, path, mode, result, opened) = recv_directory_loaded(&mut rx).await?;
+        assert!(result.is_err());
+        app.apply_directory_loaded_event(request_id, path, mode, result, opened)
+            .await;
+        assert_eq!(app.current_dir, before);
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("Failed to load"));
+
+        // The popup stays clamped on narrow terminals.
+        let sub_idx = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == sub)
+            .expect("subdir entry");
+        app.table_state.select(Some(sub_idx));
+        app.activate_selected_entry().await?;
+        let mut narrow = ratatui::Terminal::new(TestBackend::new(20, 5))?;
+        narrow.draw(|f| popup.draw(f, f.area(), &mut app))?;
+        let bounds = popup_bounds(Rect::new(0, 0, 20, 5));
+        let area = popup.last_area().expect("narrow loading popup");
+        assert!(rect_contains(bounds, area.x, area.y));
+        if let Some(cancel) = popup.cancel_rect() {
+            assert!(rect_contains(area, cancel.x, cancel.y));
+            assert!(cancel.right() <= area.right());
+            assert!(cancel.bottom() <= area.bottom());
+        }
+        app.cancel_activity();
         Ok(())
     }
 

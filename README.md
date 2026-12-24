@@ -190,7 +190,7 @@ tmado --path rc://myremote/documents
 - **s**: ファイル内容の検索
 - **/**: 現在の一覧をファイル名で絞り込み（キャッシュ済みエントリを対象。追加取得なし）。`Esc` で解除
 - **d**: 現在のディレクトリで重複ファイル検索を開始
-- **e**: 外部エディタで開く
+- **e**: 外部エディタで開く。`.`（カレントディレクトリ）を選択している場合は既定シェルを Terminal で開く（Local / SSH のみ）
 - **i**: 選択項目のファイル情報を表示
 - **a**: アクションメニューを表示
 - **g**: 指定したパスへ移動
@@ -210,11 +210,11 @@ tmado --path rc://myremote/documents
 - **b**: 画像背景切替（Checkerboard / Gray / None）
 - **n / p**: 次の画像 / 前の画像
 - **s**: スライドショー開始・停止
-- **e**: 編集 / ターミナルを開く
+- **e**: 編集 / ターミナルを開く（Preview 対象が `.` の場合は既定シェルを開く。Local / SSH のみ）
 - **i**: 現在の Preview 対象のファイル情報を表示
 - **h / ?**: ガイド表示
 - **Tab / Esc**: エクスプローラーへ戻る
-- **Preview ペインのダブルクリック**（`double_click_to_edit = true`）: テキスト/通常ファイルを Edit へ（画像表示中は無効）。Files フォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動します
+- **Preview ペインのダブルクリック**（`double_click_to_edit = true`）: テキスト/通常ファイルを Edit へ（画像表示中は無効）。`.` の場合は既定シェルを開く。Files フォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動します
 
 #### エディタ / ターミナル画面
 
@@ -255,7 +255,8 @@ tmado --path rc://myremote/documents
 #### マウス操作
 
 - **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ）
-- **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）
+- **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）。`.` では Edit が Shell として表示されます
+- **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）
 - **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません
 - **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックで Guide 表示 / 再取得
 
@@ -265,6 +266,13 @@ tmado --path rc://myremote/documents
 - サイズ（bytes + IEC 単位）、パーミッション（`-rw-r--r-- (0644)`）、owner/group（名前 + uid/gid）、リンク数、inode/blocks、modified/accessed/changed、symlink target、取得済みハッシュを表示します
 - バックエンドにより取得できない項目は省略されます（例: OneDrive は POSIX 権限/owner なし、SSH は SFTP attrs から取得できる範囲 + owner/group 名は best-effort）
 - `Up/Down` / `PageUp/PageDown` / `Home/End` / ホイールでスクロール、`R` で再取得、`Esc` / `q` / `i` で閉じます
+
+### ディレクトリ遷移ローディング
+
+- ディレクトリ移動・Go to Path・親へ移動・Refresh では、ロード中にモーダルの Loading ポップアップを表示します
+- ロード中は背面の一覧操作を抑止し、`Esc` / `[Cancel]` / `Ctrl+]` でキャンセルできます。キャンセル時は元のディレクトリ・一覧へ即座に戻り、遅れて届いた結果は破棄します
+- OneDrive / SharePoint などのバックエンド切替はバックグラウンドで接続し、接続と一覧取得が成功した場合のみ新しいバックエンドへ切り替えます
+- ファイル変更監視やタスク完了後の自動 Refresh は背面で実行され、モーダルを表示しません
 
 ### ステータスバー・通知・自動スクロール
 

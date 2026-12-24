@@ -1,10 +1,13 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLayer {
+    DirectoryLoading,
     QuitConfirm,
     Guide,
     FileInfo,
@@ -44,6 +47,36 @@ impl UiLayout {
         self.status_refresh_rect = None;
         self.terminal_inner = None;
     }
+}
+
+/// Rectangle for a popup's explicit `[x]` close button on the top border.
+/// Returns `None` when the popup is too narrow to show the button safely.
+pub fn popup_close_rect(area: Rect) -> Option<Rect> {
+    if area.width < 5 || area.height == 0 {
+        return None;
+    }
+    Some(Rect::new(area.x + area.width - 4, area.y, 3, 1))
+}
+
+/// Draw the shared `[x]` close button on the popup's top border and return
+/// its hit-test rectangle.
+pub fn render_popup_close_button(f: &mut Frame, area: Rect) -> Option<Rect> {
+    let rect = popup_close_rect(area)?;
+    f.render_widget(
+        Paragraph::new("[x]").style(
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ),
+        rect,
+    );
+    Some(rect)
+}
+
+/// Reserve space for the close button (and border padding) when truncating a
+/// popup title.
+pub fn popup_title_budget(area: Rect) -> usize {
+    area.width.saturating_sub(6) as usize
 }
 
 pub fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {

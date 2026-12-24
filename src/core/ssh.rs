@@ -567,6 +567,16 @@ impl SftpCommand {
 pub trait RemoteSftp: Send + Sync {
     async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError>;
     async fn list_dir(&self, path: &str) -> std::result::Result<Vec<SftpDirEntry>, SftpError>;
+    async fn list_dir_cancellable(
+        &self,
+        path: &str,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Vec<SftpDirEntry>, SftpError> {
+        tokio::select! {
+            result = self.list_dir(path) => result,
+            _ = cancel.cancelled() => Err(SftpError::Transport("SFTP request cancelled".to_string())),
+        }
+    }
     async fn lstat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError>;
     async fn stat(&self, path: &str) -> std::result::Result<SftpAttrs, SftpError>;
     async fn read_file(&self, path: &str) -> std::result::Result<Vec<u8>, SftpError>;
@@ -1242,34 +1252,109 @@ impl SftpPool {
         }
     }
 
+    fn cancelled_error() -> SftpError {
+        SftpError::Transport("SFTP request cancelled".to_string())
+    }
+
+    async fn connect_sftp(
+        spec: &SshConnectionSpec,
+        cancel: Option<&CancellationToken>,
+    ) -> std::result::Result<SftpClient, SftpError> {
+        match cancel {
+            Some(cancel) => {
+                if cancel.is_cancelled() {
+                    return Err(Self::cancelled_error());
+                }
+                tokio::select! {
+                    result = SftpClient::connect(spec) => result,
+                    _ = cancel.cancelled() => Err(Self::cancelled_error()),
+                }
+            }
+            None => SftpClient::connect(spec).await,
+        }
+    }
+
+    async fn run_command(
+        client: &mut SftpClient,
+        cmd: SftpCommand,
+        cancel: Option<&CancellationToken>,
+    ) -> std::result::Result<std::result::Result<SftpResult, SftpError>, ()> {
+        match cancel {
+            Some(cancel) => {
+                if cancel.is_cancelled() {
+                    client.kill().await;
+                    return Err(());
+                }
+                tokio::select! {
+                    result = client.command(cmd) => Ok(result),
+                    _ = cancel.cancelled() => {
+                        client.kill().await;
+                        Err(())
+                    }
+                }
+            }
+            None => Ok(client.command(cmd).await),
+        }
+    }
+
     async fn execute(&self, cmd: SftpCommand) -> std::result::Result<SftpResult, SftpError> {
+        self.execute_inner(cmd, None).await
+    }
+
+    async fn execute_cancellable(
+        &self,
+        cmd: SftpCommand,
+        cancel: CancellationToken,
+    ) -> std::result::Result<SftpResult, SftpError> {
+        self.execute_inner(cmd, Some(cancel)).await
+    }
+
+    async fn execute_inner(
+        &self,
+        cmd: SftpCommand,
+        cancel: Option<CancellationToken>,
+    ) -> std::result::Result<SftpResult, SftpError> {
+        let cancel_ref = cancel.as_ref();
+        if cancel_ref.map(|c| c.is_cancelled()).unwrap_or(false) {
+            return Err(Self::cancelled_error());
+        }
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let mut slot = self.slots[idx].lock().await;
         if slot.is_none() {
-            *slot = Some(SftpClient::connect(&self.spec).await?);
+            *slot = Some(Self::connect_sftp(&self.spec, cancel_ref).await?);
+        }
+        if cancel_ref.map(|c| c.is_cancelled()).unwrap_or(false) {
+            return Err(Self::cancelled_error());
         }
         let retry = cmd.retry_clone();
-        let res = slot
-            .as_mut()
-            .expect("session initialized")
-            .command(cmd)
-            .await;
-        match res {
-            Ok(result) => Ok(result),
-            Err(error) if error.is_transport() => {
+        let first = {
+            let client = slot.as_mut().expect("session initialized");
+            Self::run_command(client, cmd, cancel_ref).await
+        };
+        match first {
+            Err(()) => {
+                *slot = None;
+                Err(Self::cancelled_error())
+            }
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) if error.is_transport() => {
                 if let Some(client) = slot.as_mut() {
                     client.kill().await;
                 }
                 *slot = None;
                 if let Some(retry) = retry {
-                    let mut client = SftpClient::connect(&self.spec).await?;
-                    let retried = client.command(retry).await;
+                    let mut client = Self::connect_sftp(&self.spec, cancel_ref).await?;
+                    let retried = Self::run_command(&mut client, retry, cancel_ref).await;
                     match retried {
-                        Ok(result) => {
+                        Err(()) => {
+                            client.kill().await;
+                            Err(Self::cancelled_error())
+                        }
+                        Ok(Ok(result)) => {
                             *slot = Some(client);
                             Ok(result)
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             client.kill().await;
                             Err(error)
                         }
@@ -1278,11 +1363,10 @@ impl SftpPool {
                     Err(error)
                 }
             }
-            Err(error) => Err(error),
+            Ok(Err(error)) => Err(error),
         }
     }
 }
-
 #[async_trait]
 impl RemoteSftp for SftpPool {
     async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
@@ -1297,6 +1381,23 @@ impl RemoteSftp for SftpPool {
 
     async fn list_dir(&self, path: &str) -> std::result::Result<Vec<SftpDirEntry>, SftpError> {
         match self.execute(SftpCommand::List(path.to_string())).await? {
+            SftpResult::Entries(entries) => Ok(entries),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected LIST result: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn list_dir_cancellable(
+        &self,
+        path: &str,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Vec<SftpDirEntry>, SftpError> {
+        match self
+            .execute_cancellable(SftpCommand::List(path.to_string()), cancel)
+            .await?
+        {
             SftpResult::Entries(entries) => Ok(entries),
             other => Err(SftpError::Protocol(format!(
                 "unexpected LIST result: {:?}",
@@ -1932,6 +2033,41 @@ impl StorageBackend for SshBackend {
                     log::warn!("Skipping SSH entry {:?}: {}", child, error);
                 }
             }
+        }
+        Ok(out)
+    }
+
+    async fn list_directory_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<Vec<FileMetadata>> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Directory loading cancelled");
+        }
+        let entries = self
+            .ops
+            .list_dir_cancellable(&path_for_remote(path), cancel.clone())
+            .await
+            .map_err(anyhow::Error::from)?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if cancel.is_cancelled() {
+                anyhow::bail!("Directory loading cancelled");
+            }
+            if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
+                continue;
+            }
+            let child = path.join(&entry.name);
+            match self.metadata_for_entry(&child, &entry.attrs).await {
+                Ok(meta) => out.push(meta),
+                Err(error) => {
+                    log::warn!("Skipping SSH entry {:?}: {}", child, error);
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            anyhow::bail!("Directory loading cancelled");
         }
         Ok(out)
     }

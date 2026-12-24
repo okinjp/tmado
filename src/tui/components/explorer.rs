@@ -282,7 +282,7 @@ impl Component for ExplorerComponent {
                     
                     KeyCode::Char(' ') => { app.toggle_mark(); let _ = app.update_preview().await; return Ok(Message::Consume); }
                 
-                KeyCode::Char('/') => { app.notify_clear(); app.input_mode = InputMode::Filter; app.input_value = app.name_filter.clone(); return Ok(Message::Consume); }
+                KeyCode::Char('/') => { app.notify_clear(); app.input_mode = InputMode::Filter; app.filter_original = Some(app.name_filter.clone()); app.input_value = app.name_filter.clone(); return Ok(Message::Consume); }
                 KeyCode::Char('a') => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); app.menu_position = None; return Ok(Message::Consume); }
                 KeyCode::Char('s') => { app.notify_clear(); app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
                 KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); return Ok(Message::Consume); }

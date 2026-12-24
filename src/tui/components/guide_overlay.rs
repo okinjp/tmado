@@ -10,7 +10,7 @@ use anyhow::Result;
 use ratatui_image::picker::ProtocolType;
 use crate::tui::app::{App, Focus, ViewMode, PreviewPaneMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{centered_rect_in, page_step, popup_bounds, rect_contains, render_scroll_indicator, wrapped_line_count};
+use crate::tui::ui::{centered_rect_in, page_step, popup_bounds, popup_title_budget, rect_contains, render_popup_close_button, render_scroll_indicator, truncate_end_width, wrapped_line_count};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuideSection {
@@ -52,6 +52,7 @@ pub struct GuideOverlayComponent {
     content_rect: Option<Rect>,
     chip_rects: Vec<(ProtocolType, Rect)>,
     reset_rect: Option<Rect>,
+    close_rect: Option<Rect>,
     last_area: Option<Rect>,
 }
 
@@ -66,6 +67,7 @@ impl GuideOverlayComponent {
             content_rect: None,
             chip_rects: Vec::new(),
             reset_rect: None,
+            close_rect: None,
             last_area: None,
         }
     }
@@ -105,7 +107,7 @@ impl GuideOverlayComponent {
         };
         match app.view_mode {
             ViewMode::Explorer => format!(
-                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n /          : Filter Filename (cached entries)\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n i          : File Info\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory\n Right click     : Actions menu\n Wheel           : Scroll list\n",
+                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n /          : Filter Filename (cached entries)\n a          : Actions Menu\n e          : Edit with EDITOR (on '.' opens shell on Local/SSH)\n g          : Go to Path\n i          : File Info\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory (or Edit text preview)\n Right click     : Actions menu\n Wheel           : Scroll list\n",
                 refresh
             ),
             ViewMode::Duplicates => format!(
@@ -154,7 +156,7 @@ impl GuideOverlayComponent {
             );
         }
         format!(
-            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File\n i            : File Info\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File ('.' opens shell on Local/SSH)\n i            : File Info\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
             refresh, back, ssh_note
         )
     }
@@ -247,6 +249,11 @@ impl GuideOverlayComponent {
     }
 
     #[cfg(test)]
+    pub fn close_rect(&self) -> Option<Rect> {
+        self.close_rect
+    }
+
+    #[cfg(test)]
     pub fn scroll_offset(&self) -> u16 {
         self.scroll[self.section.index()]
     }
@@ -261,6 +268,7 @@ impl Component for GuideOverlayComponent {
             self.tab_rects.clear();
             self.chip_rects.clear();
             self.reset_rect = None;
+            self.close_rect = None;
             self.max_scroll = 0;
             return;
         }
@@ -276,12 +284,14 @@ impl Component for GuideOverlayComponent {
         let area = centered_rect_in(bounds, width, height);
         self.last_area = Some(area);
         f.render_widget(Clear, area);
+        let title = truncate_end_width(" Guide ", popup_title_budget(area));
         let block = Block::default()
-            .title(" Guide ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        self.close_rect = render_popup_close_button(f, area);
         if inner.width == 0 || inner.height == 0 {
             self.content_rect = None;
             return;
@@ -447,6 +457,13 @@ impl Component for GuideOverlayComponent {
                 let (x, y) = (mouse.column, mouse.row);
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(rect) = self.close_rect {
+                            if rect_contains(rect, x, y) {
+                                app.show_guide_overlay = false;
+                                self.close_rect = None;
+                                return Ok(Message::Consume);
+                            }
+                        }
                         for (section, rect) in &self.tab_rects {
                             if rect_contains(*rect, x, y) {
                                 self.switch_section(*section);

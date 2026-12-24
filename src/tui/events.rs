@@ -1,7 +1,7 @@
 use crossterm::event::Event;
 use std::path::PathBuf;
 use std::sync::Arc;
-use crate::core::{FileInfo, FileMetadata};
+use crate::core::{ssh::SshConnectionSpec, FileInfo, FileMetadata, StorageBackend};
 use crate::tui::app::DirectoryLoadMode;
 use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
 
@@ -9,6 +9,14 @@ pub enum TuiEvent {
     Input(Event),
     Backend(BackendEvent),
     Tick,
+}
+
+#[derive(Clone)]
+pub struct OpenedBackend {
+    pub backend: Arc<dyn StorageBackend>,
+    pub ssh_connection: Option<SshConnectionSpec>,
+    pub ssh_home: Option<PathBuf>,
+    pub label: String,
 }
 
 pub enum BackendEvent {
@@ -49,6 +57,7 @@ pub enum BackendEvent {
         path: PathBuf,
         mode: DirectoryLoadMode,
         result: Result<Vec<FileMetadata>, String>,
+        opened: Option<OpenedBackend>,
     },
 }
 

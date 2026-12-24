@@ -12,8 +12,9 @@ use crate::core::config::ElevationMode;
 use crate::tui::app::{App, Focus, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{
-    centered_rect_in, clamp_popup_rect, page_step, popup_bounds, rect_contains,
-    render_scroll_indicator, truncate_end_width, ScrollWindow,
+    centered_rect_in, clamp_popup_rect, page_step, popup_bounds, popup_title_budget,
+    rect_contains, render_popup_close_button, render_scroll_indicator, truncate_end_width,
+    ScrollWindow,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +50,7 @@ enum MenuRow {
 
 pub struct ActionMenuComponent {
     last_area: Option<Rect>,
+    last_close_rect: Option<Rect>,
     last_window: Option<ScrollWindow>,
     last_rows: Vec<MenuRow>,
     selectable_rows: Vec<usize>,
@@ -59,6 +61,7 @@ impl ActionMenuComponent {
     pub fn new() -> Self {
         Self {
             last_area: None,
+            last_close_rect: None,
             last_window: None,
             last_rows: Vec::new(),
             selectable_rows: Vec::new(),
@@ -73,6 +76,11 @@ impl ActionMenuComponent {
     #[cfg(test)]
     pub fn last_area(&self) -> Option<Rect> {
         self.last_area
+    }
+
+    #[cfg(test)]
+    pub fn close_rect(&self) -> Option<Rect> {
+        self.last_close_rect
     }
 
     fn display_label(item: &ContextMenuItem) -> String {
@@ -91,6 +99,12 @@ impl ActionMenuComponent {
         let exists = entry.is_some();
         let is_dir = entry.map(|e| e.is_dir).unwrap_or(true);
         let path = entry.map(|e| e.path.clone());
+        let is_current = app.config.show_current
+            && path
+                .as_ref()
+                .map(|p| p == app.current_dir.as_path())
+                .unwrap_or(false);
+        let shell_openable = app.shell_open_available();
         let is_image = path.as_ref().map(|p| app.is_image_file(p)).unwrap_or(false);
         let is_archive = path.as_ref().map(|p| app.is_archive_file(p)).unwrap_or(false);
         let image_guard = app.is_image_preview_active();
@@ -109,9 +123,19 @@ impl ActionMenuComponent {
             format!("R / {}", alt_label)
         };
 
-        let edit_enabled = exists && !is_dir && !is_archive && !image_guard && !is_image;
+        let edit_enabled = if is_current {
+            shell_openable
+        } else {
+            exists && !is_dir && !is_archive && !image_guard && !is_image
+        };
         let edit_reason = if !exists {
             Some("No selection".to_string())
+        } else if is_current {
+            if shell_openable {
+                None
+            } else {
+                Some(format!("Shell is not available on {}", app.backend.kind().label()))
+            }
         } else if is_dir {
             Some("Directory cannot be edited".to_string())
         } else if is_archive {
@@ -121,6 +145,7 @@ impl ActionMenuComponent {
         } else {
             None
         };
+        let edit_label = if is_current { "Shell" } else { "Edit" };
 
         let mut items = vec![
             ContextMenuItem {
@@ -133,7 +158,7 @@ impl ActionMenuComponent {
             },
             ContextMenuItem {
                 group: "File",
-                label: "Edit".to_string(),
+                label: edit_label.to_string(),
                 shortcut: Some("e".to_string()),
                 enabled: edit_enabled,
                 disabled_reason: edit_reason,
@@ -388,6 +413,7 @@ impl Component for ActionMenuComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
         if !app.action_menu_open {
             self.last_area = None;
+            self.last_close_rect = None;
             self.last_window = None;
             self.last_rows.clear();
             self.selectable_rows.clear();
@@ -542,6 +568,7 @@ impl Component for ActionMenuComponent {
         } else {
             None
         });
+        let title = truncate_end_width(&title, popup_title_budget(menu_area));
         f.render_stateful_widget(
             List::new(rows)
                 .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black))
@@ -549,6 +576,7 @@ impl Component for ActionMenuComponent {
             menu_area,
             &mut render_state,
         );
+        self.last_close_rect = render_popup_close_button(f, menu_area);
         *app.action_menu_state.offset_mut() = window.offset;
         if window.can_scroll() {
             render_scroll_indicator(f, inner, window);
@@ -588,8 +616,18 @@ impl Component for ActionMenuComponent {
                 _ => {}
             },
             Event::Mouse(mouse) => {
+                let (x, y) = (mouse.column, mouse.row);
+                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                    if let Some(rect) = self.last_close_rect {
+                        if rect_contains(rect, x, y) {
+                            app.action_menu_open = false;
+                            app.menu_position = None;
+                            self.last_close_rect = None;
+                            return Ok(Message::Consume);
+                        }
+                    }
+                }
                 if let Some(area) = self.last_area {
-                    let (x, y) = (mouse.column, mouse.row);
                     if rect_contains(area, x, y) {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {

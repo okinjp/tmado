@@ -54,6 +54,15 @@ pub struct PendingDirectoryLoad {
     pub previous_dir: PathBuf,
     pub mode: DirectoryLoadMode,
     pub select_path: Option<PathBuf>,
+    pub modal: bool,
+    pub started_at: Instant,
+    pub cancel: CancellationToken,
+}
+
+struct DirectoryJobOutcome {
+    path: PathBuf,
+    result: std::result::Result<Vec<FileMetadata>, String>,
+    opened: Option<crate::tui::events::OpenedBackend>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +176,7 @@ pub struct App {
     pub focus: Focus,
     pub input_mode: InputMode,
     pub input_value: String,
+    pub filter_original: Option<String>,
     pub notifications: NotificationCenter,
     pub task_manager: TaskManager,
     pub selected_task_id: Option<TaskId>,
@@ -722,6 +732,7 @@ impl App {
             focus: Focus::Explorer,
             input_mode: InputMode::Normal,
             input_value: String::new(),
+            filter_original: None,
             notifications: NotificationCenter::new(),
             task_manager,
             selected_task_id: None,
@@ -838,106 +849,155 @@ impl App {
             } else {
                 ssh::resolve_remote_path(path_str, &self.current_dir, &home)
             };
-            let meta = self.backend.get_metadata(&target_path).await?;
-            if !meta.is_dir {
-                anyhow::bail!("Path is not a directory");
-            }
-            self.current_dir = target_path;
-            self.refresh().await?;
-            return Ok(());
+            let previous_dir = self.current_dir.clone();
+            return self
+                .begin_directory_load_with_presentation(
+                    target_path,
+                    DirectoryLoadMode::Navigate,
+                    None,
+                    previous_dir,
+                    true,
+                )
+                .await;
         }
 
         if path_str.starts_with("ssh://") {
             let (dest, path_opt) = ssh::parse_ssh_uri(path_str)?;
-            let opened = open_ssh_location(
-                dest,
-                path_opt,
-                true,
-                &self.config,
-                &self.ssh_cli,
-            )
-            .await?;
-            self.backend = opened.backend;
-            self.ssh_connection = opened.ssh_connection;
-            self.ssh_home = opened.ssh_home;
-            self.terminal_info.backend = opened.label;
-            if let Some(service) = &self.preview_service {
-                service.clear_cache();
-            }
-            self.current_dir = opened.start_path;
-            self.refresh().await?;
-            return Ok(());
+            let cancel = CancellationToken::new();
+            let cancel_for_job = cancel.clone();
+            let config = self.config.clone();
+            let cli = self.ssh_cli.clone();
+            let display = PathBuf::from(path_str);
+            let display_for_job = display.clone();
+            let previous_dir = self.current_dir.clone();
+            let job = async move {
+                let opened = tokio::select! {
+                    result = open_ssh_location(dest, path_opt, true, &config, &cli) => result,
+                    _ = cancel_for_job.cancelled() => Err(anyhow::anyhow!("Directory loading cancelled")),
+                };
+                match opened {
+                    Ok(opened) => {
+                        let path = opened.start_path.clone();
+                        let result = opened
+                            .backend
+                            .list_directory_cancellable(&path, cancel_for_job.clone())
+                            .await
+                            .map_err(|error| format!("{:#}", error));
+                        DirectoryJobOutcome {
+                            path,
+                            result,
+                            opened: Some(crate::tui::events::OpenedBackend {
+                                backend: opened.backend,
+                                ssh_connection: opened.ssh_connection,
+                                ssh_home: opened.ssh_home,
+                                label: opened.label,
+                            }),
+                        }
+                    }
+                    Err(error) => DirectoryJobOutcome {
+                        path: display_for_job,
+                        result: Err(format!("{:#}", error)),
+                        opened: None,
+                    },
+                }
+            };
+            return self
+                .begin_custom_directory_load(
+                    display,
+                    DirectoryLoadMode::Navigate,
+                    None,
+                    previous_dir,
+                    true,
+                    cancel,
+                    job,
+                )
+                .await;
         }
 
-        let (new_backend, new_dir): (Option<Arc<dyn StorageBackend>>, PathBuf) = if path_str.starts_with("od://") {
-            let trimmed = path_str.trim_start_matches("od://").trim_start_matches('/');
-            let relative_path = if trimmed.is_empty() {
-                PathBuf::from("/")
-            } else {
-                PathBuf::from("/").join(trimmed)
-            };
-            let token_path = crate::core::onedrive::default_token_path()
-                .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
-            let token_data = if token_path.exists() {
-                crate::core::onedrive::load_token(&token_path)?
-            } else {
-                anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
-            };
-            let auth_client = crate::core::onedrive::auth::create_client(
-                self.config
-                    .storage
-                    .onedrive
-                    .configured_client_id()
-                    .ok_or_else(|| anyhow::anyhow!("OneDrive client_id is not configured; set [storage.onedrive] client_id in tmado.toml or the user config"))?,
-                &self.config.storage.onedrive.tenant_id,
-                self.config.storage.onedrive.configured_redirect_uri()
-            )?;
-            (Some(Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path)))), relative_path)
-        } else if path_str.starts_with("rc://") {
-            let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();
-            let remote = parts[0].to_string();
-            let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
-            (Some(Arc::new(crate::core::rclone::RcloneBackend::new(remote))), relative_path)
-        } else if path_str.starts_with("/") || path_str.starts_with("~") || path_str.starts_with(".") {
-            let path = crate::core::expand_path(&PathBuf::from(path_str));
-            if let Ok(canon) = std::fs::canonicalize(&path) {
-                if canon.is_dir() {
-                    (Some(Arc::new(LocalBackend)), canon)
+        let cancel = CancellationToken::new();
+        let cancel_for_job = cancel.clone();
+        let path_str_owned = path_str.to_string();
+        let config = self.config.clone();
+        let current_backend = Arc::clone(&self.backend);
+        let current_dir = self.current_dir.clone();
+        let previous_dir = self.current_dir.clone();
+        let display = PathBuf::from(path_str);
+        let job = async move {
+            let fallback_path = PathBuf::from(&path_str_owned);
+            let parsed: Result<(Option<Arc<dyn StorageBackend>>, PathBuf, String, bool)> = (|| {
+                if path_str_owned.starts_with("od://") || path_str_owned.starts_with("rc://") {
+                    let opened = open_non_ssh_location(&path_str_owned, &config)?;
+                    Ok((Some(opened.backend), opened.start_path, opened.label, true))
+                } else if path_str_owned.starts_with('/')
+                    || path_str_owned.starts_with('~')
+                    || path_str_owned.starts_with('.')
+                {
+                    let path = crate::core::expand_path(&PathBuf::from(&path_str_owned));
+                    let canon = std::fs::canonicalize(&path)?;
+                    if !canon.is_dir() {
+                        anyhow::bail!("Path is not a directory");
+                    }
+                    Ok((
+                        Some(Arc::new(LocalBackend) as Arc<dyn StorageBackend>),
+                        canon,
+                        "Local".to_string(),
+                        true,
+                    ))
                 } else {
-                    anyhow::bail!("Path is not a directory")
+                    let path = current_dir.join(&path_str_owned);
+                    let canon = std::fs::canonicalize(&path)?;
+                    if !canon.is_dir() {
+                        anyhow::bail!("Path is not a directory");
+                    }
+                    Ok((
+                        None,
+                        canon,
+                        current_backend.kind().label().to_string(),
+                        false,
+                    ))
                 }
-            } else {
-                anyhow::bail!("Invalid path")
-            }
-        } else {
-            let path = self.current_dir.join(path_str);
-            if let Ok(canon) = std::fs::canonicalize(&path) {
-                if canon.is_dir() {
-                    (None, canon)
-                } else {
-                    anyhow::bail!("Path is not a directory")
+            })();
+            let (new_backend, new_dir, label, switched) = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return DirectoryJobOutcome {
+                        path: fallback_path,
+                        result: Err(format!("{:#}", error)),
+                        opened: None,
+                    }
                 }
+            };
+            let backend = new_backend.unwrap_or_else(|| Arc::clone(&current_backend));
+            let result = backend
+                .list_directory_cancellable(&new_dir, cancel_for_job.clone())
+                .await
+                .map_err(|error| format!("{:#}", error));
+            let opened = if switched {
+                Some(crate::tui::events::OpenedBackend {
+                    backend,
+                    ssh_connection: None,
+                    ssh_home: None,
+                    label,
+                })
             } else {
-                anyhow::bail!("Invalid path")
+                None
+            };
+            DirectoryJobOutcome {
+                path: new_dir,
+                result,
+                opened,
             }
         };
-
-        if let Some(backend) = new_backend {
-            self.backend = backend;
-            self.terminal_info.backend = if path_str.starts_with("od://") {
-                "OneDrive".to_string()
-            } else if path_str.starts_with("rc://") {
-                "rclone".to_string()
-            } else {
-                "Local".to_string()
-            };
-            if let Some(service) = &self.preview_service {
-                service.clear_cache();
-            }
-        }
-        self.current_dir = new_dir;
-        self.refresh().await?;
-        Ok(())
+        self.begin_custom_directory_load(
+            display,
+            DirectoryLoadMode::Navigate,
+            None,
+            previous_dir,
+            true,
+            cancel,
+            job,
+        )
+        .await
     }
 
     pub(crate) fn parse_terminal_version_response(bytes: &[u8]) -> Option<String> {
@@ -1701,6 +1761,12 @@ impl App {
             && self.config.preview.loading_animation_ms > 0
     }
 
+    pub fn directory_loading_animation_active(&self) -> bool {
+        self.loading_popup_visible()
+            && self.config.preview.loading_animation
+            && self.config.preview.loading_animation_ms > 0
+    }
+
     pub fn loading_text(&self) -> Option<String> {
         let loading = self.preview_loading.as_ref()?;
         let path = loading.path.display();
@@ -1737,7 +1803,22 @@ impl App {
         } else {
             None
         };
+        let directory_loading_delay = if self.directory_loading_animation_active() {
+            self.pending_directory_load.as_ref().map(|pending| {
+                let interval = self.config.preview.loading_animation_ms.max(1);
+                let elapsed = pending.started_at.elapsed().as_millis() as u64;
+                Duration::from_millis((interval - (elapsed % interval)).max(1))
+            })
+        } else {
+            None
+        };
         let notification_delay = self.notifications.next_deadline(Instant::now());
+        let loading_delay = match (loading_delay, directory_loading_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let loading_delay = match (loading_delay, notification_delay) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -1962,6 +2043,7 @@ impl App {
         let raw_entries = self.backend.list_directory(&self.current_dir).await?;
         if self.directory_entries_dir.as_deref() != Some(self.current_dir.as_path()) {
             self.name_filter.clear();
+            self.filter_original = None;
             self.directory_entries_dir = Some(self.current_dir.clone());
         }
         self.directory_entries = raw_entries;
@@ -2001,6 +2083,19 @@ impl App {
         if self.view_mode == ViewMode::Tasks {
             self.sync_task_selection();
             return Ok(());
+        }
+        if self.view_mode == ViewMode::Explorer && self.event_tx.is_some() {
+            let target = self.current_dir.clone();
+            let previous_dir = self.current_dir.clone();
+            return self
+                .begin_directory_load_with_presentation(
+                    target,
+                    DirectoryLoadMode::Refresh,
+                    None,
+                    previous_dir,
+                    true,
+                )
+                .await;
         }
         if let Some(path) = self.current_preview_path() {
             self.invalidate_preview_cache_for(&path);
@@ -2086,6 +2181,7 @@ impl App {
         };
         if self.current_dir != dir {
             self.name_filter.clear();
+            self.filter_original = None;
         }
         self.directory_entries_dir = Some(dir.clone());
         self.directory_entries = raw_entries;
@@ -2126,6 +2222,13 @@ impl App {
             .select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
     }
 
+    pub fn loading_popup_visible(&self) -> bool {
+        self.pending_directory_load
+            .as_ref()
+            .map(|pending| pending.modal)
+            .unwrap_or(false)
+    }
+
     pub async fn begin_directory_load(
         &mut self,
         target: PathBuf,
@@ -2133,64 +2236,127 @@ impl App {
         select_path: Option<PathBuf>,
     ) -> Result<()> {
         let previous_dir = self.current_dir.clone();
-        self.begin_directory_load_from(target, mode, select_path, previous_dir)
-            .await
+        self.begin_directory_load_with_presentation(
+            target,
+            mode,
+            select_path,
+            previous_dir,
+            true,
+        )
+        .await
     }
 
-    async fn begin_directory_load_from(
+    pub async fn begin_directory_load_background(
+        &mut self,
+        target: PathBuf,
+        mode: DirectoryLoadMode,
+        select_path: Option<PathBuf>,
+    ) -> Result<()> {
+        let previous_dir = self.current_dir.clone();
+        self.begin_directory_load_with_presentation(
+            target,
+            mode,
+            select_path,
+            previous_dir,
+            false,
+        )
+        .await
+    }
+
+    async fn begin_directory_load_with_presentation(
         &mut self,
         target: PathBuf,
         mode: DirectoryLoadMode,
         select_path: Option<PathBuf>,
         previous_dir: PathBuf,
+        modal: bool,
     ) -> Result<()> {
-        if self.event_tx.is_none() {
-            if mode == DirectoryLoadMode::Navigate {
-                self.current_dir = target.clone();
+        let cancel = CancellationToken::new();
+        let cancel_for_job = cancel.clone();
+        let backend = Arc::clone(&self.backend);
+        let target_for_job = target.clone();
+        let job = async move {
+            let result = backend
+                .list_directory_cancellable(&target_for_job, cancel_for_job)
+                .await
+                .map_err(|e| format!("{:#}", e));
+            DirectoryJobOutcome {
+                path: target_for_job,
+                result,
+                opened: None,
             }
-            self.refresh_entries().await?;
-            if let Some(path) = select_path {
-                if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
-                    self.table_state.select(Some(idx));
-                }
+        };
+        self.begin_custom_directory_load(target, mode, select_path, previous_dir, modal, cancel, job)
+            .await
+    }
+
+    async fn begin_custom_directory_load<F>(
+        &mut self,
+        display_target: PathBuf,
+        mode: DirectoryLoadMode,
+        select_path: Option<PathBuf>,
+        previous_dir: PathBuf,
+        modal: bool,
+        cancel: CancellationToken,
+        job: F,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = DirectoryJobOutcome> + Send + 'static,
+    {
+        if self.event_tx.is_none() {
+            let outcome = job.await;
+            let entries = outcome.result.map_err(|error| anyhow::anyhow!("{}", error))?;
+            if let Some(opened) = outcome.opened {
+                self.apply_opened_backend(opened);
+            }
+            let preview_before = self.current_preview_path();
+            self.apply_directory_entries(outcome.path, mode, entries, select_path);
+            if let Some(preview) = preview_before {
+                self.invalidate_preview_cache_for(&preview);
             }
             self.update_preview().await?;
             return Ok(());
         }
+        if let Some(previous) = self.pending_directory_load.take() {
+            previous.cancel.cancel();
+        }
         let id = self.activity_id.wrapping_add(1);
         self.activity_id = id;
-        let display_target = target.to_string_lossy();
+        let started_at = Instant::now();
+        let display = display_target.to_string_lossy();
         let label = match mode {
-            DirectoryLoadMode::Refresh => format!("Refreshing {}...", display_target),
-            DirectoryLoadMode::Navigate => format!("Loading {}...", display_target),
+            DirectoryLoadMode::Refresh => format!("Refreshing {}...", display),
+            DirectoryLoadMode::Navigate => format!("Loading {}...", display),
         };
         self.activity = Some(ActivityState {
             id,
             label,
-            started_at: Instant::now(),
+            started_at,
         });
         self.pending_directory_load = Some(PendingDirectoryLoad {
             activity_id: id,
-            target_path: target.clone(),
+            target_path: display_target,
             previous_dir,
             mode: mode.clone(),
             select_path,
+            modal,
+            started_at,
+            cancel: cancel.clone(),
         });
         let tx = self.event_tx.clone().expect("checked above");
-        let backend = Arc::clone(&self.backend);
-        let target_for_task = target.clone();
         tokio::spawn(async move {
-            let result = backend
-                .list_directory(&target_for_task)
-                .await
-                .map_err(|e| format!("{:#}", e));
+            let outcome = job.await;
+            if cancel.is_cancelled() {
+                return;
+            }
             let _ = tx
                 .send(crate::tui::events::TuiEvent::Backend(
                     crate::tui::events::BackendEvent::DirectoryLoaded {
                         request_id: id,
-                        path: target_for_task,
+                        path: outcome.path,
                         mode,
-                        result,
+                        result: outcome.result,
+                        opened: outcome.opened,
                     },
                 ))
                 .await;
@@ -2198,11 +2364,23 @@ impl App {
         Ok(())
     }
 
+    fn apply_opened_backend(&mut self, opened: crate::tui::events::OpenedBackend) {
+        self.backend = opened.backend;
+        self.ssh_connection = opened.ssh_connection;
+        self.ssh_home = opened.ssh_home;
+        self.terminal_info.backend = opened.label;
+        if let Some(service) = &self.preview_service {
+            service.clear_cache();
+        }
+    }
+
     pub fn cancel_activity(&mut self) -> bool {
         if self.activity.is_some() || self.pending_directory_load.is_some() {
             self.activity_id = self.activity_id.wrapping_add(1);
             self.activity = None;
-            self.pending_directory_load = None;
+            if let Some(pending) = self.pending_directory_load.take() {
+                pending.cancel.cancel();
+            }
             true
         } else {
             false
@@ -2215,11 +2393,12 @@ impl App {
         path: PathBuf,
         mode: DirectoryLoadMode,
         result: std::result::Result<Vec<FileMetadata>, String>,
+        opened: Option<crate::tui::events::OpenedBackend>,
     ) {
         let Some(pending) = self.pending_directory_load.as_ref() else {
             return;
         };
-        if pending.activity_id != request_id || pending.target_path != path {
+        if pending.activity_id != request_id {
             return;
         }
         let select_path = pending.select_path.clone();
@@ -2228,6 +2407,9 @@ impl App {
         self.activity = None;
         match result {
             Ok(entries) => {
+                if let Some(opened) = opened {
+                    self.apply_opened_backend(opened);
+                }
                 let preview_before = self.current_preview_path();
                 self.apply_directory_entries(path, mode, entries, select_path);
                 if let Some(preview) = preview_before {
@@ -2843,18 +3025,18 @@ impl App {
         }
         let target_dir = parent.to_path_buf();
         let previous_dir = self.current_dir.clone();
-        self.current_dir = target_dir.clone();
         self.view_mode = ViewMode::Explorer;
         self.focus = Focus::Explorer;
         self.slideshow_active = false;
         self.menu_position = None;
         self.preview_last_click = None;
         self.last_click = None;
-        self.begin_directory_load_from(
+        self.begin_directory_load_with_presentation(
             target_dir,
             DirectoryLoadMode::Navigate,
             Some(path),
             previous_dir,
+            true,
         )
         .await
     }
@@ -3559,6 +3741,26 @@ impl App {
         }
     }
 
+    pub fn shell_open_available(&self) -> bool {
+        self.backend.capabilities().shell
+            && matches!(self.backend.kind(), BackendKind::Local | BackendKind::Ssh)
+    }
+
+    fn is_current_dir_entry_path(&self, path: &Path) -> bool {
+        self.config.show_current && path == self.current_dir.as_path()
+    }
+
+    fn shell_unavailable_message(&self) -> String {
+        format!(
+            "Shell is not available on {}",
+            self.backend.kind().label()
+        )
+    }
+
+    fn preview_target_is_shell_openable(&self, path: &Path) -> bool {
+        self.is_current_dir_entry_path(path) && self.shell_open_available()
+    }
+
     fn preview_target_is_regular_editable(&self, path: &Path) -> bool {
         if matches!(path.file_name().and_then(|n| n.to_str()), Some(".") | Some("..")) {
             return false;
@@ -3596,10 +3798,12 @@ impl App {
             self.preview_last_click = None;
             return Ok(());
         };
+        let shell_openable = self.preview_target_is_shell_openable(&path);
         let can_edit = self.config.preview.double_click_to_edit
             && self.preview_pane_mode() == PreviewPaneMode::Preview
-            && !self.is_image_preview_active()
-            && self.preview_target_is_regular_editable(&path);
+            && (shell_openable
+                || (!self.is_image_preview_active()
+                    && self.preview_target_is_regular_editable(&path)));
         if !can_edit {
             self.preview_last_click = None;
             return Ok(());
@@ -3656,8 +3860,15 @@ impl App {
                                     let selected = self.table_state.selected().unwrap_or(0);
                                     if let Some(entry) = self.entries.get(selected).cloned() {
                                         if entry.is_dir {
-                                            self.current_dir = entry.path;
-                                            self.refresh().await?;
+                                            let previous_dir = self.current_dir.clone();
+                                            self.begin_directory_load_with_presentation(
+                                                entry.path,
+                                                DirectoryLoadMode::Navigate,
+                                                None,
+                                                previous_dir,
+                                                true,
+                                            )
+                                            .await?;
                                         }
                                     }
                                 }
@@ -3847,8 +4058,16 @@ impl App {
         if let Some(parent) = self.current_dir.parent() {
             // Avoid std::fs::canonicalize here: cloud backends use virtual
             // paths that do not exist on the local filesystem.
-            self.current_dir = parent.to_path_buf();
-            self.refresh().await?;
+            let target = parent.to_path_buf();
+            let previous_dir = self.current_dir.clone();
+            self.begin_directory_load_with_presentation(
+                target,
+                DirectoryLoadMode::Navigate,
+                None,
+                previous_dir,
+                true,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -4486,11 +4705,12 @@ impl App {
                     self.last_click = None;
                     if self.event_tx.is_some() {
                         let _ = self
-                            .begin_directory_load_from(
+                            .begin_directory_load_with_presentation(
                                 target_cwd,
                                 DirectoryLoadMode::Refresh,
                                 None,
                                 previous_dir,
+                                false,
                             )
                             .await;
                     }
@@ -4616,8 +4836,15 @@ impl App {
         let selected = self.table_state.selected().unwrap_or(0);
         if let Some(entry) = self.entries.get(selected).cloned() {
             if entry.is_dir {
-                self.current_dir = entry.path;
-                self.refresh().await?;
+                let previous_dir = self.current_dir.clone();
+                self.begin_directory_load_with_presentation(
+                    entry.path,
+                    DirectoryLoadMode::Navigate,
+                    None,
+                    previous_dir,
+                    true,
+                )
+                .await?;
             } else if self.is_archive_file(&entry.path) {
                 self.focus = Focus::Preview;
             } else {
@@ -4628,24 +4855,40 @@ impl App {
     }
 
     pub fn open_in_editor(&mut self) -> Result<()> {
-        if self.is_image_preview_active() {
-            self.notify(
-                NotificationLevel::Info,
-                "Edit is disabled while viewing an image",
-            );
-            return Ok(());
-        }
         let selected = self.table_state.selected().unwrap_or(0);
         if let Some(entry) = self.entries.get(selected).cloned() {
-            let is_current = self.config.show_current
-                && entry.path == self.current_dir
-                && (selected == 0 || (selected == 1 && self.config.show_dotdot));
-            self.open_editor_target(entry.path, is_current, entry.is_dir)?;
+            let is_current = self.is_current_dir_entry_path(&entry.path);
+            if is_current {
+                if !self.shell_open_available() {
+                    let message = self.shell_unavailable_message();
+                    self.notify(NotificationLevel::Info, message);
+                    return Ok(());
+                }
+                self.open_editor_target(entry.path, true, entry.is_dir)?;
+                return Ok(());
+            }
+            if self.is_image_preview_active() {
+                self.notify(
+                    NotificationLevel::Info,
+                    "Edit is disabled while viewing an image",
+                );
+                return Ok(());
+            }
+            self.open_editor_target(entry.path, false, entry.is_dir)?;
         }
         Ok(())
     }
 
     pub fn open_in_editor_for_path(&mut self, target_path: &Path) -> Result<()> {
+        let is_current = self.is_current_dir_entry_path(target_path);
+        if is_current {
+            if !self.shell_open_available() {
+                let message = self.shell_unavailable_message();
+                self.notify(NotificationLevel::Info, message);
+                return Ok(());
+            }
+            return self.open_editor_target(target_path.to_path_buf(), true, true);
+        }
         if self.is_image_preview_active() {
             self.notify(
                 NotificationLevel::Info,
@@ -4668,8 +4911,7 @@ impl App {
                     std::fs::metadata(target_path).map(|m| m.is_dir()).unwrap_or(false)
                 }
             });
-        let is_current = self.config.show_current && target_path == self.current_dir.as_path();
-        self.open_editor_target(target_path.to_path_buf(), is_current, is_dir)
+        self.open_editor_target(target_path.to_path_buf(), false, is_dir)
     }
 
     fn open_editor_target(
@@ -4678,6 +4920,11 @@ impl App {
         is_current: bool,
         is_dir: bool,
     ) -> Result<()> {
+        if is_current && !self.shell_open_available() {
+            let message = self.shell_unavailable_message();
+            self.notify(NotificationLevel::Info, message);
+            return Ok(());
+        }
         let (rows, cols) = self.terminal_dimensions();
         if self.terminals.contains_key(&target_path) {
             self.active_terminal = Some(target_path);
@@ -4700,11 +4947,22 @@ impl App {
                 return Ok(());
             };
             let pty = spec.local_pty_command(&remote);
-            let desc = format!("Terminal [SSH {}]: {}", spec.display_destination(), remote);
+            let desc = if is_current {
+                format!(
+                    "Shell [SSH {}]: {}",
+                    spec.display_destination(),
+                    self.current_dir.display()
+                )
+            } else {
+                format!("Terminal [SSH {}]: {}", spec.display_destination(), remote)
+            };
             (remote, pty, desc)
         } else {
             let command = if is_current {
-                std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
+                std::env::var("SHELL")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "/bin/bash".to_string())
             } else if !is_dir {
                 let editor = self
                     .config
@@ -4716,7 +4974,11 @@ impl App {
             } else {
                 return Ok(());
             };
-            let desc = format!("Terminal: {}", command);
+            let desc = if is_current {
+                format!("Shell: {}", self.current_dir.display())
+            } else {
+                format!("Terminal: {}", command)
+            };
             (command.clone(), command, desc)
         };
         let kind = TaskKind::Terminal {
@@ -5587,7 +5849,7 @@ impl App {
             {
                 let target = self.current_dir.clone();
                 if self
-                    .begin_directory_load(target, DirectoryLoadMode::Refresh, None)
+                    .begin_directory_load_background(target, DirectoryLoadMode::Refresh, None)
                     .await
                     .is_ok()
                 {

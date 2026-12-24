@@ -36,6 +36,11 @@ impl ActionFormComponent {
         self.last_full_area
     }
 
+    #[cfg(test)]
+    pub fn cancel_rect(&self) -> Option<Rect> {
+        self.cancel_area
+    }
+
     fn has_optional_toggle(action: &crate::core::config::ActionConfig, app: &App) -> bool {
         action.elevation == ElevationMode::Optional && app.backend.capabilities().elevation
     }
