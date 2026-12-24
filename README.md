@@ -172,7 +172,7 @@ tmado --onedrive-auth
 
 `client_id` 未設定のまま実行した場合や認証サーバーがエラーを返した場合は、原因が分かるエラーメッセージが表示されます。`redirect_uri` は `device_flow` では不要で、未設定・空文字でも動作します。
 
-認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に保存されます。Unix では `0600` 権限で作成されます。
+認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json` に保存されます。`XDG_STATE_HOME` 未設定時は Linux では `~/.local/state/tmado/onedrive_token.json`、macOS では `~/Library/Application Support/tmado/onedrive_token.json` です（macOS では旧 `~/.local/state/tmado/onedrive_token.json` の既存トークンも読み込みます）。Unix では `0600` 権限で作成されます。
 
 - 起動のたびに再認証は不要です。トークンが有効ならそのまま利用します
 - アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します
@@ -497,7 +497,7 @@ marquee_max_cycles = 2
 - ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）の単一 SQLite DB に保存します。削除しても次回起動時に自動再生成されます
 - キャッシュを開けない場合は警告を出し、永続キャッシュなしで起動・処理を継続します
 - 起動時に期限切れ削除・上限超過分の LRU 削除を行い、実行中も定期的に整理します
-- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存します
+- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json` に `0600` で保存します（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）
 - 旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません
 
 | キー | 既定値 | 説明 |
@@ -574,7 +574,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 - **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
 - **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）
 - **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
-- **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json` を削除して `tmado --onedrive-auth` を再実行してください
+- **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）を削除して `tmado --onedrive-auth` を再実行してください
 - **設定ファイルを初期状態に戻したい**: ユーザー設定ファイルを削除するか、`--config` で別ファイルを指定してください
 
 ## 開発に参加する

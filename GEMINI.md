@@ -228,9 +228,9 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 ## OneDrive 認証
 
 - CLI からデバイスフロー認証を実行できる: `tmado --onedrive-auth`。スコープは `Files.ReadWrite.All` / `Sites.ReadWrite.All` / `offline_access`。
-- トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存され、`od://` パスを開く際に読み込まれる。
+- トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は macOS `~/Library/Application Support/tmado/onedrive_token.json`、その他 `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存され、`od://` パスを開く際に読み込まれる。macOS では旧 `~/.local/state/tmado/onedrive_token.json` が存在し新パスに無い場合のみ読み込みフォールバックし、更新時は新パスへ保存する。
 - 認証には `[storage.onedrive]` の `auth_method` / `client_id` / `tenant_id` と任意の `redirect_uri` を使用する。現在の `auth_method` は `device_flow` のみ。`client_id` は Azure AD アプリ登録で取得した値が必要で、空・`common`・サンプルのプレースホルダは認証前に明示エラーにする。`redirect_uri` は未設定・空文字を許容し、設定時のみ URL を検証して `BasicClient` に渡す（`device_flow` では未使用）。認証サーバーのエラーは `error` / `error_description` を含めて表示する。
-- トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json` に保存され、起動のたびの再認証は不要。アクセストークン期限切れ時は `get_valid_token()` がリフレッシュトークンで自動更新し、新しいトークンを保存する。リフレッシュトークンが失効・取り消し・削除された場合のみ再認証が必要。
+- トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（macOS の既定は `~/Library/Application Support/tmado/onedrive_token.json`）に保存され、起動のたびの再認証は不要。アクセストークン期限切れ時は `get_valid_token()` がリフレッシュトークンで自動更新し、新しいトークンを保存する。リフレッシュトークンが失効・取り消し・削除された場合のみ再認証が必要。
 - `od://` は仮想ルート。`od://onedrive/...`（`/me/drive`）、`od://sites/<site-slug>/<library-slug>/...`（`/sites/{id}/drives` + `/drives/{id}/root...`）、`od://shared/...`（`/me/drive/sharedWithMe` と `remoteItem` の `/drives/{id}/items/{itemId}`）を扱う。旧 `od://<path>` は廃止。
 - 仮想エントリの表示名は `slug[displayName]`。サイト・ライブラリの slug は表示名から生成し衝突時は `-2` を付与。`FileMetadata.display_name` を Explorer が使用する。
 - Graph の `@odata.nextLink` ページングを実装。`scope_id_for_path` でキャッシュを drive 単位に分離。drive 間 copy は `parentReference: { driveId, id }`、drive 間 move は copy 完了後の元アイテム削除で実装。
@@ -243,7 +243,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - `file_metadata` は `path`（scope 付きキー）/ `size` / `modified` / `hash` / `last_used` を持つ。ヒット時は `last_used` を更新し、`modified IS ?` で NULL も一致させる。
 - `[cache]` は `max_entries`（既定 100000、0で無制限）、`max_age_days`（既定 90、0で期限なし）。起動時に期限切れ→`(last_used, path)` 昇順の上限超過分を削除し、削除があれば `VACUUM`。実行中は書き込み1024回ごとに期限切れ・上限超過のみ削除する。
 - DB を開けない場合は警告を出して no-op キャッシュで継続し、実行中の読み書き・整理エラーでも一度警告してセッション内はキャッシュを無効化する。重複検出はキャッシュミス扱いで継続する。
-- 接続は `busy_timeout=2s`。旧 `~/.cache/tmado/metadata.db`、`./dd4x_cache.db`、旧 `~/.cache/tmado/onedrive_token.json` は移行・フォールバックしない。
+- 接続は `busy_timeout=2s`。旧 `~/.cache/tmado/metadata.db`、`./dd4x_cache.db`、旧 `~/.cache/tmado/onedrive_token.json` は移行・フォールバックしない。macOS の旧 `~/.local/state/tmado/onedrive_token.json` は新パスにトークンが無い場合のみ読み込みフォールバックし、保存は新パスへ行う。
 
 ## 既知の課題
 

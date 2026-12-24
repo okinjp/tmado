@@ -365,7 +365,7 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         } else {
             PathBuf::from("/").join(trimmed)
         };
-        let token_path = crate::core::onedrive::default_token_path().ok_or_else(|| {
+        let token_path = crate::core::onedrive::existing_token_path().ok_or_else(|| {
             anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)")
         })?;
         let token_data = if token_path.exists() {
@@ -373,6 +373,8 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         } else {
             anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
         };
+        let token_save_path =
+            crate::core::onedrive::default_token_path().unwrap_or_else(|| token_path.clone());
         let auth_client = crate::core::onedrive::auth::create_client(
             config
                 .storage
@@ -386,7 +388,7 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
             Arc::new(crate::core::onedrive::OneDriveBackend::new(
                 token_data,
                 auth_client,
-                Some(token_path),
+                Some(token_save_path),
             )),
             relative_path,
             "OneDrive".to_string(),
