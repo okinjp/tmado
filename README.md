@@ -18,6 +18,24 @@ tmado は Rust で実装されたターミナル向けファイルマネージ�
 - **マウス操作**: クリック選択、フォーカス切替、ダブルクリックで開く、右クリックメニュー、ホイールスクロールに対応します。
 - **OneDrive 認証**: CLI からデバイスフロー認証を実行できます。
 
+## スクリーンショット
+
+### テキスト・コードプレビュー
+
+![main.rs のシンタックスハイライト付きプレビュー](docs/screenshots/text-preview.png)
+
+### 画像プレビュー
+
+![earth.jpg の画像プレビュー](docs/screenshots/image-preview.png)
+
+### 重複ファイル検索
+
+![重複ファイル検索画面](docs/screenshots/duplicates.png)
+
+### タスク一覧・詳細
+
+![タスク一覧と検索結果の詳細](docs/screenshots/task-history.png)
+
 ## 動作環境
 
 - Linux（主対象）
