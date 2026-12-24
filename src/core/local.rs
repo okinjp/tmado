@@ -77,6 +77,7 @@ impl StorageBackend for LocalBackend {
 
         Ok(FileMetadata {
             path: path.clone(),
+            display_name: None,
             size,
             is_dir,
             is_symlink,

@@ -55,7 +55,9 @@ impl ExplorerComponent {
                 } else if app.config.show_current && e.path == app.current_dir {
                     ".".to_string()
                 } else {
-                    e.path.file_name().unwrap_or_default().to_string_lossy().to_string()
+                    e.display_name.clone().unwrap_or_else(|| {
+                        e.path.file_name().unwrap_or_default().to_string_lossy().to_string()
+                    })
                 };
                 let icon = if e.is_dir { "📁" } else { "📄" };
                 let mark = if app.selected_paths.contains(&e.path) { "[x] " } else { "" };
@@ -280,6 +282,7 @@ impl Component for ExplorerComponent {
                     
                     KeyCode::Char(' ') => { app.toggle_mark(); let _ = app.update_preview().await; return Ok(Message::Consume); }
                 
+                KeyCode::Char('/') => { app.notify_clear(); app.input_mode = InputMode::Filter; app.input_value = app.name_filter.clone(); return Ok(Message::Consume); }
                 KeyCode::Char('a') => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); app.menu_position = None; return Ok(Message::Consume); }
                 KeyCode::Char('s') => { app.notify_clear(); app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
                 KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); return Ok(Message::Consume); }
@@ -289,6 +292,12 @@ impl Component for ExplorerComponent {
                 KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
                 KeyCode::Char('q') => { if app.request_quit() { return Ok(Message::Quit); } return Ok(Message::Consume); }
                 KeyCode::Esc => {
+                    if !app.name_filter.is_empty() {
+                        app.clear_name_filter();
+                        app.input_value.clear();
+                        let _ = app.update_preview().await;
+                        return Ok(Message::Consume);
+                    }
                     if app.cancel_activity() {
                         return Ok(Message::Consume);
                     }

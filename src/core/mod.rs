@@ -192,6 +192,9 @@ pub enum ProgressUpdate {
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
     pub path: PathBuf,
+    /// Optional display label for virtual/remote entries (for example
+    /// `slug[Display Name]`). UI falls back to the path file name.
+    pub display_name: Option<String>,
     pub size: u64,
     pub is_dir: bool,
     pub is_symlink: bool,
@@ -218,6 +221,11 @@ pub trait StorageBackend: Send + Sync {
     /// the empty scope for backward compatibility with existing cache rows.
     fn scope_id(&self) -> String {
         String::new()
+    }
+    /// Cache namespace for a specific path. Backends that expose multiple
+    /// drives (for example OneDrive + SharePoint sites) override this.
+    fn scope_id_for_path(&self, _path: &std::path::Path) -> String {
+        self.scope_id()
     }
     /// Whether the local notify watcher can be used for this backend.
     fn supports_local_watch(&self) -> bool {

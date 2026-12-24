@@ -86,7 +86,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 | Local | 通常パス | ○ | ○ | ○ | ○ | ○ | ○ | ○（Unix） | ○ | optional |
 | SSH | `ssh://user@host[:port]/path` / `--ssh` | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | optional |
 | rclone | `rc://remote/path` | ○ | ○ | ○ | ○ | ○ | ○ | - | - | - |
-| OneDrive | `od://path` | ○ | ○ | ○ | ○ | ○ | ○ | - | - | - |
+| OneDrive / SharePoint | `od://onedrive/...`, `od://sites/<site>/<library>/...`, `od://shared/...` | ○ | ○ | ○ | ○ | ○ | ○ | - | - | - |
 
 - capability は `BackendCapabilities` で表現し、未対応操作は明示エラーにします。
 - SSH は OpenSSH バイナリと SFTP サブシステムを使い、リモートに tmado は不要です。

@@ -105,7 +105,7 @@ impl GuideOverlayComponent {
         };
         match app.view_mode {
             ViewMode::Explorer => format!(
-                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n i          : File Info\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory\n Right click     : Actions menu\n Wheel           : Scroll list\n",
+                "\n [ Files: Explorer ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Left       : Parent Directory\n Right / Enter : Open Dir or File\n Space      : Mark/Select File\n s          : Keyword Search\n d          : Duplicate Search\n /          : Filter Filename (cached entries)\n a          : Actions Menu\n e          : Edit with EDITOR\n g          : Go to Path\n i          : File Info\n t          : Task History\n n / z / D  : Sort Name / Size / Date (same key toggles order)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Left click      : Select row / click header to sort\n Double click    : Open directory\n Right click     : Actions menu\n Wheel           : Scroll list\n",
                 refresh
             ),
             ViewMode::Duplicates => format!(

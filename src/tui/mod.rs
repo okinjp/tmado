@@ -1574,6 +1574,27 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_files_name_filter_uses_cached_entries() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("test.db");
+        std::fs::write(dir.path().join("alpha.txt"), "a")?;
+        std::fs::write(dir.path().join("beta.txt"), "b")?;
+        let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
+        app.refresh().await?;
+        assert!(app.entries.iter().any(|entry| entry.path.ends_with("alpha.txt")));
+        assert!(app.entries.iter().any(|entry| entry.path.ends_with("beta.txt")));
+
+        app.set_name_filter("ALP".to_string());
+        assert!(app.entries.iter().any(|entry| entry.path.ends_with("alpha.txt")));
+        assert!(!app.entries.iter().any(|entry| entry.path.ends_with("beta.txt")));
+
+        app.clear_name_filter();
+        assert!(app.entries.iter().any(|entry| entry.path.ends_with("beta.txt")));
+        Ok(())
+    }
+
     async fn dispatch_preview_event(app: &mut App, event: BackendEvent) {
         match event {
             BackendEvent::PreviewLoaded { request_id, path, data } => {

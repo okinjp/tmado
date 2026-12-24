@@ -13,7 +13,7 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 - `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（ネイティブの再帰コピー/移動/削除、chmod/chown、自己・子孫コピー拒否）。
 - `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ（単一 `cache.db`、起動時・定期の TTL/LRU 整理、障害時の無効化フォールバック）。
 - `src/core/paths.rs`: XDG キャッシュ/状態ディレクトリの解決（`cache.db`、OneDrive トークン）。
-- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（mkdir / move / rename / copy monitor polling / recursive delete）、OAuth2 デバイスフロー、トークン保存/読み込み。
+- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（`od://` 仮想ルート、OneDrive for Business、`od://sites/<slug>/<library>` の複数 SharePoint サイト、`od://shared` 共有アイテム、ページング、drive 単位 scope、drive 間 copy / copy+delete move、OAuth2 デバイスフロー、トークン保存/読み込み）。
 - `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。
 - `src/core/ssh.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と再帰コピー/削除、SSHオプション解決・リモートコマンド組み立て・監視ヘルパー生成。
 - `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
@@ -240,10 +240,14 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 ## OneDrive 認証
 
-- CLI からデバイスフロー認証を実行できる: `tmado --onedrive-auth`。
+- CLI からデバイスフロー認証を実行できる: `tmado --onedrive-auth`。スコープは `Files.ReadWrite.All` / `Sites.ReadWrite.All` / `offline_access`。
 - トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存され、`od://` パスを開く際に読み込まれる。
 - 認証には `[storage.onedrive]` の `auth_method` / `client_id` / `tenant_id` と任意の `redirect_uri` を使用する。現在の `auth_method` は `device_flow` のみ。`client_id` は Azure AD アプリ登録で取得した値が必要で、空・`common`・サンプルのプレースホルダは認証前に明示エラーにする。`redirect_uri` は未設定・空文字を許容し、設定時のみ URL を検証して `BasicClient` に渡す（`device_flow` では未使用）。認証サーバーのエラーは `error` / `error_description` を含めて表示する。
 - トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json` に保存され、起動のたびの再認証は不要。アクセストークン期限切れ時は `get_valid_token()` がリフレッシュトークンで自動更新し、新しいトークンを保存する。リフレッシュトークンが失効・取り消し・削除された場合のみ再認証が必要。
+- `od://` は仮想ルート。`od://onedrive/...`（`/me/drive`）、`od://sites/<site-slug>/<library-slug>/...`（`/sites/{id}/drives` + `/drives/{id}/root...`）、`od://shared/...`（`/me/drive/sharedWithMe` と `remoteItem` の `/drives/{id}/items/{itemId}`）を扱う。旧 `od://<path>` は廃止。
+- 仮想エントリの表示名は `slug[displayName]`。サイト・ライブラリの slug は表示名から生成し衝突時は `-2` を付与。`FileMetadata.display_name` を Explorer が使用する。
+- Graph の `@odata.nextLink` ページングを実装。`scope_id_for_path` でキャッシュを drive 単位に分離。drive 間 copy は `parentReference: { driveId, id }`、drive 間 move は copy 完了後の元アイテム削除で実装。
+- Explorer の `/` キーはキャッシュ済みエントリを対象にしたファイル名フィルタ（`InputMode::Filter`）。追加 API リクエストなしで絞り込み、`Esc` で解除。
 
 ## キャッシュ・状態データ
 

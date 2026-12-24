@@ -32,6 +32,7 @@ impl RcloneBackend {
         for item in items {
             entries.push(FileMetadata {
                 path: base_path.join(&item.name),
+                display_name: None,
                 size: if item.is_dir { 0 } else { item.size.max(0) as u64 },
                 is_dir: item.is_dir,
                 is_symlink: false,

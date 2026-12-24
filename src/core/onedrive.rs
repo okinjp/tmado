@@ -4,14 +4,14 @@ use super::{
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
-use reqwest::Client;
+use chrono::{DateTime, Utc};
 use oauth2::basic::BasicClient;
-use oauth2::{
-    AuthUrl, ClientId, DeviceAuthorizationUrl, RedirectUrl, TokenUrl,
-};
-
+use oauth2::{AuthUrl, ClientId, DeviceAuthorizationUrl, RedirectUrl, TokenUrl};
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -58,12 +58,68 @@ pub fn load_token(path: &std::path::Path) -> Result<TokenData> {
     Ok(serde_json::from_str(&content)?)
 }
 
+#[derive(Clone, Debug)]
+struct SiteEntry {
+    id: String,
+    display_name: String,
+    slug: String,
+    modified: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+struct DriveEntry {
+    id: String,
+    display_name: String,
+    slug: String,
+    drive_type: String,
+    modified: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+struct SharedEntry {
+    drive_id: String,
+    item_id: String,
+    name: String,
+    slug: String,
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+    modified: Option<DateTime<Utc>>,
+    hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DriveRef {
+    Me,
+    Id(String),
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedPath {
+    Root,
+    SitesRoot,
+    OneDrive { rel: PathBuf },
+    SharedRoot,
+    Shared { entry: SharedEntry },
+    SiteRoot { site: SiteEntry },
+    Drive { drive: DriveRef, site: Option<SiteEntry>, rel: PathBuf },
+}
+
+enum ItemTarget {
+    Drive { drive: DriveRef, rel: PathBuf },
+    Shared { entry: SharedEntry },
+}
+
 pub struct OneDriveBackend {
     client: Client,
     token_data: Arc<RwLock<TokenData>>,
     auth_client: BasicClient,
     token_path: Option<PathBuf>,
     base_url: String,
+    sites: RwLock<Vec<SiteEntry>>,
+    site_drives: RwLock<HashMap<String, Vec<DriveEntry>>>,
+    shared_refs: RwLock<HashMap<String, SharedEntry>>,
+    me_drive_id: RwLock<Option<String>>,
 }
 
 impl OneDriveBackend {
@@ -74,6 +130,10 @@ impl OneDriveBackend {
             auth_client,
             token_path,
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
+            sites: RwLock::new(Vec::new()),
+            site_drives: RwLock::new(HashMap::new()),
+            shared_refs: RwLock::new(HashMap::new()),
+            me_drive_id: RwLock::new(None),
         }
     }
 
@@ -83,7 +143,7 @@ impl OneDriveBackend {
         self
     }
 
-    fn normalize_remote_path(path: &std::path::Path) -> String {
+    fn normalize_remote_path(path: &Path) -> String {
         let path_str = path.to_string_lossy();
         let trimmed = path_str.trim_matches('/');
         if trimmed.is_empty() {
@@ -93,8 +153,8 @@ impl OneDriveBackend {
         }
     }
 
-    fn child_path(base: &std::path::Path, name: &str) -> PathBuf {
-        if base.as_os_str().is_empty() || base == std::path::Path::new("/") {
+    fn child_path(base: &Path, name: &str) -> PathBuf {
+        if base.as_os_str().is_empty() || base == Path::new("/") {
             PathBuf::from(name)
         } else {
             base.join(name)
@@ -111,86 +171,759 @@ impl OneDriveBackend {
         }
     }
 
-    fn item_url(&self, path: &std::path::Path) -> String {
-        let normalized = Self::normalize_remote_path(path);
-        if normalized.is_empty() {
-            format!("{}/drive/root", self.base_url)
-        } else {
-            format!("{}/drive/root:{}", self.base_url, normalized)
+    async fn fetch_pages<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        mut url: String,
+        action: &str,
+    ) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        loop {
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await?;
+            let response = Self::ensure_success(response, action).await?;
+            let page: GraphListResponse<T> = response.json().await?;
+            out.extend(page.value);
+            match page.next_link {
+                Some(next) if !next.trim().is_empty() => {
+                    url = if next.starts_with("http://") || next.starts_with("https://") {
+                        next
+                    } else {
+                        format!("{}{}", self.base_url, next)
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    fn encode_component(value: &str) -> String {
+        let mut encoded = String::new();
+        for byte in value.as_bytes() {
+            let ch = *byte;
+            if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(ch as char);
+            } else {
+                encoded.push_str(&format!("%{:02X}", ch));
+            }
+        }
+        encoded
+    }
+
+    fn encode_relative_path(rel: &Path) -> String {
+        rel.components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => {
+                    Some(Self::encode_component(&part.to_string_lossy()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn drive_prefix(drive: &DriveRef) -> String {
+        match drive {
+            DriveRef::Me => "/me/drive".to_string(),
+            DriveRef::Id(id) => format!("/drives/{}", Self::encode_component(id)),
         }
     }
 
-    fn parent_and_name(path: &std::path::Path) -> Result<(std::path::PathBuf, String)> {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("OneDrive path has no item name: {}", path.display()))?;
-        let parent = path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("/"));
-        Ok((parent, name))
+    fn drive_item_url(&self, drive: &DriveRef, rel: &Path) -> String {
+        let prefix = format!("{}{}", self.base_url, Self::drive_prefix(drive));
+        let encoded = Self::encode_relative_path(rel);
+        if encoded.is_empty() {
+            format!("{}/root", prefix)
+        } else {
+            format!("{}/root:/{}", prefix, encoded)
+        }
     }
 
-    fn parent_reference(&self, parent: &std::path::Path) -> String {
-        let normalized = Self::normalize_remote_path(parent);
-        format!("/drive/root:{}", normalized)
+    fn drive_children_url(&self, drive: &DriveRef, rel: &Path) -> String {
+        let prefix = format!("{}{}", self.base_url, Self::drive_prefix(drive));
+        let encoded = Self::encode_relative_path(rel);
+        if encoded.is_empty() {
+            format!("{}/root/children", prefix)
+        } else {
+            format!("{}/root:/{}:/children", prefix, encoded)
+        }
     }
 
-    async fn item_exists(&self, path: &std::path::Path) -> Result<bool> {
-        match self.get_metadata(&path.to_path_buf()).await {
-            Ok(_) => Ok(true),
-            Err(error) => {
-                let text = format!("{:#}", error);
-                if text.contains("404") {
-                    Ok(false)
-                } else {
-                    Err(error)
+    fn drive_content_url(&self, drive: &DriveRef, rel: &Path) -> String {
+        if rel.as_os_str().is_empty() {
+            format!("{}/content", self.drive_item_url(drive, rel))
+        } else {
+            format!("{}:/content", self.drive_item_url(drive, rel))
+        }
+    }
+
+    fn item_by_id_url(&self, drive_id: &str, item_id: &str) -> String {
+        format!(
+            "{}/drives/{}/items/{}",
+            self.base_url,
+            Self::encode_component(drive_id),
+            Self::encode_component(item_id)
+        )
+    }
+
+    fn item_by_id_content_url(&self, drive_id: &str, item_id: &str) -> String {
+        format!("{}/content", self.item_by_id_url(drive_id, item_id))
+    }
+
+    fn item_by_id_children_url(&self, drive_id: &str, item_id: &str) -> String {
+        format!("{}/children", self.item_by_id_url(drive_id, item_id))
+    }
+
+    fn path_parts(path: &Path) -> Vec<String> {
+        path.to_string_lossy()
+            .trim_matches('/')
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| part.to_string())
+            .collect()
+    }
+
+    fn join_parts(parts: &[String]) -> PathBuf {
+        let mut path = PathBuf::new();
+        for part in parts {
+            path.push(part);
+        }
+        path
+    }
+
+    fn slugify(input: &str, fallback: &str) -> String {
+        let mut out = String::new();
+        let mut last_dash = false;
+        for ch in input.trim().chars() {
+            if ch.is_alphanumeric() {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
                 }
+                last_dash = false;
+            } else if matches!(ch, '.' | '_') && !out.is_empty() {
+                out.push(ch);
+                last_dash = false;
+            } else if !last_dash && !out.is_empty() {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        let trimmed = out.trim_matches('-').trim_matches('.').to_string();
+        if trimmed.is_empty() {
+            fallback.to_string()
+        } else {
+            trimmed
+        }
+    }
+
+    fn assign_slugs(mut items: Vec<(String, String)>) -> Vec<(String, String, String)> {
+        items.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut used = HashSet::new();
+        let mut out = Vec::with_capacity(items.len());
+        for (id, display) in items {
+            let base = Self::slugify(&display, "item");
+            let mut slug = base.clone();
+            let mut suffix = 2usize;
+            while !used.insert(slug.clone()) {
+                slug = format!("{}-{}", base, suffix);
+                suffix += 1;
+            }
+            out.push((id, display, slug));
+        }
+        out
+    }
+
+    fn is_permission_error(error: &anyhow::Error) -> bool {
+        let text = format!("{:#}", error).to_lowercase();
+        text.contains("403") || text.contains("accessdenied") || text.contains("access denied")
+    }
+
+    async fn fetch_me_drive(&self, token: &str) -> Result<GraphDrive> {
+        let url = format!("{}/me/drive", self.base_url);
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let response = Self::ensure_success(response, "get OneDrive").await?;
+        let drive: GraphDrive = response.json().await?;
+        if let Some(id) = drive.id.as_ref().filter(|id| !id.is_empty()) {
+            *self.me_drive_id.write().unwrap() = Some(id.clone());
+        }
+        Ok(drive)
+    }
+
+    async fn fetch_sites(&self, token: &str) -> Result<Vec<SiteEntry>> {
+        let url = format!("{}/sites?search=*", self.base_url);
+        let raw: Vec<GraphSite> = self.fetch_pages(token, url, "list sites").await?;
+        let candidates: Vec<GraphSite> = raw
+            .into_iter()
+            .filter(|site| {
+                !site.is_personal_site.unwrap_or(false)
+                    && !site.web_url.as_deref().unwrap_or("").contains("/personal/")
+            })
+            .collect();
+        let mut info = HashMap::new();
+        let mut names = Vec::new();
+        for site in candidates {
+            let display = site
+                .display_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| site.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "Site".to_string());
+            info.insert(
+                site.id.clone(),
+                (display.clone(), site.last_modified_date_time),
+            );
+            names.push((site.id, display));
+        }
+        let entries = Self::assign_slugs(names)
+            .into_iter()
+            .map(|(id, display_name, slug)| {
+                let modified = info.get(&id).and_then(|(_, modified)| *modified);
+                SiteEntry {
+                    id,
+                    display_name,
+                    slug,
+                    modified,
+                }
+            })
+            .collect::<Vec<_>>();
+        *self.sites.write().unwrap() = entries.clone();
+        Ok(entries)
+    }
+
+    async fn get_sites(&self, token: &str, force_refresh: bool) -> Result<Vec<SiteEntry>> {
+        if !force_refresh {
+            let cached = self.sites.read().unwrap().clone();
+            if !cached.is_empty() {
+                return Ok(cached);
+            }
+        }
+        self.fetch_sites(token).await
+    }
+
+    async fn fetch_site_drives(&self, token: &str, site_id: &str) -> Result<Vec<DriveEntry>> {
+        let url = format!(
+            "{}/sites/{}/drives",
+            self.base_url,
+            Self::encode_component(site_id)
+        );
+        let raw: Vec<GraphDrive> = self
+            .fetch_pages(token, url, "list site drives")
+            .await?;
+        let candidates: Vec<GraphDrive> = raw
+            .into_iter()
+            .filter(|drive| {
+                drive
+                    .drive_type
+                    .as_deref()
+                    .map(|kind| kind.eq_ignore_ascii_case("documentLibrary"))
+                    .unwrap_or(true)
+            })
+            .collect();
+        let mut info = HashMap::new();
+        let mut names = Vec::new();
+        for drive in candidates {
+            let Some(id) = drive.id.clone().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let display = if drive.name.trim().is_empty() {
+                "Library".to_string()
+            } else {
+                drive.name.clone()
+            };
+            info.insert(
+                id.clone(),
+                (
+                    display.clone(),
+                    drive.drive_type.clone().unwrap_or_else(|| "documentLibrary".to_string()),
+                    drive.last_modified_date_time,
+                ),
+            );
+            names.push((id, display));
+        }
+        let entries = Self::assign_slugs(names)
+            .into_iter()
+            .map(|(id, display_name, slug)| {
+                let (_, drive_type, modified) = info.get(&id).cloned().unwrap_or_default();
+                DriveEntry {
+                    id,
+                    display_name,
+                    slug,
+                    drive_type,
+                    modified,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.site_drives
+            .write()
+            .unwrap()
+            .insert(site_id.to_string(), entries.clone());
+        Ok(entries)
+    }
+
+    async fn get_site_drives(&self, token: &str, site: &SiteEntry) -> Result<Vec<DriveEntry>> {
+        let cached = self
+            .site_drives
+            .read()
+            .unwrap()
+            .get(&site.id)
+            .cloned();
+        if let Some(drives) = cached.filter(|drives| !drives.is_empty()) {
+            return Ok(drives);
+        }
+        self.fetch_site_drives(token, &site.id).await
+    }
+
+    async fn resolve_site(&self, token: &str, slug: &str) -> Result<SiteEntry> {
+        self.fetch_sites(token).await?;
+        if let Some(site) = self
+            .sites
+            .read()
+            .unwrap()
+            .iter()
+            .find(|site| site.slug == slug)
+            .cloned()
+        {
+            return Ok(site);
+        }
+        anyhow::bail!("SharePoint site not found: {}", slug)
+    }
+
+    async fn resolve_site_drive(
+        &self,
+        token: &str,
+        site: &SiteEntry,
+        slug: &str,
+    ) -> Result<DriveEntry> {
+        let drives = self.fetch_site_drives(token, &site.id).await?;
+        drives
+            .into_iter()
+            .find(|drive| drive.slug == slug)
+            .ok_or_else(|| anyhow::anyhow!("SharePoint library not found: {}", slug))
+    }
+
+    async fn fetch_shared_entries(
+        &self,
+        token: &str,
+        parent: Option<&SharedEntry>,
+        parent_path: &Path,
+    ) -> Result<Vec<SharedEntry>> {
+        let raw: Vec<GraphItem> = if let Some(parent) = parent {
+            let url = self.item_by_id_children_url(&parent.drive_id, &parent.item_id);
+            self.fetch_pages(token, url, "list shared folder").await?
+        } else {
+            let url = format!("{}/me/drive/sharedWithMe", self.base_url);
+            self.fetch_pages(token, url, "list shared files").await?
+        };
+
+        let mut candidates: Vec<(String, String, String, String, bool, u64, Option<DateTime<Utc>>, Option<String>)> = Vec::new();
+        for item in raw {
+            let (drive_id, item_id, name, is_dir, size, modified, hash) = if let Some(parent) = parent {
+                (
+                    parent.drive_id.clone(),
+                    item.id.clone(),
+                    item.name.clone(),
+                    item.folder.is_some(),
+                    item.size,
+                    item.last_modified_date_time,
+                    item.file
+                        .as_ref()
+                        .and_then(|file| file.hashes.sha1_hash.clone()),
+                )
+            } else if let Some(remote) = &item.remote_item {
+                let drive_id = remote
+                    .parent_reference
+                    .as_ref()
+                    .and_then(|reference| reference.drive_id.clone())
+                    .unwrap_or_default();
+                let item_id = if remote.id.is_empty() {
+                    item.id.clone()
+                } else {
+                    remote.id.clone()
+                };
+                let name = remote
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| item.name.clone());
+                let is_dir = remote.folder.is_some() || item.folder.is_some();
+                let size = remote.size.unwrap_or(item.size);
+                let modified = remote.last_modified_date_time.or(item.last_modified_date_time);
+                let hash = remote
+                    .file
+                    .as_ref()
+                    .or(item.file.as_ref())
+                    .and_then(|file| file.hashes.sha1_hash.clone());
+                (drive_id, item_id, name, is_dir, size, modified, hash)
+            } else {
+                continue;
+            };
+            if drive_id.is_empty() || item_id.is_empty() || name.is_empty() {
+                continue;
+            }
+            candidates.push((
+                drive_id,
+                item_id,
+                name.clone(),
+                name,
+                is_dir,
+                size,
+                modified,
+                hash,
+            ));
+        }
+
+        let slug_inputs = candidates
+            .iter()
+            .map(|item| (item.1.clone(), item.3.clone()))
+            .collect::<Vec<_>>();
+        let slugged = Self::assign_slugs(slug_inputs);
+        let mut by_id: HashMap<String, (String, String, String, String, bool, u64, Option<DateTime<Utc>>, Option<String>)> = HashMap::new();
+        for item in candidates {
+            by_id.insert(item.1.clone(), item);
+        }
+        let mut entries = Vec::new();
+        for (id, _display, slug) in slugged {
+            let Some((drive_id, item_id, name, _display, is_dir, size, modified, hash)) = by_id.remove(&id) else { continue; };
+            let path = parent_path.join(&slug);
+            let entry = SharedEntry {
+                drive_id,
+                item_id,
+                name,
+                slug,
+                path: path.clone(),
+                is_dir,
+                size,
+                modified,
+                hash,
+            };
+            self.shared_refs
+                .write()
+                .unwrap()
+                .insert(path.to_string_lossy().to_string(), entry.clone());
+            entries.push(entry);
+        }
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(entries)
+    }
+
+    async fn resolve_shared(&self, token: &str, parts: &[String]) -> Result<SharedEntry> {
+        let full_key = format!("/shared/{}", parts.join("/"));
+        if let Some(entry) = self.shared_refs.read().unwrap().get(&full_key).cloned() {
+            return Ok(entry);
+        }
+        let top = self
+            .fetch_shared_entries(token, None, Path::new("/shared"))
+            .await?;
+        let mut current = top
+            .into_iter()
+            .find(|entry| entry.slug == parts[0])
+            .ok_or_else(|| anyhow::anyhow!("Shared item not found: {}", parts[0]))?;
+        for part in parts.iter().skip(1) {
+            if !current.is_dir {
+                anyhow::bail!("Shared item is not a folder: {}", current.name);
+            }
+            let parent_path = current.path.clone();
+            let children = self
+                .fetch_shared_entries(token, Some(&current), &parent_path)
+                .await?;
+            current = children
+                .into_iter()
+                .find(|entry| entry.slug == *part)
+                .ok_or_else(|| anyhow::anyhow!("Shared item not found: {}", part))?;
+        }
+        Ok(current)
+    }
+
+    async fn resolve_path(&self, token: &str, path: &Path) -> Result<ResolvedPath> {
+        let parts = Self::path_parts(path);
+        if parts.is_empty() {
+            return Ok(ResolvedPath::Root);
+        }
+        match parts[0].as_str() {
+            "onedrive" => Ok(ResolvedPath::OneDrive {
+                rel: Self::join_parts(&parts[1..]),
+            }),
+            "shared" => {
+                if parts.len() == 1 {
+                    Ok(ResolvedPath::SharedRoot)
+                } else {
+                    let entry = self.resolve_shared(token, &parts[1..]).await?;
+                    Ok(ResolvedPath::Shared { entry })
+                }
+            }
+            "sites" => {
+                if parts.len() == 1 {
+                    return Ok(ResolvedPath::SitesRoot);
+                }
+                let site = self.resolve_site(token, &parts[1]).await?;
+                if parts.len() == 2 {
+                    return Ok(ResolvedPath::SiteRoot { site });
+                }
+                let drive = self.resolve_site_drive(token, &site, &parts[2]).await?;
+                Ok(ResolvedPath::Drive {
+                    drive: DriveRef::Id(drive.id),
+                    site: Some(site),
+                    rel: Self::join_parts(&parts[3..]),
+                })
+            }
+            _ => anyhow::bail!(
+                "Invalid OneDrive path '{}'. Use od://, od://onedrive/..., od://sites/<site>/<library>/..., or od://shared/...",
+                path.display()
+            ),
+        }
+    }
+
+    async fn resolve_drive_id(&self, token: &str, drive: &DriveRef) -> Result<String> {
+        match drive {
+            DriveRef::Id(id) => Ok(id.clone()),
+            DriveRef::Me => {
+                if let Some(id) = self.me_drive_id.read().unwrap().clone() {
+                    return Ok(id);
+                }
+                let drive = self.fetch_me_drive(token).await?;
+                drive
+                    .id
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("OneDrive drive id is missing"))
             }
         }
     }
 
-    async fn create_dir_inner(&self, path: &std::path::Path, recursive: bool) -> Result<()> {
-        let (_, _) = Self::parent_and_name(path)?;
-        let mut targets: Vec<std::path::PathBuf> = Vec::new();
-        if recursive {
-            let mut current = std::path::PathBuf::new();
-            for component in path.components() {
-                match component {
-                    std::path::Component::RootDir => current.push("/"),
-                    std::path::Component::Normal(part) => {
-                        current.push(part);
-                        targets.push(current.clone());
-                    }
-                    std::path::Component::CurDir => {}
-                    std::path::Component::ParentDir => {
-                        current.push("..");
-                        targets.push(current.clone());
-                    }
-                    std::path::Component::Prefix(_) => {}
+    async fn get_drive_item_id(&self, token: &str, drive: &DriveRef, rel: &Path) -> Result<String> {
+        let url = self.drive_item_url(drive, rel);
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let response = Self::ensure_success(response, "get item").await?;
+        let item: GraphItem = response.json().await?;
+        if item.id.is_empty() {
+            anyhow::bail!("OneDrive item id is missing: {}", rel.display());
+        }
+        Ok(item.id)
+    }
+
+    async fn resolve_existing_item(&self, token: &str, path: &Path) -> Result<(String, String)> {
+        match self.resolve_path(token, path).await? {
+            ResolvedPath::OneDrive { rel } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot operate on the OneDrive root folder");
                 }
+                let drive_id = self.resolve_drive_id(token, &DriveRef::Me).await?;
+                let item_id = self.get_drive_item_id(token, &DriveRef::Me, &rel).await?;
+                Ok((drive_id, item_id))
+            }
+            ResolvedPath::Drive { drive, rel, .. } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot operate on a document library root");
+                }
+                let drive_id = self.resolve_drive_id(token, &drive).await?;
+                let item_id = self.get_drive_item_id(token, &drive, &rel).await?;
+                Ok((drive_id, item_id))
+            }
+            ResolvedPath::Shared { entry } => Ok((entry.drive_id, entry.item_id)),
+            _ => anyhow::bail!("Path is a virtual directory: {}", path.display()),
+        }
+    }
+
+    async fn resolve_parent_item(&self, token: &str, parent: &Path) -> Result<(String, String)> {
+        match self.resolve_path(token, parent).await? {
+            ResolvedPath::OneDrive { rel } => {
+                let drive_id = self.resolve_drive_id(token, &DriveRef::Me).await?;
+                let item_id = self.get_drive_item_id(token, &DriveRef::Me, &rel).await?;
+                Ok((drive_id, item_id))
+            }
+            ResolvedPath::Drive { drive, rel, .. } => {
+                let drive_id = self.resolve_drive_id(token, &drive).await?;
+                let item_id = self.get_drive_item_id(token, &drive, &rel).await?;
+                Ok((drive_id, item_id))
+            }
+            ResolvedPath::Shared { entry } if entry.is_dir => {
+                Ok((entry.drive_id, entry.item_id))
+            }
+            _ => anyhow::bail!("Destination is not a folder: {}", parent.display()),
+        }
+    }
+
+    async fn resolve_operation_target(&self, token: &str, path: &Path) -> Result<ItemTarget> {
+        match self.resolve_path(token, path).await? {
+            ResolvedPath::OneDrive { rel } => Ok(ItemTarget::Drive {
+                drive: DriveRef::Me,
+                rel,
+            }),
+            ResolvedPath::Drive { drive, rel, .. } => Ok(ItemTarget::Drive { drive, rel }),
+            ResolvedPath::Shared { entry } => Ok(ItemTarget::Shared { entry }),
+            _ => anyhow::bail!("Path is not a file or folder: {}", path.display()),
+        }
+    }
+
+    fn metadata_from_item(
+        path: PathBuf,
+        display_name: Option<String>,
+        item: &GraphItem,
+    ) -> FileMetadata {
+        FileMetadata {
+            path,
+            display_name,
+            size: item.size,
+            is_dir: item.folder.is_some(),
+            is_symlink: false,
+            modified: item.last_modified_date_time,
+            hash: item
+                .file
+                .as_ref()
+                .and_then(|file| file.hashes.sha1_hash.clone()),
+        }
+    }
+
+    fn metadata_from_shared(entry: &SharedEntry) -> FileMetadata {
+        FileMetadata {
+            path: entry.path.clone(),
+            display_name: Some(format!("{}[{}]", entry.slug, entry.name)),
+            size: entry.size,
+            is_dir: entry.is_dir,
+            is_symlink: false,
+            modified: entry.modified,
+            hash: entry.hash.clone(),
+        }
+    }
+
+    fn site_entry_metadata(site: &SiteEntry) -> FileMetadata {
+        FileMetadata {
+            path: PathBuf::from(format!("/sites/{}", site.slug)),
+            display_name: Some(format!("{}[{}]", site.slug, site.display_name)),
+            size: 0,
+            is_dir: true,
+            is_symlink: false,
+            modified: site.modified,
+            hash: None,
+        }
+    }
+
+    fn site_drive_metadata(site: &SiteEntry, drive: &DriveEntry) -> FileMetadata {
+        FileMetadata {
+            path: PathBuf::from(format!("/sites/{}/{}", site.slug, drive.slug)),
+            display_name: Some(format!("{}[{}]", drive.slug, drive.display_name)),
+            size: 0,
+            is_dir: true,
+            is_symlink: false,
+            modified: drive.modified,
+            hash: None,
+        }
+    }
+
+    async fn list_drive_children(
+        &self,
+        token: &str,
+        drive: &DriveRef,
+        rel: &Path,
+        base_path: &Path,
+    ) -> Result<Vec<FileMetadata>> {
+        let url = self.drive_children_url(drive, rel);
+        let items: Vec<GraphItem> = self.fetch_pages(token, url, "list directory").await?;
+        Ok(items
+            .into_iter()
+            .map(|item| {
+                let path = Self::child_path(base_path, &item.name);
+                Self::metadata_from_item(path, None, &item)
+            })
+            .collect())
+    }
+
+    async fn get_drive_path_metadata(
+        &self,
+        token: &str,
+        drive: &DriveRef,
+        rel: &Path,
+        path: &Path,
+    ) -> Result<FileMetadata> {
+        let url = self.drive_item_url(drive, rel);
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let response = Self::ensure_success(response, "get metadata").await?;
+        let item: GraphItem = response.json().await?;
+        Ok(Self::metadata_from_item(path.to_path_buf(), None, &item))
+    }
+
+    async fn create_dir_inner(&self, path: &Path, recursive: bool) -> Result<()> {
+        let token = self.get_valid_token().await?;
+        let target = match self.resolve_path(&token, path).await? {
+            ResolvedPath::OneDrive { rel } => (DriveRef::Me, rel),
+            ResolvedPath::Drive { drive, rel, .. } => (drive, rel),
+            _ => anyhow::bail!("Cannot create a directory at virtual path: {}", path.display()),
+        };
+        let (drive, rel) = target;
+        if rel.as_os_str().is_empty() {
+            anyhow::bail!("Cannot create the drive root directory");
+        }
+        let components: Vec<String> = rel
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => {
+                    Some(part.to_string_lossy().to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut targets = Vec::new();
+        let mut current = PathBuf::new();
+        for (idx, component) in components.iter().enumerate() {
+            current.push(component);
+            if recursive || idx + 1 == components.len() {
+                targets.push(current.clone());
             }
         }
         if targets.is_empty() {
-            targets.push(path.to_path_buf());
+            targets.push(rel.clone());
         }
-        let token = self.get_valid_token().await?;
-        for target in targets {
-            if target != path && self.item_exists(&target).await? {
-                continue;
+        for target_rel in targets {
+            if recursive && target_rel != rel {
+                let exists = self
+                    .client
+                    .get(self.drive_item_url(&drive, &target_rel))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .map(|response| response.status().is_success())
+                    .unwrap_or(false);
+                if exists {
+                    continue;
+                }
             }
-            let (parent, name) = Self::parent_and_name(&target)?;
-            let parent_norm = Self::normalize_remote_path(&parent);
-            let url = if parent_norm.is_empty() {
-                format!("{}/drive/root/children", self.base_url)
-            } else {
-                format!("{}/drive/root:{}:/children", self.base_url, parent_norm)
-            };
-            let response = self.client
+            let name = target_rel
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .ok_or_else(|| anyhow::anyhow!("Invalid directory name"))?;
+            let parent = target_rel
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            let url = self.drive_children_url(&drive, &parent);
+            let response = self
+                .client
                 .post(url)
-                .bearer_auth(token.clone())
+                .bearer_auth(&token)
                 .json(&serde_json::json!({
                     "name": name,
                     "folder": {},
@@ -203,10 +936,21 @@ impl OneDriveBackend {
         Ok(())
     }
 
+    async fn delete_by_ref(&self, token: &str, drive_id: &str, item_id: &str) -> Result<()> {
+        let response = self
+            .client
+            .delete(self.item_by_id_url(drive_id, item_id))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        Self::ensure_success(response, "delete item").await?;
+        Ok(())
+    }
+
     async fn copy_or_move(
         &self,
-        src: &std::path::Path,
-        dest: &std::path::Path,
+        src: &Path,
+        dest: &Path,
         move_item: bool,
         overwrite: bool,
         ctx: &OperationContext,
@@ -215,30 +959,35 @@ impl OneDriveBackend {
         if src == dest {
             return Ok(());
         }
-        if self.item_exists(dest).await? {
+        let token = self.get_valid_token().await?;
+        let (src_drive_id, src_item_id) = self.resolve_existing_item(&token, src).await?;
+
+        if self.get_metadata(&dest.to_path_buf()).await.is_ok() {
             if !overwrite {
                 anyhow::bail!("Destination already exists: {}", dest.display());
             }
-            let token = self.get_valid_token().await?;
-            let dest_url = self.item_url(dest);
-            let response = self.client
-                .delete(dest_url)
-                .bearer_auth(token)
-                .send()
+            let (dest_drive_id, dest_item_id) = self.resolve_existing_item(&token, dest).await?;
+            self.delete_by_ref(&token, &dest_drive_id, &dest_item_id)
                 .await?;
-            Self::ensure_success(response, "delete existing destination").await?;
         }
-        let (parent, name) = Self::parent_and_name(dest)?;
-        let parent_ref = self.parent_reference(&parent);
-        let token = self.get_valid_token().await?;
-        let src_url = self.item_url(src);
-        if move_item {
-            let response = self.client
-                .patch(src_url)
-                .bearer_auth(token)
+
+        let (_, name) = Self::parent_and_name(dest)?;
+        let parent = dest
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let (dest_drive_id, parent_item_id) = self.resolve_parent_item(&token, &parent).await?;
+        ctx.check_cancel()?;
+
+        if move_item && src_drive_id == dest_drive_id {
+            let url = self.item_by_id_url(&src_drive_id, &src_item_id);
+            let response = self
+                .client
+                .patch(url)
+                .bearer_auth(&token)
                 .json(&serde_json::json!({
                     "name": name,
-                    "parentReference": { "path": parent_ref }
+                    "parentReference": { "id": parent_item_id }
                 }))
                 .send()
                 .await?;
@@ -246,21 +995,32 @@ impl OneDriveBackend {
             ctx.report(1, 1, format!("Moving {}", src.display()));
             return Ok(());
         }
-        let response = self.client
-            .post(format!("{}/copy", src_url))
-            .bearer_auth(token.clone())
+
+        let copy_url = format!("{}/copy", self.item_by_id_url(&src_drive_id, &src_item_id));
+        let response = self
+            .client
+            .post(copy_url)
+            .bearer_auth(&token)
             .json(&serde_json::json!({
                 "name": name,
-                "parentReference": { "path": parent_ref }
+                "parentReference": {
+                    "driveId": dest_drive_id,
+                    "id": parent_item_id
+                }
             }))
             .send()
             .await?;
-        let monitor = response.headers().get("location").and_then(|v| v.to_str().ok()).map(|v| v.to_string());
-        let response = Self::ensure_success(response, "copy item").await?;
+        let monitor = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_string());
+        Self::ensure_success(response, "copy item").await?;
         if let Some(monitor_url) = monitor {
             for attempt in 0..600u32 {
                 ctx.check_cancel()?;
-                let status_resp = self.client
+                let status_resp = self
+                    .client
                     .get(&monitor_url)
                     .bearer_auth(&token)
                     .send()
@@ -271,7 +1031,7 @@ impl OneDriveBackend {
                     anyhow::bail!("OneDrive copy monitor failed: {} - {}", status, body);
                 }
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                    match json.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    match json.get("status").and_then(|value| value.as_str()).unwrap_or("") {
                         "completed" => break,
                         "failed" => anyhow::bail!("OneDrive copy failed: {}", body),
                         _ => {}
@@ -283,9 +1043,31 @@ impl OneDriveBackend {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        ctx.report(1, 1, format!("Copying {}", src.display()));
-        let _ = response;
+        if move_item && src_drive_id != dest_drive_id {
+            if let Err(error) = self.delete_by_ref(&token, &src_drive_id, &src_item_id).await {
+                anyhow::bail!(
+                    "Copied to destination, but failed to remove source item: {:#}",
+                    error
+                );
+            }
+            ctx.report(1, 1, format!("Moving {}", src.display()));
+        } else {
+            ctx.report(1, 1, format!("Copying {}", src.display()));
+        }
         Ok(())
+    }
+
+    fn parent_and_name(path: &Path) -> Result<(PathBuf, String)> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("OneDrive path has no item name: {}", path.display()))?;
+        let parent = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Ok((parent, name))
     }
 
     async fn get_valid_token(&self) -> Result<String> {
@@ -295,7 +1077,7 @@ impl OneDriveBackend {
         };
 
         if let Some(exp) = expiry {
-            if exp > chrono::Utc::now() + chrono::Duration::minutes(5) {
+            if exp > Utc::now() + chrono::Duration::minutes(5) {
                 return Ok(access_token);
             }
         } else {
@@ -304,7 +1086,8 @@ impl OneDriveBackend {
 
         if let Some(refresh) = refresh_token {
             use oauth2::TokenResponse;
-            let token_res = self.auth_client
+            let token_res = self
+                .auth_client
                 .exchange_refresh_token(&oauth2::RefreshToken::new(refresh))
                 .request_async(oauth2::reqwest::async_http_client)
                 .await
@@ -315,7 +1098,7 @@ impl OneDriveBackend {
             let new_expiry = token_res
                 .expires_in()
                 .and_then(|d| chrono::Duration::from_std(d).ok())
-                .map(|d| chrono::Utc::now() + d);
+                .map(|d| Utc::now() + d);
 
             let new_data = TokenData {
                 access_token: new_access.clone(),
@@ -331,7 +1114,7 @@ impl OneDriveBackend {
                 *data = new_data.clone();
             }
 
-            if let Some(ref path) = self.token_path {
+            if let Some(path) = &self.token_path {
                 if let Err(error) = save_token(path, &new_data) {
                     log::warn!("Failed to save refreshed OneDrive token to {:?}: {}", path, error);
                 }
@@ -350,67 +1133,186 @@ impl StorageBackend for OneDriveBackend {
         "od://".to_string()
     }
 
+    fn scope_id_for_path(&self, path: &Path) -> String {
+        let parts = Self::path_parts(path);
+        match parts.first().map(String::as_str) {
+            Some("onedrive") => "od://me".to_string(),
+            Some("shared") => parts
+                .get(1)
+                .map(|slug| format!("od://shared/{}", slug))
+                .unwrap_or_else(|| "od://shared".to_string()),
+            Some("sites") => match (parts.get(1), parts.get(2)) {
+                (Some(site), Some(library)) => format!("od://sites/{}/{}", site, library),
+                (Some(site), None) => format!("od://sites/{}", site),
+                _ => "od://sites".to_string(),
+            },
+            _ => "od://root".to_string(),
+        }
+    }
+
     fn preview_policy(&self) -> super::PreviewPolicy {
         super::PreviewPolicy::Remote
     }
 
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
         let token = self.get_valid_token().await?;
-        let normalized = Self::normalize_remote_path(path);
-        let drive_path = if normalized.is_empty() {
-            "/drive/root/children".to_string()
-        } else {
-            format!("/drive/root:{}:/children", normalized)
-        };
-
-        let url = format!("{}{}", self.base_url, drive_path);
-        let response = self.client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
-        let response = Self::ensure_success(response, "list directory").await?;
-        let response = response.json::<GraphChildrenResponse>().await?;
-
-        let mut entries = Vec::new();
-        for item in response.value {
-            entries.push(FileMetadata {
-                path: Self::child_path(path, &item.name),
-                size: item.size,
-                is_dir: item.folder.is_some(),
-                is_symlink: false, // OneDrive entries are not typically symlinks in this API
-                modified: Some(item.last_modified_date_time),
-                hash: item.file.and_then(|f| f.hashes.sha1_hash),
-            });
+        match self.resolve_path(&token, path).await? {
+            ResolvedPath::Root => {
+                let drive = self.fetch_me_drive(&token).await?;
+                let drive_label = if drive
+                    .drive_type
+                    .as_deref()
+                    .map(|kind| kind.eq_ignore_ascii_case("personal"))
+                    .unwrap_or(false)
+                {
+                    "OneDrive"
+                } else {
+                    "OneDrive for Business"
+                };
+                let mut entries = vec![
+                    FileMetadata {
+                        path: PathBuf::from("/onedrive"),
+                        display_name: Some(format!("onedrive[{}]", drive_label)),
+                        size: 0,
+                        is_dir: true,
+                        is_symlink: false,
+                        modified: None,
+                        hash: None,
+                    },
+                    FileMetadata {
+                        path: PathBuf::from("/shared"),
+                        display_name: Some("shared[Shared with me]".to_string()),
+                        size: 0,
+                        is_dir: true,
+                        is_symlink: false,
+                        modified: None,
+                        hash: None,
+                    },
+                ];
+                match self.fetch_sites(&token).await {
+                    Ok(sites) => {
+                        entries.extend(sites.iter().map(Self::site_entry_metadata));
+                    }
+                    Err(error) if Self::is_permission_error(&error) => {
+                        log::warn!(
+                            "SharePoint site discovery skipped (permission missing or personal account): {:#}",
+                            error
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+                Ok(entries)
+            }
+            ResolvedPath::SitesRoot => {
+                let sites = self.fetch_sites(&token).await?;
+                Ok(sites.iter().map(Self::site_entry_metadata).collect())
+            }
+            ResolvedPath::OneDrive { rel } => {
+                self.list_drive_children(&token, &DriveRef::Me, &rel, path)
+                    .await
+            }
+            ResolvedPath::SharedRoot => {
+                let entries = self
+                    .fetch_shared_entries(&token, None, Path::new("/shared"))
+                    .await?;
+                Ok(entries.iter().map(Self::metadata_from_shared).collect())
+            }
+            ResolvedPath::Shared { entry } => {
+                if !entry.is_dir {
+                    anyhow::bail!("Not a directory: {}", entry.path.display());
+                }
+                let parent_path = entry.path.clone();
+                let entries = self
+                    .fetch_shared_entries(&token, Some(&entry), &parent_path)
+                    .await?;
+                Ok(entries.iter().map(Self::metadata_from_shared).collect())
+            }
+            ResolvedPath::SiteRoot { site } => {
+                let drives = self.fetch_site_drives(&token, &site.id).await?;
+                Ok(drives
+                    .iter()
+                    .map(|drive| Self::site_drive_metadata(&site, drive))
+                    .collect())
+            }
+            ResolvedPath::Drive { drive, rel, .. } => {
+                self.list_drive_children(&token, &drive, &rel, path).await
+            }
         }
-
-        Ok(entries)
     }
 
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
         let token = self.get_valid_token().await?;
-        let normalized = Self::normalize_remote_path(path);
-        let url = if normalized.is_empty() {
-            format!("{}/drive/root", self.base_url)
-        } else {
-            format!("{}/drive/root:{}", self.base_url, normalized)
-        };
-        let response = self.client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
-        let response = Self::ensure_success(response, "get metadata").await?;
-        let item = response.json::<GraphItem>().await?;
-
-        Ok(FileMetadata {
-            path: path.clone(),
-            size: item.size,
-            is_dir: item.folder.is_some(),
-            is_symlink: false,
-            modified: Some(item.last_modified_date_time),
-            hash: item.file.and_then(|f| f.hashes.sha1_hash),
-        })
+        match self.resolve_path(&token, path).await? {
+            ResolvedPath::Root => Ok(FileMetadata {
+                path: PathBuf::from("/"),
+                display_name: Some("od://".to_string()),
+                size: 0,
+                is_dir: true,
+                is_symlink: false,
+                modified: None,
+                hash: None,
+            }),
+            ResolvedPath::SitesRoot => Ok(FileMetadata {
+                path: PathBuf::from("/sites"),
+                display_name: Some("sites".to_string()),
+                size: 0,
+                is_dir: true,
+                is_symlink: false,
+                modified: None,
+                hash: None,
+            }),
+            ResolvedPath::OneDrive { rel } => {
+                if rel.as_os_str().is_empty() {
+                    Ok(FileMetadata {
+                        path: PathBuf::from("/onedrive"),
+                        display_name: Some("onedrive[OneDrive]".to_string()),
+                        size: 0,
+                        is_dir: true,
+                        is_symlink: false,
+                        modified: None,
+                        hash: None,
+                    })
+                } else {
+                    self.get_drive_path_metadata(&token, &DriveRef::Me, &rel, path)
+                        .await
+                }
+            }
+            ResolvedPath::SharedRoot => Ok(FileMetadata {
+                path: PathBuf::from("/shared"),
+                display_name: Some("shared[Shared with me]".to_string()),
+                size: 0,
+                is_dir: true,
+                is_symlink: false,
+                modified: None,
+                hash: None,
+            }),
+            ResolvedPath::Shared { entry } => Ok(Self::metadata_from_shared(&entry)),
+            ResolvedPath::SiteRoot { site } => Ok(FileMetadata {
+                path: PathBuf::from(format!("/sites/{}", site.slug)),
+                display_name: Some(format!("{}[{}]", site.slug, site.display_name)),
+                size: 0,
+                is_dir: true,
+                is_symlink: false,
+                modified: site.modified,
+                hash: None,
+            }),
+            ResolvedPath::Drive { drive, rel, .. } => {
+                if rel.as_os_str().is_empty() {
+                    Ok(FileMetadata {
+                        path: path.clone(),
+                        display_name: None,
+                        size: 0,
+                        is_dir: true,
+                        is_symlink: false,
+                        modified: None,
+                        hash: None,
+                    })
+                } else {
+                    self.get_drive_path_metadata(&token, &drive, &rel, path)
+                        .await
+                }
+            }
+        }
     }
 
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String> {
@@ -420,24 +1322,42 @@ impl StorageBackend for OneDriveBackend {
 
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
         let token = self.get_valid_token().await?;
-        let normalized = Self::normalize_remote_path(path);
-        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
-        let response = self.client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let target = self.resolve_operation_target(&token, path).await?;
+        let url = match target {
+            ItemTarget::Drive { drive, rel } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot read a directory");
+                }
+                self.drive_content_url(&drive, &rel)
+            }
+            ItemTarget::Shared { entry } => {
+                if entry.is_dir {
+                    anyhow::bail!("Cannot read a directory");
+                }
+                self.item_by_id_content_url(&entry.drive_id, &entry.item_id)
+            }
+        };
+        let response = self.client.get(url).bearer_auth(token).send().await?;
         let response = Self::ensure_success(response, "read file").await?;
-        
         Ok(response.bytes().await?.to_vec())
     }
 
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
         let token = self.get_valid_token().await?;
-        let normalized = Self::normalize_remote_path(path);
-        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
-        let range_header = format!("bytes={}-{}", offset, offset.saturating_add(length.saturating_sub(1)));
-        let response = self.client
+        let target = self.resolve_operation_target(&token, path).await?;
+        let url = match target {
+            ItemTarget::Drive { drive, rel } => self.drive_content_url(&drive, &rel),
+            ItemTarget::Shared { entry } => {
+                self.item_by_id_content_url(&entry.drive_id, &entry.item_id)
+            }
+        };
+        let range_header = format!(
+            "bytes={}-{}",
+            offset,
+            offset.saturating_add(length.saturating_sub(1))
+        );
+        let response = self
+            .client
             .get(url)
             .header("Range", range_header)
             .bearer_auth(token)
@@ -449,9 +1369,23 @@ impl StorageBackend for OneDriveBackend {
 
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         let token = self.get_valid_token().await?;
-        let normalized = Self::normalize_remote_path(path);
-        let url = format!("{}/drive/root:{}:/content", self.base_url, normalized);
-        let response = self.client
+        let target = self.resolve_operation_target(&token, path).await?;
+        let url = match target {
+            ItemTarget::Drive { drive, rel } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot write to a directory");
+                }
+                self.drive_content_url(&drive, &rel)
+            }
+            ItemTarget::Shared { entry } => {
+                if entry.is_dir {
+                    anyhow::bail!("Cannot write to a directory");
+                }
+                self.item_by_id_content_url(&entry.drive_id, &entry.item_id)
+            }
+        };
+        let response = self
+            .client
             .put(url)
             .bearer_auth(token)
             .body(data.to_vec())
@@ -463,13 +1397,19 @@ impl StorageBackend for OneDriveBackend {
 
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let token = self.get_valid_token().await?;
-        let normalized = Self::normalize_remote_path(path);
-        let url = format!("{}/drive/root:{}", self.base_url, normalized);
-        let response = self.client
-            .delete(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let target = self.resolve_operation_target(&token, path).await?;
+        let url = match target {
+            ItemTarget::Drive { drive, rel } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot delete the drive root");
+                }
+                self.drive_item_url(&drive, &rel)
+            }
+            ItemTarget::Shared { entry } => {
+                self.item_by_id_url(&entry.drive_id, &entry.item_id)
+            }
+        };
+        let response = self.client.delete(url).bearer_auth(token).send().await?;
         Self::ensure_success(response, "delete file").await?;
         Ok(())
     }
@@ -517,11 +1457,19 @@ impl StorageBackend for OneDriveBackend {
             }
         }
         let token = self.get_valid_token().await?;
-        let response = self.client
-            .delete(self.item_url(path))
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let target = self.resolve_operation_target(&token, path).await?;
+        let url = match target {
+            ItemTarget::Drive { drive, rel } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot delete the drive root");
+                }
+                self.drive_item_url(&drive, &rel)
+            }
+            ItemTarget::Shared { entry } => {
+                self.item_by_id_url(&entry.drive_id, &entry.item_id)
+            }
+        };
+        let response = self.client.delete(url).bearer_auth(token).send().await?;
         Self::ensure_success(response, "delete item").await?;
         ctx.report(1, 1, format!("Removing {}", path.display()));
         Ok(())
@@ -570,28 +1518,99 @@ impl StorageBackend for OneDriveBackend {
 }
 
 #[derive(Deserialize)]
-struct GraphChildrenResponse {
-    value: Vec<GraphItem>,
+struct GraphListResponse<T> {
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GraphItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     size: u64,
+    #[serde(default)]
     folder: Option<serde_json::Value>,
+    #[serde(default)]
     file: Option<GraphFile>,
-    #[serde(rename = "lastModifiedDateTime")]
-    last_modified_date_time: chrono::DateTime<chrono::Utc>,
+    #[serde(rename = "lastModifiedDateTime", default)]
+    last_modified_date_time: Option<DateTime<Utc>>,
+    #[serde(rename = "remoteItem", default)]
+    remote_item: Option<GraphRemoteItem>,
+    #[serde(rename = "parentReference", default)]
+    parent_reference: Option<GraphItemReference>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+struct GraphRemoteItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    folder: Option<serde_json::Value>,
+    #[serde(default)]
+    file: Option<GraphFile>,
+    #[serde(rename = "parentReference", default)]
+    parent_reference: Option<GraphItemReference>,
+    #[serde(rename = "lastModifiedDateTime", default)]
+    last_modified_date_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GraphItemReference {
+    #[serde(rename = "driveId", default)]
+    drive_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GraphDrive {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "driveType", default)]
+    drive_type: Option<String>,
+    #[serde(rename = "webUrl", default)]
+    web_url: Option<String>,
+    #[serde(rename = "lastModifiedDateTime", default)]
+    last_modified_date_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GraphSite {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "webUrl", default)]
+    web_url: Option<String>,
+    #[serde(rename = "isPersonalSite", default)]
+    is_personal_site: Option<bool>,
+    #[serde(rename = "lastModifiedDateTime", default)]
+    last_modified_date_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct GraphFile {
+    #[serde(default)]
     hashes: GraphHashes,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct GraphHashes {
-    #[serde(rename = "sha1Hash")]
+    #[serde(rename = "sha1Hash", default)]
     sha1_hash: Option<String>,
 }
 
@@ -645,6 +1664,7 @@ pub mod auth {
         let device_auth_res: oauth2::StandardDeviceAuthorizationResponse = client
             .exchange_device_code()?
             .add_scope(oauth2::Scope::new("files.readwrite.all".to_string()))
+            .add_scope(oauth2::Scope::new("sites.readwrite.all".to_string()))
             .add_scope(oauth2::Scope::new("offline_access".to_string()))
             .request_async(oauth2::reqwest::async_http_client)
             .await
@@ -692,7 +1712,7 @@ pub mod auth {
             expiry: token_res
                 .expires_in()
                 .and_then(|d| chrono::Duration::from_std(d).ok())
-                .map(|d| chrono::Utc::now() + d),
+                .map(|d| Utc::now() + d),
         })
     }
 }
@@ -703,133 +1723,418 @@ mod tests {
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[tokio::test]
-    async fn test_list_directory() -> Result<()> {
-        let server = MockServer::start().await;
-        let token_data = TokenData {
-            access_token: "test_access".to_string(),
-            refresh_token: Some("test_refresh".to_string()),
-            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-        };
-        let auth_client = auth::create_client("id", "common", None)?;
-        let backend = OneDriveBackend::new(token_data, auth_client, None).with_base_url(server.uri());
-
-        let response_body = serde_json::json!({
-            "value": [
-                {
-                    "name": "file1.txt",
-                    "size": 100,
-                    "file": { "hashes": { "sha1Hash": "hash1" } },
-                    "lastModifiedDateTime": "2024-01-01T00:00:00Z"
-                }
-            ]
-        });
-
-        Mock::given(method("GET"))
-            .and(path("/drive/root/children"))
-            .and(header("Authorization", "Bearer test_access"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
-            .mount(&server)
-            .await;
-
-        let entries = backend.list_directory(&PathBuf::from("/")).await?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path.to_string_lossy(), "file1.txt");
-        Ok(())
-    }
-
     fn test_backend(server_uri: &str) -> OneDriveBackend {
         let token_data = TokenData {
             access_token: "test_access".to_string(),
             refresh_token: Some("test_refresh".to_string()),
-            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expiry: Some(Utc::now() + chrono::Duration::hours(1)),
         };
         let auth_client = auth::create_client("id", "common", None).unwrap();
-        OneDriveBackend::new(token_data, auth_client, None).with_base_url(server_uri.to_string())
+        OneDriveBackend::new(token_data, auth_client, None)
+            .with_base_url(server_uri.to_string())
     }
 
     #[tokio::test]
-    async fn test_list_subdirectory_builds_child_paths() -> Result<()> {
+    async fn test_root_lists_onedrive_and_sites_with_slugs() -> Result<()> {
         let server = MockServer::start().await;
         let backend = test_backend(&server.uri());
-        let response_body = serde_json::json!({
-            "value": [
-                {
-                    "name": "child.txt",
-                    "size": 10,
-                    "file": { "hashes": { "sha1Hash": "h" } },
-                    "lastModifiedDateTime": "2024-01-01T00:00:00Z"
-                }
-            ]
-        });
         Mock::given(method("GET"))
-            .and(path("/drive/root:/sub:/children"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "drive-me",
+                "driveType": "business",
+                "name": "Documents"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"site-a","displayName":"Marketing Team","webUrl":"https://contoso.sharepoint.com/sites/marketing","isPersonalSite":false},
+                    {"id":"site-b","displayName":"Marketing Team","webUrl":"https://contoso.sharepoint.com/sites/marketing2","isPersonalSite":false},
+                    {"id":"site-p","displayName":"Personal","webUrl":"https://contoso-my.sharepoint.com/personal/user","isPersonalSite":true}
+                ]
+            })))
             .mount(&server)
             .await;
 
-        let entries = backend.list_directory(&PathBuf::from("sub")).await?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path.to_string_lossy(), "sub/child.txt");
+        let entries = backend.list_directory(&PathBuf::from("/")).await?;
+        let names: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| entry.path.display().to_string())
+            })
+            .collect();
+        assert!(names.contains(&"onedrive[OneDrive for Business]".to_string()));
+        assert!(names.contains(&"shared[Shared with me]".to_string()));
+        assert!(names.contains(&"marketing-team[Marketing Team]".to_string()));
+        assert!(names.contains(&"marketing-team-2[Marketing Team]".to_string()));
+        assert!(!names.iter().any(|name| name.contains("Personal")));
+        let site_entry = entries
+            .iter()
+            .find(|entry| entry.path == PathBuf::from("/sites/marketing-team"))
+            .unwrap();
+        assert_eq!(site_entry.display_name.as_deref(), Some("marketing-team[Marketing Team]"));
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_file_propagates_http_error() -> Result<()> {
+    async fn test_site_library_listing_and_drive_children() -> Result<()> {
         let server = MockServer::start().await;
         let backend = test_backend(&server.uri());
         Mock::given(method("GET"))
-            .and(path("/drive/root:/missing.txt:/content"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .and(path("/sites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"site-a","displayName":"Marketing","webUrl":"https://contoso.sharepoint.com/sites/marketing"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sites/site-a/drives"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"drive-docs","name":"Documents","driveType":"documentLibrary"},
+                    {"id":"drive-cache","name":"Cache","driveType":"system"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drives/drive-docs/root:/folder:/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {
+                        "id":"item-1",
+                        "name":"report.docx",
+                        "size": 42,
+                        "file": {"hashes":{"sha1Hash":"abc"}},
+                        "lastModifiedDateTime":"2024-01-01T00:00:00Z"
+                    }
+                ]
+            })))
             .mount(&server)
             .await;
 
-        let result = backend.read_file(&PathBuf::from("missing.txt")).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("404"));
+        let libs = backend.list_directory(&PathBuf::from("/sites/marketing")).await?;
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].path, PathBuf::from("/sites/marketing/documents"));
+        assert_eq!(libs[0].display_name.as_deref(), Some("documents[Documents]"));
+
+        let entries = backend
+            .list_directory(&PathBuf::from("/sites/marketing/documents/folder"))
+            .await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].path,
+            PathBuf::from("/sites/marketing/documents/folder/report.docx")
+        );
+        assert_eq!(entries[0].hash.as_deref(), Some("abc"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_root_falls_back_when_sites_are_forbidden() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"personal","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sites"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": {"code":"accessDenied","message":"Access denied"}
+            })))
+            .mount(&server)
+            .await;
+
+        let entries = backend.list_directory(&PathBuf::from("/")).await?;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.path == PathBuf::from("/onedrive")));
+        assert!(entries.iter().any(|entry| entry.path == PathBuf::from("/shared")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_list_directory_paginates_and_encodes_paths() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/a%20b:/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"1","name":"first.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"}
+                ],
+                "@odata.nextLink": format!("{}/page2", server.uri())
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/page2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"2","name":"second.txt","size":2,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let entries = backend.list_directory(&PathBuf::from("/onedrive/a b")).await?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, PathBuf::from("/onedrive/a b/first.txt"));
+        assert_eq!(entries[1].path, PathBuf::from("/onedrive/a b/second.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_shared_with_me_listing_and_navigation() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive/sharedWithMe"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [{
+                    "id": "shared-1",
+                    "name": "Shared Folder",
+                    "size": 0,
+                    "folder": {},
+                    "lastModifiedDateTime": "2024-01-01T00:00:00Z",
+                    "remoteItem": {
+                        "id": "remote-folder",
+                        "name": "Shared Folder",
+                        "folder": {},
+                        "size": 0,
+                        "parentReference": {"driveId": "remote-drive"},
+                        "lastModifiedDateTime": "2024-01-01T00:00:00Z"
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drives/remote-drive/items/remote-folder/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [{
+                    "id": "remote-file",
+                    "name": "shared file.txt",
+                    "size": 5,
+                    "file": {"hashes":{"sha1Hash":"s1"}},
+                    "lastModifiedDateTime": "2024-01-01T00:00:00Z"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let shared = backend.list_directory(&PathBuf::from("/shared")).await?;
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].path, PathBuf::from("/shared/shared-folder"));
+        assert_eq!(shared[0].display_name.as_deref(), Some("shared-folder[Shared Folder]"));
+        assert!(shared[0].is_dir);
+
+        let children = backend
+            .list_directory(&PathBuf::from("/shared/shared-folder"))
+            .await?;
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            children[0].path,
+            PathBuf::from("/shared/shared-folder/shared-file.txt")
+        );
+        assert_eq!(children[0].hash.as_deref(), Some("s1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_legacy_onedrive_path_is_rejected() -> Result<()> {
+        let backend = test_backend("http://127.0.0.1:1");
+        let error = backend
+            .get_metadata(&PathBuf::from("/old/path.txt"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid OneDrive path"));
         Ok(())
     }
 
     #[test]
-    fn test_normalize_remote_path() {
-        assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("")), "");
-        assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("/")), "");
-        assert_eq!(OneDriveBackend::normalize_remote_path(std::path::Path::new("foo/bar/")), "/foo/bar");
+    fn test_scope_ids_are_drive_specific() {
+        let backend = test_backend("http://127.0.0.1:1");
+        assert_eq!(backend.scope_id_for_path(Path::new("/onedrive/a")), "od://me");
+        assert_eq!(
+            backend.scope_id_for_path(Path::new("/sites/marketing/documents/a")),
+            "od://sites/marketing/documents"
+        );
+        assert_eq!(
+            backend.scope_id_for_path(Path::new("/shared/foo/a")),
+            "od://shared/foo"
+        );
+        assert_eq!(backend.scope_id_for_path(Path::new("/")), "od://root");
     }
 
     #[tokio::test]
-    async fn test_get_metadata_write_and_delete() -> Result<()> {
+    async fn test_get_metadata_write_and_delete_on_onedrive() -> Result<()> {
         let server = MockServer::start().await;
         let backend = test_backend(&server.uri());
         let item = serde_json::json!({
+            "id": "file-id",
             "name": "file.txt",
             "size": 4,
-            "file": { "hashes": { "sha1Hash": "abc" } },
-            "lastModifiedDateTime": "2024-01-01T00:00:00Z"
+            "file": {"hashes":{"sha1Hash":"abc"}},
+            "lastModifiedDateTime":"2024-01-01T00:00:00Z"
         });
         Mock::given(method("GET"))
-            .and(path("/drive/root:/dir/file.txt"))
+            .and(path("/me/drive/root:/dir/file.txt"))
             .respond_with(ResponseTemplate::new(200).set_body_json(item))
             .mount(&server)
             .await;
-        let meta = backend.get_metadata(&PathBuf::from("dir/file.txt")).await?;
-        assert_eq!(meta.path, PathBuf::from("dir/file.txt"));
+        let meta = backend
+            .get_metadata(&PathBuf::from("/onedrive/dir/file.txt"))
+            .await?;
+        assert_eq!(meta.path, PathBuf::from("/onedrive/dir/file.txt"));
         assert_eq!(meta.size, 4);
         assert_eq!(meta.hash.as_deref(), Some("abc"));
 
         Mock::given(method("PUT"))
-            .and(path("/drive/root:/dir/file.txt:/content"))
+            .and(path("/me/drive/root:/dir/file.txt:/content"))
             .respond_with(ResponseTemplate::new(201))
             .mount(&server)
             .await;
-        backend.write_file(&PathBuf::from("dir/file.txt"), b"data").await?;
+        backend
+            .write_file(&PathBuf::from("/onedrive/dir/file.txt"), b"data")
+            .await?;
 
         Mock::given(method("DELETE"))
-            .and(path("/drive/root:/dir/file.txt"))
+            .and(path("/me/drive/root:/dir/file.txt"))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
-        backend.delete_file(&PathBuf::from("dir/file.txt")).await?;
+        backend
+            .delete_file(&PathBuf::from("/onedrive/dir/file.txt"))
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cross_drive_copy_and_move_use_drive_ids() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+
+        // Destination existence check for /sites/marketing/documents/dest.txt (404),
+        // parent drive lookup, destination folder (root) id, source item id,
+        // copy request, and monitor polling.
+        Mock::given(method("GET"))
+            .and(path("/sites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value":[{"id":"site-a","displayName":"Marketing"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sites/site-a/drives"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value":[{"id":"drive-docs","name":"Documents","driveType":"documentLibrary"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/src.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"src-id","name":"src.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drives/drive-docs/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"site-root","name":"root","folder":{},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drives/drive-docs/root:/dest.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/src-id/copy"))
+            .and(body_string_contains("drive-docs"))
+            .and(body_string_contains("site-root"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", format!("{}/monitor-copy", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/monitor-copy"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status":"completed"
+            })))
+            .mount(&server)
+            .await;
+        backend
+            .copy_entry(
+                &PathBuf::from("/onedrive/src.txt"),
+                &PathBuf::from("/sites/marketing/documents/dest.txt"),
+                &CopyOptions { overwrite: false, recursive: true },
+                &ctx,
+            )
+            .await?;
+
+        // Cross-drive move: copy succeeds then source is deleted.
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/move.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"move-id","name":"move.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drives/drive-docs/root:/moved.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/move-id/copy"))
+            .respond_with(ResponseTemplate::new(202).insert_header("Location", format!("{}/monitor-move", server.uri())))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/monitor-move"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"completed"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/drives/drive-me/items/move-id"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend
+            .move_entry(
+                &PathBuf::from("/onedrive/move.txt"),
+                &PathBuf::from("/sites/marketing/documents/moved.txt"),
+                &MoveOptions { overwrite: false },
+                &ctx,
+            )
+            .await?;
         Ok(())
     }
 
@@ -838,11 +2143,11 @@ mod tests {
         let server = MockServer::start().await;
         let backend = test_backend(&server.uri());
         Mock::given(method("GET"))
-            .and(path("/drive/root/children"))
+            .and(path("/me/drive/root/children"))
             .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
             .mount(&server)
             .await;
-        let result = backend.list_directory(&PathBuf::from("/")).await;
+        let result = backend.list_directory(&PathBuf::from("/onedrive")).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("500"));
         Ok(())
@@ -855,12 +2160,12 @@ mod tests {
         let token = TokenData {
             access_token: "expired".to_string(),
             refresh_token: None,
-            expiry: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+            expiry: Some(Utc::now() - chrono::Duration::hours(1)),
         };
         save_token(&token_path, &token)?;
         let auth_client = auth::create_client("id", "common", None)?;
         let backend = OneDriveBackend::new(token, auth_client, Some(token_path));
-        let result = backend.list_directory(&PathBuf::from("/")).await;
+        let result = backend.list_directory(&PathBuf::from("/onedrive")).await;
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -887,7 +2192,7 @@ mod tests {
         let token = TokenData {
             access_token: "access".to_string(),
             refresh_token: Some("refresh".to_string()),
-            expiry: Some(chrono::Utc::now()),
+            expiry: Some(Utc::now()),
         };
         save_token(&path, &token)?;
         let loaded = load_token(&path)?;
@@ -917,16 +2222,11 @@ mod tests {
         assert_eq!(load_token(&path)?.access_token, "access");
         Ok(())
     }
+
     #[tokio::test]
     async fn test_onedrive_backend_operations() -> Result<()> {
         let server = MockServer::start().await;
-        let token_data = TokenData {
-            access_token: "test_access".to_string(),
-            refresh_token: None,
-            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-        };
-        let auth_client = auth::create_client("id", "common", None)?;
-        let backend = OneDriveBackend::new(token_data, auth_client, None).with_base_url(server.uri());
+        let backend = test_backend(&server.uri());
         let caps = backend.capabilities();
         assert!(!caps.shell && !caps.elevation && !caps.chmod && !caps.chown);
         assert!(caps.create_dir && caps.copy && caps.move_items && caps.rename && caps.recursive_delete);
@@ -935,38 +2235,71 @@ mod tests {
 
         // mkdir (non-recursive).
         Mock::given(method("POST"))
-            .and(path("/drive/root/children"))
+            .and(path("/me/drive/root/children"))
             .and(body_string_contains("newdir"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"1"})))
             .expect(1)
             .mount(&server)
             .await;
         backend
-            .create_dir(&PathBuf::from("/newdir"), false)
+            .create_dir(&PathBuf::from("/onedrive/newdir"), false)
             .await?;
         server.verify().await;
 
-        // rename/move via PATCH.
+        // rename/move via PATCH using item ids.
         Mock::given(method("GET"))
-            .and(path("/drive/root:/b.txt"))
+            .and(path("/me/drive/root:/a.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"a-id","name":"a.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"root-id","name":"root","folder":{},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/b.txt"))
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"Documents"
+            })))
+            .mount(&server)
+            .await;
         Mock::given(method("PATCH"))
-            .and(path("/drive/root:/a.txt"))
+            .and(path("/drives/drive-me/items/a-id"))
             .and(body_string_contains("b.txt"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"2"})))
             .expect(1)
             .mount(&server)
             .await;
         backend
-            .rename_entry(&PathBuf::from("/a.txt"), &PathBuf::from("/b.txt"), false)
+            .rename_entry(&PathBuf::from("/onedrive/a.txt"), &PathBuf::from("/onedrive/b.txt"), false)
             .await?;
         server.verify().await;
 
-        // copy with async monitor polling.
+        // copy with async monitor polling via item-id endpoint.
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/src.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"src-id","name":"src.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dest.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
-            .and(path("/drive/root:/src.txt/copy"))
+            .and(path("/drives/drive-me/items/src-id/copy"))
             .respond_with(
                 ResponseTemplate::new(202)
                     .insert_header("Location", format!("{}/monitor", server.uri())),
@@ -984,8 +2317,8 @@ mod tests {
             .await;
         backend
             .copy_entry(
-                &PathBuf::from("/src.txt"),
-                &PathBuf::from("/dest.txt"),
+                &PathBuf::from("/onedrive/src.txt"),
+                &PathBuf::from("/onedrive/dest.txt"),
                 &CopyOptions { overwrite: false, recursive: true },
                 &ctx,
             )
@@ -994,26 +2327,24 @@ mod tests {
 
         // recursive delete.
         Mock::given(method("DELETE"))
-            .and(path("/drive/root:/dir"))
+            .and(path("/me/drive/root:/dir"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
         backend
-            .delete_entry(&PathBuf::from("/dir"), true, &ctx)
+            .delete_entry(&PathBuf::from("/onedrive/dir"), true, &ctx)
             .await?;
         server.verify().await;
 
-        // unsupported operations return an error.
         assert!(backend
-            .set_mode(&PathBuf::from("/a.txt"), 0o600, false, &ctx)
+            .set_mode(&PathBuf::from("/onedrive/a.txt"), 0o600, false, &ctx)
             .await
             .is_err());
         assert!(backend
-            .set_owner(&PathBuf::from("/a.txt"), Some("1000"), None, false, &ctx)
+            .set_owner(&PathBuf::from("/onedrive/a.txt"), Some("1000"), None, false, &ctx)
             .await
             .is_err());
         Ok(())
     }
-
 }

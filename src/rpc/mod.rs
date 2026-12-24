@@ -76,6 +76,7 @@ fn required_path(params: &Value) -> std::result::Result<PathBuf, String> {
 fn entry_to_json(entry: &FileMetadata) -> Value {
     json!({
         "path": entry.path.to_string_lossy(),
+        "display_name": entry.display_name,
         "size": entry.size,
         "is_dir": entry.is_dir,
         "is_symlink": entry.is_symlink,

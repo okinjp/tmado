@@ -137,6 +137,9 @@ pub struct App {
     pub current_dir: PathBuf,
     pub start_dir: PathBuf,
     pub entries: Vec<FileMetadata>,
+    pub directory_entries: Vec<FileMetadata>,
+    pub directory_entries_dir: Option<PathBuf>,
+    pub name_filter: String,
     pub explorer_revision: u64,
     pub table_state: TableState,
     pub list_state: ListState,
@@ -255,6 +258,7 @@ pub enum InputMode {
     Normal,
     Search,
     Path,
+    Filter,
     Action,
 }
 
@@ -333,7 +337,12 @@ struct OpenedLocation {
 
 fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocation> {
     let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str.starts_with("od://") {
-        let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
+        let trimmed = path_str.trim_start_matches("od://").trim_start_matches('/');
+        let relative_path = if trimmed.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from("/").join(trimmed)
+        };
         let token_path = crate::core::onedrive::default_token_path()
             .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
         let token_data = if token_path.exists() {
@@ -683,6 +692,9 @@ impl App {
             current_dir: start_path.clone(),
             start_dir: start_path,
             entries: Vec::new(),
+            directory_entries: Vec::new(),
+            directory_entries_dir: None,
+            name_filter: String::new(),
             explorer_revision: 0,
             table_state: TableState::default(),
             list_state: ListState::default(),
@@ -858,7 +870,12 @@ impl App {
         }
 
         let (new_backend, new_dir): (Option<Arc<dyn StorageBackend>>, PathBuf) = if path_str.starts_with("od://") {
-            let relative_path = PathBuf::from(path_str.trim_start_matches("od://"));
+            let trimmed = path_str.trim_start_matches("od://").trim_start_matches('/');
+            let relative_path = if trimmed.is_empty() {
+                PathBuf::from("/")
+            } else {
+                PathBuf::from("/").join(trimmed)
+            };
             let token_path = crate::core::onedrive::default_token_path()
                 .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
             let token_data = if token_path.exists() {
@@ -1942,33 +1959,17 @@ impl App {
             .and_then(|i| self.entries.get(i))
             .map(|e| e.path.clone());
 
-        let mut entries = self.backend.list_directory(&self.current_dir).await?;
-        if !self.config.show_hidden {
-            entries.retain(|e| {
-                e.path
-                    .file_name()
-                    .map(|name| !name.to_string_lossy().starts_with('.'))
-                    .unwrap_or(true)
-            });
+        let raw_entries = self.backend.list_directory(&self.current_dir).await?;
+        if self.directory_entries_dir.as_deref() != Some(self.current_dir.as_path()) {
+            self.name_filter.clear();
+            self.directory_entries_dir = Some(self.current_dir.clone());
         }
-        
-        let mut extra = Vec::new();
-        if self.config.show_dotdot {
-            if let Some(parent) = self.current_dir.parent() {
-                extra.push(FileMetadata { path: parent.to_path_buf(), size: 0, is_dir: true, is_symlink: false, modified: None, hash: None });
-            }
-        }
-        if self.config.show_current {
-            extra.push(FileMetadata { path: self.current_dir.clone(), size: 0, is_dir: true, is_symlink: false, modified: None, hash: None });
-        }
+        self.directory_entries = raw_entries;
+        let entries = self.prepare_directory_entries(&self.current_dir, self.directory_entries.clone());
         
         let mut default_idx = 0;
         if self.config.show_dotdot && self.current_dir.parent().is_some() { default_idx += 1; }
         if self.config.show_current { default_idx += 1; }
-
-        for (i, e) in extra.into_iter().enumerate() {
-            entries.insert(i, e);
-        }
 
         self.entries = entries;
         self.sort_entries();
@@ -2024,11 +2025,24 @@ impl App {
                     .unwrap_or(true)
             });
         }
+        let needle = self.name_filter.trim().to_lowercase();
+        if !needle.is_empty() {
+            entries.retain(|e| {
+                let file_name = e
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let display = e.display_name.as_deref().unwrap_or("").to_lowercase();
+                file_name.contains(&needle) || display.contains(&needle)
+            });
+        }
         let mut extra = Vec::new();
         if self.config.show_dotdot {
             if let Some(parent) = dir.parent() {
                 extra.push(FileMetadata {
                     path: parent.to_path_buf(),
+                    display_name: None,
                     size: 0,
                     is_dir: true,
                     is_symlink: false,
@@ -2040,6 +2054,7 @@ impl App {
         if self.config.show_current {
             extra.push(FileMetadata {
                 path: dir.to_path_buf(),
+                display_name: None,
                 size: 0,
                 is_dir: true,
                 is_symlink: false,
@@ -2069,7 +2084,12 @@ impl App {
         } else {
             None
         };
-        let entries = self.prepare_directory_entries(&dir, raw_entries);
+        if self.current_dir != dir {
+            self.name_filter.clear();
+        }
+        self.directory_entries_dir = Some(dir.clone());
+        self.directory_entries = raw_entries;
+        let entries = self.prepare_directory_entries(&dir, self.directory_entries.clone());
         self.current_dir = dir;
         self.entries = entries;
         self.sort_entries();
@@ -2337,6 +2357,45 @@ impl App {
         self.set_sort(by);
     }
 
+    pub fn set_name_filter(&mut self, filter: String) {
+        if self.name_filter == filter {
+            return;
+        }
+        let selected_path = self
+            .table_state
+            .selected()
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| entry.path.clone());
+        self.name_filter = filter;
+        let entries = self.prepare_directory_entries(&self.current_dir, self.directory_entries.clone());
+        self.entries = entries;
+        self.sort_entries();
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+        let mut default_idx = 0;
+        if self.config.show_dotdot && self.current_dir.parent().is_some() {
+            default_idx += 1;
+        }
+        if self.config.show_current {
+            default_idx += 1;
+        }
+        if let Some(path) = selected_path {
+            if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
+                self.table_state.select(Some(index));
+                return;
+            }
+        }
+        if self.entries.is_empty() {
+            self.table_state.select(None);
+        } else {
+            let index = default_idx.min(self.entries.len().saturating_sub(1));
+            self.table_state.select(Some(index));
+        }
+    }
+
+    pub fn clear_name_filter(&mut self) {
+        self.set_name_filter(String::new());
+    }
+
     fn resort_preserving_selection(&mut self) {
         let selected_path = self
             .table_state
@@ -2368,7 +2427,17 @@ impl App {
             let dir = self.sort_direction;
             match self.sort_by {
                 SortBy::Name => to_sort.sort_by(|a, b| {
-                    let primary = a.path.file_name().cmp(&b.path.file_name());
+                    let name_a = a
+                        .display_name
+                        .as_deref()
+                        .map(std::ffi::OsStr::new)
+                        .unwrap_or_else(|| a.path.file_name().unwrap_or_default());
+                    let name_b = b
+                        .display_name
+                        .as_deref()
+                        .map(std::ffi::OsStr::new)
+                        .unwrap_or_else(|| b.path.file_name().unwrap_or_default());
+                    let primary = name_a.cmp(name_b);
                     let primary = if dir == SortDirection::Ascending { primary } else { primary.reverse() };
                     primary.then_with(|| a.path.cmp(&b.path))
                 }),
@@ -3049,7 +3118,6 @@ impl App {
         self.preview_prefetch_token = Some(token.clone());
         let request_id = self.preview_request_id;
         let backend = Arc::clone(&self.backend);
-        let scope = self.backend.scope_id();
         let delay = settings.prefetch_idle_delay_ms;
         tokio::spawn(async move {
             if delay > 0 {
@@ -3062,7 +3130,7 @@ impl App {
                 if token.is_cancelled() {
                     return;
                 }
-                let cache_key = ImageCacheKey::new_scoped(scope.clone(), path.clone(), size, modified);
+                let cache_key = ImageCacheKey::new_scoped(backend.scope_id_for_path(&path), path.clone(), size, modified);
                 if service.cached(&cache_key).is_some() {
                     continue;
                 }
@@ -3153,7 +3221,7 @@ impl App {
         };
 
         let backend = Arc::clone(&self.backend);
-        let scope = self.backend.scope_id();
+        let scope = self.backend.scope_id_for_path(&path);
         let ssh_max_download = if self.ssh_connection.is_some() {
             Some(self.config.storage.ssh.max_preview_download_bytes)
         } else {

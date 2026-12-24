@@ -1506,6 +1506,7 @@ impl SshBackend {
             .and_then(|sec| DateTime::<Utc>::from_timestamp(sec as i64, 0));
         FileMetadata {
             path: path.to_path_buf(),
+            display_name: None,
             size: if is_dir {
                 0
             } else {

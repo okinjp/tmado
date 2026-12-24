@@ -122,11 +122,12 @@ tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 
 #### OneDrive
 
-OneDrive を `od://` で利用する前に、設定ファイルの `[storage.onedrive]` に Azure AD アプリの `client_id` / `tenant_id` を設定し、デバイスフローで認証します。
+OneDrive for Business、SharePoint Online の複数サイト、共有アイテムを `od://` で利用する前に、設定ファイルの `[storage.onedrive]` に Azure AD アプリの `client_id` / `tenant_id` を設定し、デバイスフローで認証します。
 
 1. Microsoft Entra ID（Azure portal）でアプリを登録し、アプリケーション（クライアント）ID を取得する
 2. アプリの認証設定で「パブリック クライアント フローを許可する」を有効にする
-3. `tmado.toml`（または `~/.config/tmado/config.toml`）に設定する
+3. 委任されたアクセス許可に `Files.ReadWrite.All` と `Sites.ReadWrite.All` を設定する（SharePoint サイト一覧・ライブラリ操作用）
+4. `tmado.toml`（または `~/.config/tmado/config.toml`）に設定する
 
 ```toml
 [storage.onedrive]
@@ -148,8 +149,22 @@ tmado --onedrive-auth
 - アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します
 - リフレッシュトークンは Microsoft Entra ID の既定では未使用90日で失効し、利用のたびに新しいトークンへ更新されます。ただしテナントポリシー・条件付きアクセス・ユーザーによる取り消しなどで早期に無効になることがあります
 - リフレッシュトークンが失効・削除された場合や認証情報を消した場合のみ、`tmado --onedrive-auth` で再認証してください
+- 権限追加後は既存トークンに `Sites.ReadWrite.All` が含まれないため、`tmado --onedrive-auth` の再実行が必要です
 
-認証後は `g`（Go to Path）や `--path` で `od://` 以下のパスを開けます。
+認証後の仮想パス:
+
+```text
+od://                                        ルート一覧（OneDrive for Business / Shared / SPO サイト）
+od://onedrive/...                            OneDrive for Business
+od://sites/<site-slug>/<library-slug>/...    SharePoint Online のサイトとドキュメントライブラリ
+od://shared/...                              共有されたファイル・フォルダ（Shared with me）
+```
+
+- 一覧では仮想エントリを `slug[Display Name]` の形式で表示します（例: `marketing[Marketing Team]`、`documents[Documents]`）
+- サイト一覧はアクセス可能な SharePoint サイトを表示します。個人用 Microsoft アカウントなど SharePoint が利用できない場合は OneDrive と Shared のみ表示されます
+- 旧 `od://<path>` の直接 OneDrive パスは廃止しました。OneDrive は `od://onedrive/...` を使用してください
+- ルート一覧のサイト一覧は `Sites.ReadWrite.All` の権限が必要です。権限がない場合は OneDrive と Shared のみ表示されます
+- 異なるドライブ（OneDrive と SharePoint、サイト A とサイト B など）への copy は Graph の non-synchronous copy で対応します。異なるドライブへの move は copy 完了後に元アイテムを削除します
 
 #### rclone
 
@@ -169,6 +184,7 @@ tmado --path rc://myremote/documents
 - **Space**: ファイルを選択（マーク）
 - **Tab**: フォーカスの切り替え（リスト ↔ プレビュー）
 - **s**: ファイル内容の検索
+- **/**: 現在の一覧をファイル名で絞り込み（キャッシュ済みエントリを対象。追加取得なし）。`Esc` で解除
 - **d**: 現在のディレクトリで重複ファイル検索を開始
 - **e**: 外部エディタで開く
 - **i**: 選択項目のファイル情報を表示
@@ -505,6 +521,8 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 - **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
 - **SSH 接続できない**: 事前に `ssh <host>` で接続確認してください。パスワード入力は tmado 内で行わないため、鍵や ssh-agent を設定します
 - **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
+- **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
+- **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）
 - **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
 - **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json` を削除して `tmado --onedrive-auth` を再実行してください
 - **設定ファイルを初期状態に戻したい**: ユーザー設定ファイルを削除するか、`--config` で別ファイルを指定してください

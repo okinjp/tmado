@@ -35,6 +35,7 @@ impl Component for InputBoxComponent {
         let title = match app.input_mode {
             InputMode::Search => " Search Keyword ".to_string(),
             InputMode::Path => " Navigate to Path ".to_string(),
+            InputMode::Filter => " Filter Filename ".to_string(),
             _ => " Input ".to_string(),
         };
 
@@ -63,7 +64,10 @@ impl Component for InputBoxComponent {
                 KeyCode::Enter => { 
                     let mode = app.input_mode; 
                     app.input_mode = InputMode::Normal; 
-                    if mode == InputMode::Search { 
+                    if mode == InputMode::Filter {
+                        app.set_name_filter(app.input_value.clone());
+                        let _ = app.update_preview().await;
+                    } else if mode == InputMode::Search {
                         if let Err(e) = app.run_keyword_search().await { return Ok(Message::Error(e.to_string())); } 
                     } else if mode == InputMode::Path {
                         let path_str = app.input_value.clone();
@@ -78,18 +82,31 @@ impl Component for InputBoxComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Esc => { 
+                    let was_filter = app.input_mode == InputMode::Filter;
                     app.input_mode = InputMode::Normal; 
                     app.input_value.clear(); 
+                    if was_filter {
+                        app.clear_name_filter();
+                        let _ = app.update_preview().await;
+                    }
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char(c) => { 
                     app.input_value.push(c); 
                     app.completions.clear(); 
+                    if app.input_mode == InputMode::Filter {
+                        app.set_name_filter(app.input_value.clone());
+                        let _ = app.update_preview().await;
+                    }
                     return Ok(Message::Consume);
                 }
                 KeyCode::Backspace => { 
                     app.input_value.pop(); 
                     app.completions.clear(); 
+                    if app.input_mode == InputMode::Filter {
+                        app.set_name_filter(app.input_value.clone());
+                        let _ = app.update_preview().await;
+                    }
                     return Ok(Message::Consume);
                 }
                 _ => {}
