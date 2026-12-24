@@ -480,3 +480,63 @@ pub enum TaskData {
 - ディレクトリ一覧の段階的ストリーミング表示（全件取得後に反映する現方式を維持）
 - 全画面のスプラッシュ/モーダルローディング（既存 UI の一貫性を優先）
 - Activity 履歴の永続化・タスク履歴への統合（Tasks と Activity は別概念として維持）
+
+## 8. ディレクトリ遷移ローディングの実装確認（追補）
+
+実装を確認した結果、`begin_directory_load_from()` による非同期 Directory Loader と `ActivityState` / `DirectoryLoaded` は既に存在するが、**すべてのディレクトリ遷移経路で使われていない**。
+
+### 8.1 既に非同期ローダーを使っている経路
+
+- 検索結果の位置ジャンプ (`open_path_location` / `open_search_result_location`)
+- `navigate_back()` で Explorer へ戻る際の Refresh
+- `open_task_at()` の Terminal/Action 再アタッチ時の Refresh
+- ファイル監視 (`FileChanged`) による Refresh
+- タスク完了後の `pending_refresh`（Explorer 表示中）
+
+これらは `pending_directory_load` と `ActivityState` を設定し、StatusBar に `⠋ Loading <path>...` / `⠋ Refreshing <path>...`、Explorer タイトルに `Files [Loading...]` / `Files [Refreshing...]` を表示する。
+
+### 8.2 未対応の経路（UI を同期ブロックし、ローディング表示がない）
+
+- Explorer で `Enter` / `Right` / ダブルクリックした際の `activate_selected_entry()` → `refresh().await`
+- `Backspace` / `Left` の `go_to_parent()` → `refresh().await`
+- マウスダブルクリックによるディレクトリ移動 → `refresh().await`
+- `Go to Path` / `navigate_to()` のバックエンド切替・移動（`od://` / `rc://` / Local / SSH 接続を含む）
+- ContextMenu の Refresh など `refresh_current_view()` を直接呼ぶ経路
+- 既知の未対応処理（`delete_marked` / `mark_smart` の直接 await と完了後 `refresh().await`）
+
+### 8.3 表示の問題点
+
+- 非同期ローダー中の StatusBar スピナーは `⠋` 固定表示で、`ActivityState.started_at` を使ったアニメーション tick がない（`next_tick_delay()` が Activity のみでは tick を返さない）
+- 非同期ローダー中も古い一覧がそのまま操作可能に見える。タイトルと StatusBar で示しているが、一覧側のローディング表現（中央プレースホルダや操作ロック）はない
+- `begin_directory_load_from()` は新しい要求で `pending_directory_load` を上書きするが、古い要求との競合・`previous_dir` の扱いを遷移経路ごとに統一する必要がある
+- `Esc` で `cancel_activity()` は pending を破棄するが、遷移先のバックエンド接続処理そのものはキャンセルできない
+
+### 8.4 設計方針
+
+1. **全ディレクトリ遷移を共通の `navigate_directory(target, mode, select_path)` に集約**
+   - `activate_selected_entry`、`go_to_parent`、マウスダブルクリック、`navigate_to`、ContextMenu Refresh、`refresh_current_view` の Explorer 経路を統一
+   - `event_tx` がある通常 TUI では必ず `begin_directory_load_from()` を使用し、`await` 完了まで UI をブロックしない
+   - `event_tx` がないテスト環境では従来の同期フォールバックを維持
+   - バックエンド切替（`od://` / `ssh://` / `rc://`）は接続・認証・バックエンド生成も含めて Activity 表示し、完了後に Directory Loader で一覧取得する（少なくとも接続開始前に `Loading/Connecting...` を表示して即座に描画する）
+2. **Activity のスピナーアニメーション**
+   - `ActivityState` がある間は `preview.loading_animation_ms`（既定 120ms）と同じ間隔で `next_tick_delay()` が tick を返し、フレームを進める
+   - `preview.loading_animation = false` の場合は静止アイコンまたは省略でもよい
+3. **ローディング中の一覧表現**
+   - 古い一覧は残し、タイトルを `[Loading...]` / `[Refreshing...]` にする
+   - 遷移中は一覧のクリック/開く/削除などを無効化するか、新しい遷移要求で置き換える（実装時にどちらかに統一）。少なくともローディング中の二重起動を抑止する
+   - 読み込み失敗時は `previous_dir` に戻し Error 通知、Refresh 失敗時は現在の一覧を維持
+4. **キャンセルと世代管理**
+   - 新しい要求は `activity_id` を進めて古い結果を破棄
+   - `Esc` は pending を破棄して Activity を消す（バックエンド処理は結果破棄）
+5. **テスト**
+   - Terminal / Explorer の Enter・Backspace・Goto・マウスダブルクリック・Refresh で、完了前に Activity と Explorer タイトルのローディング表示が立つこと
+   - 遅いバックエンド（wiremock / 遅延 mock）で UI がブロックされず入力可能であること
+   - 失敗時に元のディレクトリ・一覧が維持されること
+   - E2E でディレクトリ遷移中の StatusBar / タイトル表示を確認
+
+### 8.5 懸念点
+
+- 全経路を非同期化すると、`Esc` キャンセル・連続入力・Refresh の競合状態が増える。`request_id` と `previous_dir` の管理を共通化しないと、古い結果が新しい画面へ適用される恐れがある
+- バックエンド切替（特に SSH 接続や OneDrive/SharePoint discovery）は `list_directory` だけでなく接続処理も時間がかかるため、Activity の開始位置を接続前まで前倒しする必要がある
+- 非同期化により既存テストの同期前提（`refresh().await` 後即座に entries を検証するテスト）が影響を受ける可能性がある。テスト用の同期フォールバックを維持しつつ、TUI 実動作では非同期ローダーを通す必要がある
+- ローディング中に古い一覧を操作可能にすると、遷移先と操作対象が食い違う危険がある。無効化するか、操作時に新しい遷移要求へ置き換えるかを明確にする必要がある

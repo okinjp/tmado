@@ -199,10 +199,13 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 |---|---|
 | [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) | Backend Operation / Shell Action / capability / 任意 sudo の設計 |
 | [`docs/cache-storage-design.md`](docs/cache-storage-design.md) | キャッシュ DB・状態データの保存先、TTL/LRU 整理、障害時フォールバック |
+| [`docs/create-empty-file-design.md`](docs/create-empty-file-design.md) | 空の新規ファイル作成 Backend Operation と排他・上書き方針 |
+| [`docs/current-directory-shell-design.md`](docs/current-directory-shell-design.md) | カレントディレクトリ (.) の Edit を既定シェル Terminal 起動へ置き換える設計 |
 | [`docs/edit-recovery-design.md`](docs/edit-recovery-design.md) | Edit/Terminal のエスケープ、デタッチ、復帰設計 |
 | [`docs/file-info-popup-design.md`](docs/file-info-popup-design.md) | ファイル情報ポップアップと取得項目 |
 | [`docs/image-preview-performance-design.md`](docs/image-preview-performance-design.md) | 画像デコード/エンコード worker、キャッシュ、先読み設計 |
 | [`docs/loading-indicators-design.md`](docs/loading-indicators-design.md) | 非同期ディレクトリローダー、Activity、未実装の blocking 処理対策 |
+| [`docs/popup-mouse-close-design.md`](docs/popup-mouse-close-design.md) | ポップアップのマウス閉じる操作と外側クリック方針 |
 | [`docs/sharepoint-multiple-sites-design.md`](docs/sharepoint-multiple-sites-design.md) | SharePoint Online 複数サイト・ドキュメントライブラリの仮想ルートと Graph 対応設計 |
 | [`docs/ssh-remote-filer-design.md`](docs/ssh-remote-filer-design.md) | SSH リモートファイラー、SFTP、監視、リモート実行 |
 | [`docs/statusbar-task-navigation-design.md`](docs/statusbar-task-navigation-design.md) | ステータスバー、通知、マーキー、ビュー履歴 |
