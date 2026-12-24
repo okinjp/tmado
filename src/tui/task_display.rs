@@ -10,6 +10,12 @@ pub fn compact_task_title(task: &TaskRecord) -> String {
             let query = truncate_end_width(query, 18);
             format!("Search \"{}\"", query)
         }
+        TaskKind::DeleteFiles { paths } => format!("Delete {} files", paths.len()),
+        TaskKind::SmartMark { paths, leave_newest } => format!(
+            "Smart Mark {} ({})",
+            paths.len(),
+            if *leave_newest { "keep newest" } else { "keep oldest" }
+        ),
         TaskKind::Terminal { .. } => "Terminal".to_string(),
         TaskKind::Action { name, .. } => name.clone(),
         TaskKind::BulkAction { name, .. } => format!("Bulk: {}", name),

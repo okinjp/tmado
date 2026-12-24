@@ -14,6 +14,8 @@ pub type TaskId = u64;
 pub enum TaskKind {
     DuplicateSearch { root: PathBuf },
     KeywordSearch { root: PathBuf, query: String },
+    DeleteFiles { paths: Vec<PathBuf> },
+    SmartMark { paths: Vec<PathBuf>, leave_newest: bool },
     Terminal { path: PathBuf, command: String },
     Action { path: PathBuf, name: String, command: String },
     BulkAction { name: String, commands: Vec<String> },
@@ -37,6 +39,7 @@ impl TaskKind {
     pub fn class(&self) -> TaskClass {
         match self {
             TaskKind::DuplicateSearch { .. } | TaskKind::KeywordSearch { .. } => TaskClass::Scan,
+            TaskKind::DeleteFiles { .. } | TaskKind::SmartMark { .. } => TaskClass::Scan,
             TaskKind::Terminal { .. } | TaskKind::Action { .. } => TaskClass::Terminal,
             TaskKind::BulkAction { .. } => TaskClass::Scan,
             TaskKind::FileOperation { privileged, .. } => {
@@ -154,8 +157,13 @@ pub enum TaskUpdate {
         message: String,
         data: Option<TaskData>,
     },
-    Cancelled,
-    Failed(TaskFailure),
+    Cancelled {
+        data: Option<TaskData>,
+    },
+    Failed {
+        failure: TaskFailure,
+        data: Option<TaskData>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -360,16 +368,18 @@ impl TaskManager {
                         task.finished_at = Some(Local::now());
                         changed = true;
                     }
-                    TaskUpdate::Cancelled => {
+                    TaskUpdate::Cancelled { data } => {
                         task.status = TaskStatus::Cancelled;
+                        task.result = data;
                         task.failure = None;
                         task.progress = None;
                         task.cancel_token = None;
                         task.finished_at = Some(Local::now());
                         changed = true;
                     }
-                    TaskUpdate::Failed(failure) => {
+                    TaskUpdate::Failed { failure, data } => {
                         task.status = TaskStatus::Failed(failure.summary.clone());
+                        task.result = data;
                         task.failure = Some(failure);
                         task.progress = None;
                         task.cancel_token = None;
@@ -460,7 +470,7 @@ pub fn spawn_core_task<F, Fut>(
         let _ = forward_handle.await;
 
         let update = match result {
-            Ok(_data) if token.is_cancelled() => TaskUpdate::Cancelled,
+            Ok(data) if token.is_cancelled() => TaskUpdate::Cancelled { data: Some(data) },
             Ok(data) => {
                 let message = match &data {
                     TaskData::Duplicates(groups) => {
@@ -479,14 +489,27 @@ pub fn spawn_core_task<F, Fut>(
                             )
                         }
                     }
+                    TaskData::Deleted { deleted, errors } => {
+                        if errors.is_empty() {
+                            format!("Deleted {} file(s)", deleted.len())
+                        } else {
+                            format!("Deleted {} file(s), {} failed", deleted.len(), errors.len())
+                        }
+                    }
+                    TaskData::SmartMark { marks } => {
+                        format!("Marked {} file(s)", marks.len())
+                    }
                 };
                 TaskUpdate::Finished {
                     message,
                     data: Some(data),
                 }
             }
-            Err(_) if token.is_cancelled() => TaskUpdate::Cancelled,
-            Err(error) => TaskUpdate::Failed(TaskFailure::from_message(format!("{:#}", error))),
+            Err(_) if token.is_cancelled() => TaskUpdate::Cancelled { data: None },
+            Err(error) => TaskUpdate::Failed {
+                failure: TaskFailure::from_message(format!("{:#}", error)),
+                data: None,
+            },
         };
         let _ = event_tx.send(TaskEvent {
             task_id,
@@ -560,7 +583,10 @@ mod tests {
         });
         mgr.apply_event(TaskEvent {
             task_id: id1,
-            update: TaskUpdate::Failed(TaskFailure::from_message("boom")),
+            update: TaskUpdate::Failed {
+                failure: TaskFailure::from_message("boom"),
+                data: None,
+            },
         });
 
         assert_eq!(mgr.get(id1).unwrap().status, TaskStatus::Failed("boom".into()));
@@ -599,7 +625,7 @@ mod tests {
 
         mgr.apply_event(TaskEvent {
             task_id: id1,
-            update: TaskUpdate::Cancelled,
+            update: TaskUpdate::Cancelled { data: None },
         });
         assert_eq!(mgr.get(id1).unwrap().status, TaskStatus::Cancelled);
         assert_eq!(mgr.get(id2).unwrap().status, TaskStatus::Running);
@@ -616,7 +642,7 @@ mod tests {
         assert_eq!(mgr.find_active_duplicate(&kind), Some(id));
         mgr.apply_event(TaskEvent {
             task_id: id,
-            update: TaskUpdate::Cancelled,
+            update: TaskUpdate::Cancelled { data: None },
         });
         assert_eq!(mgr.find_active_duplicate(&kind), None);
     }

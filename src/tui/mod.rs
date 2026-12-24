@@ -1339,10 +1339,113 @@ mod tests {
         app.refresh().await?;
         app.selected_paths.insert(file_path.clone());
         app.delete_marked().await?;
+        assert_eq!(app.task_manager.tasks().len(), 1);
+        assert!(matches!(
+            &app.task_manager.tasks()[0].kind,
+            crate::tui::tasks::TaskKind::DeleteFiles { .. }
+        ));
+        for _ in 0..200 {
+            app.tick_tasks().await;
+            if !app.task_manager.tasks()[0].status.is_active() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         assert!(!file_path.exists());
         assert!(app.selected_paths.is_empty());
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
         assert!(app.notifications.current_message().unwrap_or("").contains("Deleted 1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delete_marked_partial_failure_keeps_failed_selection() -> Result<()> {
+        use crate::tui::tasks::TaskKind;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file_path = dir.path().join("remove_me.txt");
+        let missing_path = dir.path().join("missing.txt");
+        std::fs::write(&file_path, b"data")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        app.selected_paths.insert(file_path.clone());
+        app.selected_paths.insert(missing_path.clone());
+        app.delete_marked().await?;
+        assert!(matches!(
+            &app.task_manager.tasks()[0].kind,
+            TaskKind::DeleteFiles { .. }
+        ));
+        for _ in 0..200 {
+            app.tick_tasks().await;
+            if !app.task_manager.tasks()[0].status.is_active() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!file_path.exists());
+        assert!(!app.selected_paths.contains(&file_path));
+        assert!(app.selected_paths.contains(&missing_path));
+        let task = &app.task_manager.tasks()[0];
+        assert!(matches!(task.status, TaskStatus::Failed(_)));
+        assert!(matches!(task.result, Some(crate::core::TaskData::Deleted { .. })));
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("Task #1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_smart_mark_runs_as_task_and_applies_marks() -> Result<()> {
+        use crate::tui::tasks::TaskKind;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let old = dir.path().join("old.txt");
+        let new = dir.path().join("new.txt");
+        std::fs::write(&old, b"old")?;
+        std::fs::write(&new, b"new")?;
+        let old_time = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)?
+            .set_modified(old_time)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        app.view_mode = ViewMode::Duplicates;
+        app.duplicates = vec![("h".to_string(), vec![old.clone(), new.clone()])];
+        app.list_state.select(Some(0));
+        app.mark_smart(true).await?;
+        assert!(matches!(
+            &app.task_manager.tasks()[0].kind,
+            TaskKind::SmartMark { .. }
+        ));
+        for _ in 0..200 {
+            app.tick_tasks().await;
+            if !app.task_manager.tasks()[0].status.is_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.marked_paths.contains(&old));
+        assert!(!app.marked_paths.contains(&new));
+        assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
         Ok(())
     }
 

@@ -181,6 +181,13 @@ pub enum TaskData {
         completed: Vec<PathBuf>,
         errors: Vec<(PathBuf, String)>,
     },
+    Deleted {
+        deleted: Vec<PathBuf>,
+        errors: Vec<(PathBuf, String)>,
+    },
+    SmartMark {
+        marks: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]

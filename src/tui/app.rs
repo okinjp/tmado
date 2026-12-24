@@ -2672,6 +2672,8 @@ impl App {
         let type_label = match &task.kind {
             TaskKind::DuplicateSearch { .. } => "Duplicate Search",
             TaskKind::KeywordSearch { .. } => "Keyword Search",
+            TaskKind::DeleteFiles { .. } => "Delete Files",
+            TaskKind::SmartMark { .. } => "Smart Mark",
             TaskKind::Terminal { .. } => "Terminal",
             TaskKind::Action { .. } => "Action",
             TaskKind::BulkAction { .. } => "Bulk Action",
@@ -2869,6 +2871,43 @@ impl App {
                         details.push_str(&format!(
                             "   ... and {} more failed\n",
                             errors.len() - 10
+                        ));
+                    }
+                }
+                TaskData::Deleted { deleted, errors } => {
+                    details.push_str(&format!(
+                        "   {} deleted, {} failed.\n",
+                        deleted.len(),
+                        errors.len()
+                    ));
+                    for p in deleted.iter().take(10) {
+                        details.push_str(&format!("   - deleted: {}\n", p.display()));
+                    }
+                    if deleted.len() > 10 {
+                        details.push_str(&format!(
+                            "   ... and {} more deleted\n",
+                            deleted.len() - 10
+                        ));
+                    }
+                    for (p, error) in errors.iter().take(10) {
+                        details.push_str(&format!("   - failed: {}: {}\n", p.display(), error));
+                    }
+                    if errors.len() > 10 {
+                        details.push_str(&format!(
+                            "   ... and {} more failed\n",
+                            errors.len() - 10
+                        ));
+                    }
+                }
+                TaskData::SmartMark { marks } => {
+                    details.push_str(&format!("   {} path(s) marked.\n", marks.len()));
+                    for p in marks.iter().take(10) {
+                        details.push_str(&format!("   - {}\n", p.display()));
+                    }
+                    if marks.len() > 10 {
+                        details.push_str(&format!(
+                            "   ... and {} more marked\n",
+                            marks.len() - 10
                         ));
                     }
                 }
@@ -4123,62 +4162,78 @@ impl App {
     }
 
     pub async fn mark_smart(&mut self, leave_newest: bool) -> Result<()> {
-        self.explorer_revision = self.explorer_revision.wrapping_add(1);
-        if self.view_mode == ViewMode::Duplicates {
-            let idx = self.list_state.selected().unwrap_or(0);
-            if let Some((_, paths)) = self.duplicates.get(idx) {
-                let mut path_meta = Vec::new();
-                for p in paths {
-                    let meta = self.backend.get_metadata(p).await?;
-                    path_meta.push((p.clone(), meta.modified));
-                }
-                path_meta.sort_by(|a, b| a.1.cmp(&b.1));
-                let to_keep = if leave_newest { path_meta.last() } else { path_meta.first() };
-                if let Some((keep_p, _)) = to_keep {
-                    for p in paths { if p != keep_p { self.marked_paths.insert(p.clone()); } }
-                }
-            }
+        if self.view_mode != ViewMode::Duplicates {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    pub async fn delete_marked(&mut self) -> Result<()> {
-        self.explorer_revision = self.explorer_revision.wrapping_add(1);
-        let mut paths: HashSet<PathBuf> = self.marked_paths.drain().collect();
-        if self.view_mode == ViewMode::Explorer {
-            paths.extend(self.selected_paths.drain());
-        }
+        let idx = self.list_state.selected().unwrap_or(0);
+        let Some((_, paths)) = self.duplicates.get(idx).cloned() else {
+            return Ok(());
+        };
         if paths.is_empty() {
             return Ok(());
         }
-        let total = paths.len();
-        let mut deleted = HashSet::new();
-        let mut errors = Vec::new();
-        for p in paths {
-            match self.backend.delete_file(&p).await {
-                Ok(()) => { deleted.insert(p); }
-                Err(e) => { errors.push(format!("{}: {}", p.display(), e)); }
-            }
-        }
-        for (_, dup_paths) in &mut self.duplicates {
-            dup_paths.retain(|p| !deleted.contains(p));
-        }
-        self.duplicates.retain(|(_, dup_paths)| dup_paths.len() > 1);
-        if errors.is_empty() {
-            self.notify(NotificationLevel::Success, format!("Deleted {} file(s)", deleted.len()));
-        } else {
+        if let Some(task) = self.task_manager.tasks().iter().find(|task| {
+            task.status.is_active()
+                && matches!(
+                    &task.kind,
+                    TaskKind::SmartMark { paths: active, .. } if active == &paths
+                )
+        }) {
             self.notify(
                 NotificationLevel::Error,
-                format!(
-                    "Deleted {}/{}; failed: {}",
-                    deleted.len(),
-                    total,
-                    errors.join("; ")
-                ),
+                format!("Smart mark task already running (id {})", task.id),
             );
+            return Ok(());
         }
-        let _ = self.refresh().await;
-        Ok(())
+        let kind = TaskKind::SmartMark {
+            paths: paths.clone(),
+            leave_newest,
+        };
+        let host = self
+            .ssh_connection
+            .as_ref()
+            .map(|s| format!(" on {}", s.display_destination()))
+            .unwrap_or_default();
+        let description = format!(
+            "Smart mark {} file(s) [{}]{}",
+            paths.len(),
+            if leave_newest { "keep newest" } else { "keep oldest" },
+            host
+        );
+        self.submit_scan_task(kind, description)
+    }
+
+    pub async fn delete_marked(&mut self) -> Result<()> {
+        let mut paths: Vec<PathBuf> = self.marked_paths.iter().cloned().collect();
+        if self.view_mode == ViewMode::Explorer {
+            paths.extend(self.selected_paths.iter().cloned());
+        }
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if let Some(task) = self.task_manager.tasks().iter().find(|task| {
+            task.status.is_active()
+                && matches!(
+                    &task.kind,
+                    TaskKind::DeleteFiles { paths: active }
+                        if active.iter().any(|p| paths.contains(p))
+                )
+        }) {
+            self.notify(
+                NotificationLevel::Error,
+                format!("Delete task already running (id {})", task.id),
+            );
+            return Ok(());
+        }
+        let host = self
+            .ssh_connection
+            .as_ref()
+            .map(|s| format!(" on {}", s.display_destination()))
+            .unwrap_or_default();
+        let description = format!("Delete {} marked file(s){}", paths.len(), host);
+        self.submit_scan_task(TaskKind::DeleteFiles { paths }, description)
     }
 
     pub fn cancel_task(&mut self) {
@@ -4201,6 +4256,8 @@ impl App {
             TaskStatus::Running => match kind {
                 TaskKind::DuplicateSearch { .. }
                 | TaskKind::KeywordSearch { .. }
+                | TaskKind::DeleteFiles { .. }
+                | TaskKind::SmartMark { .. }
                 | TaskKind::BulkAction { .. }
                 | TaskKind::FileOperation { privileged: false, .. } => {
                     self.task_manager.mark_cancelling(id);
@@ -4535,6 +4592,156 @@ impl App {
                     },
                 );
             }
+            TaskKind::DeleteFiles { paths } => {
+                let work_token = token.clone();
+                tokio::spawn(async move {
+                    let total = paths.len();
+                    let mut deleted = Vec::new();
+                    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                    let _ = event_tx.send(TaskEvent {
+                        task_id: id,
+                        update: TaskUpdate::Progress(TaskProgress {
+                            phase: "Deleting".to_string(),
+                            current: 0,
+                            total: total as u64,
+                            message: format!("Deleting {} file(s)...", total),
+                        }),
+                    });
+                    for (idx, path) in paths.iter().enumerate() {
+                        if work_token.is_cancelled() {
+                            break;
+                        }
+                        let _ = event_tx.send(TaskEvent {
+                            task_id: id,
+                            update: TaskUpdate::Progress(TaskProgress {
+                                phase: "Deleting".to_string(),
+                                current: (idx + 1) as u64,
+                                total: total as u64,
+                                message: format!("Deleting {}", path.display()),
+                            }),
+                        });
+                        match backend.delete_file(path).await {
+                            Ok(()) => deleted.push(path.clone()),
+                            Err(error) => {
+                                errors.push((path.clone(), format!("{:#}", error)));
+                            }
+                        }
+                    }
+                    let data = TaskData::Deleted { deleted, errors };
+                    let update = if work_token.is_cancelled() {
+                        TaskUpdate::Cancelled { data: Some(data) }
+                    } else {
+                        match &data {
+                            TaskData::Deleted { deleted, errors } if errors.is_empty() => {
+                                TaskUpdate::Finished {
+                                    message: format!("Deleted {} file(s)", deleted.len()),
+                                    data: Some(data),
+                                }
+                            }
+                            TaskData::Deleted { deleted, errors } => {
+                                let detail = errors
+                                    .iter()
+                                    .map(|(path, error)| format!("{}: {}", path.display(), error))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                TaskUpdate::Failed {
+                                    failure: TaskFailure::new(
+                                        format!(
+                                            "Deleted {}/{}; {} failed",
+                                            deleted.len(),
+                                            total,
+                                            errors.len()
+                                        ),
+                                        (!detail.is_empty()).then_some(detail),
+                                    ),
+                                    data: Some(data),
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+                    let _ = event_tx.send(TaskEvent { task_id: id, update });
+                });
+            }
+            TaskKind::SmartMark { paths, leave_newest } => {
+                let work_token = token.clone();
+                tokio::spawn(async move {
+                    let total = paths.len();
+                    let mut metas = Vec::with_capacity(total);
+                    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                    let _ = event_tx.send(TaskEvent {
+                        task_id: id,
+                        update: TaskUpdate::Progress(TaskProgress {
+                            phase: "SmartMark".to_string(),
+                            current: 0,
+                            total: total as u64,
+                            message: format!("Calculating smart marks (0/{})...", total),
+                        }),
+                    });
+                    for (idx, path) in paths.iter().enumerate() {
+                        if work_token.is_cancelled() {
+                            break;
+                        }
+                        let _ = event_tx.send(TaskEvent {
+                            task_id: id,
+                            update: TaskUpdate::Progress(TaskProgress {
+                                phase: "SmartMark".to_string(),
+                                current: (idx + 1) as u64,
+                                total: total as u64,
+                                message: format!(
+                                    "Calculating smart marks ({}/{})...",
+                                    idx + 1,
+                                    total
+                                ),
+                            }),
+                        });
+                        match backend.get_metadata(path).await {
+                            Ok(meta) => metas.push((path.clone(), meta.modified)),
+                            Err(error) => {
+                                errors.push((path.clone(), format!("{:#}", error)));
+                            }
+                        }
+                    }
+                    let update = if work_token.is_cancelled() {
+                        TaskUpdate::Cancelled { data: None }
+                    } else if !errors.is_empty() {
+                        let detail = errors
+                            .iter()
+                            .map(|(path, error)| format!("{}: {}", path.display(), error))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        TaskUpdate::Failed {
+                            failure: TaskFailure::new(
+                                format!("Smart mark failed for {} path(s)", errors.len()),
+                                Some(detail),
+                            ),
+                            data: None,
+                        }
+                    } else {
+                        metas.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                        let keep = if leave_newest {
+                            metas.last().map(|(path, _)| path.clone())
+                        } else {
+                            metas.first().map(|(path, _)| path.clone())
+                        };
+                        let marks: Vec<PathBuf> = metas
+                            .into_iter()
+                            .filter_map(|(path, _)| {
+                                if Some(&path) != keep.as_ref() {
+                                    Some(path)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        TaskUpdate::Finished {
+                            message: format!("Marked {} file(s)", marks.len()),
+                            data: Some(TaskData::SmartMark { marks }),
+                        }
+                    };
+                    let _ = event_tx.send(TaskEvent { task_id: id, update });
+                });
+            }
             TaskKind::BulkAction { commands, .. } => {
                 let work_token = token.clone();
                 let ssh_spec = self.ssh_connection.clone();
@@ -4546,7 +4753,7 @@ impl App {
                     };
                     for (i, cmd) in commands.iter().enumerate() {
                         if work_token.is_cancelled() {
-                            final_update = TaskUpdate::Cancelled;
+                            final_update = TaskUpdate::Cancelled { data: None };
                             break;
                         }
                         let _ = event_tx.send(TaskEvent {
@@ -4570,31 +4777,37 @@ impl App {
                         };
                         match run_captured_command(command, &work_token).await {
                             Err(error) => {
-                                final_update = TaskUpdate::Failed(TaskFailure::new(
-                                    format!("Command failed to start: {}", error),
-                                    Some(format!("Command: {}", cmd)),
-                                ));
+                                final_update = TaskUpdate::Failed {
+                                    failure: TaskFailure::new(
+                                        format!("Command failed to start: {}", error),
+                                        Some(format!("Command: {}", cmd)),
+                                    ),
+                                    data: None,
+                                };
                                 break;
                             }
                             Ok(captured) if captured.status.is_none() => {
-                                final_update = TaskUpdate::Cancelled;
+                                final_update = TaskUpdate::Cancelled { data: None };
                                 break;
                             }
                             Ok(captured) => {
                                 let status = captured.status.expect("checked above");
                                 if !status.success() {
                                     let detail = captured_output_detail(cmd, &captured);
-                                    final_update = TaskUpdate::Failed(TaskFailure::new(
-                                        format!("Command failed ({}): {}", status, cmd),
-                                        detail,
-                                    ));
+                                    final_update = TaskUpdate::Failed {
+                                        failure: TaskFailure::new(
+                                            format!("Command failed ({}): {}", status, cmd),
+                                            detail,
+                                        ),
+                                        data: None,
+                                    };
                                     break;
                                 }
                             }
                         }
                     }
                     if work_token.is_cancelled() {
-                        final_update = TaskUpdate::Cancelled;
+                        final_update = TaskUpdate::Cancelled { data: None };
                     }
                     let _ = event_tx.send(TaskEvent {
                         task_id: id,
@@ -4725,7 +4938,10 @@ impl App {
                     self.notify(NotificationLevel::Error, "Terminal is no longer running");
                 }
             }
-            TaskKind::BulkAction { .. } | TaskKind::FileOperation { .. } => {
+            TaskKind::BulkAction { .. }
+            | TaskKind::FileOperation { .. }
+            | TaskKind::DeleteFiles { .. }
+            | TaskKind::SmartMark { .. } => {
                 self.notify(
                     NotificationLevel::Info,
                     "Task result is shown in Task Details",
@@ -4833,7 +5049,7 @@ impl App {
                 );
                 self.apply_task_event(TaskEvent {
                     task_id: job.id,
-                    update: TaskUpdate::Failed(failure),
+                    update: TaskUpdate::Failed { failure, data: None },
                 });
             }
         }
@@ -5636,7 +5852,7 @@ impl App {
 
     fn apply_task_event(&mut self, event: TaskEvent) -> bool {
         let failure = match &event.update {
-            TaskUpdate::Failed(failure) => Some(failure.clone()),
+            TaskUpdate::Failed { failure, .. } => Some(failure.clone()),
             _ => None,
         };
         let task_id = event.task_id;
@@ -5649,60 +5865,99 @@ impl App {
         changed
     }
 
+    fn apply_task_result_data(&mut self, data: &TaskData) {
+        match data {
+            TaskData::FileOperation {
+                operation,
+                completed,
+                errors,
+            } => {
+                let completed_set: HashSet<PathBuf> = completed.iter().cloned().collect();
+                if *operation == BackendOperationKind::Delete {
+                    self.marked_paths.retain(|p| !completed_set.contains(p));
+                    self.selected_paths.retain(|p| !completed_set.contains(p));
+                    for (_, paths) in &mut self.duplicates {
+                        paths.retain(|p| !completed_set.contains(p));
+                    }
+                    self.duplicates.retain(|(_, paths)| paths.len() > 1);
+                    self.search_results.retain(|p| !completed_set.contains(p));
+                } else if matches!(
+                    operation,
+                    BackendOperationKind::Move | BackendOperationKind::Rename
+                ) {
+                    self.marked_paths.retain(|p| !completed_set.contains(p));
+                    self.selected_paths.retain(|p| !completed_set.contains(p));
+                }
+                if !errors.is_empty() {
+                    let summary = errors
+                        .iter()
+                        .take(3)
+                        .map(|(path, error)| format!("{}: {}", path.display(), error))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let suffix = if errors.len() > 3 { " ..." } else { "" };
+                    self.notify(
+                        NotificationLevel::Warning,
+                        format!(
+                            "{} partially failed: {} failed ({}{})",
+                            operation.as_str(),
+                            errors.len(),
+                            summary,
+                            suffix
+                        ),
+                    );
+                }
+                self.pending_refresh = true;
+            }
+            TaskData::Deleted { deleted, .. } => {
+                let deleted_set: HashSet<PathBuf> = deleted.iter().cloned().collect();
+                self.marked_paths.retain(|p| !deleted_set.contains(p));
+                self.selected_paths.retain(|p| !deleted_set.contains(p));
+                for (_, paths) in &mut self.duplicates {
+                    paths.retain(|p| !deleted_set.contains(p));
+                }
+                self.duplicates.retain(|(_, paths)| paths.len() > 1);
+                self.search_results.retain(|p| !deleted_set.contains(p));
+                self.pending_refresh = true;
+            }
+            TaskData::SmartMark { marks } => {
+                for path in marks {
+                    self.marked_paths.insert(path.clone());
+                }
+                self.explorer_revision = self.explorer_revision.wrapping_add(1);
+            }
+            TaskData::Duplicates(_) | TaskData::Search(_) => {}
+        }
+    }
+
     pub fn process_task_events(&mut self) -> bool {
         let events = self.task_manager.process_events();
         let changed = !events.is_empty();
         for event in events {
-            match event.update.clone() {
-                TaskUpdate::Failed(failure) => {
-                    self.notify_task_failure(event.task_id, &failure);
-                }
+            let finished_deleted = match &event.update {
                 TaskUpdate::Finished {
-                    data: Some(TaskData::FileOperation {
-                        operation,
-                        completed,
-                        errors,
-                    }),
+                    data: Some(TaskData::Deleted { deleted, errors }),
                     ..
-                } => {
-                    let completed_set: HashSet<PathBuf> = completed.into_iter().collect();
-                    if operation == BackendOperationKind::Delete {
-                        self.marked_paths.retain(|p| !completed_set.contains(p));
-                        self.selected_paths.retain(|p| !completed_set.contains(p));
-                        for (_, paths) in &mut self.duplicates {
-                            paths.retain(|p| !completed_set.contains(p));
-                        }
-                        self.duplicates.retain(|(_, paths)| paths.len() > 1);
-                        self.search_results.retain(|p| !completed_set.contains(p));
-                    } else if matches!(
-                        operation,
-                        BackendOperationKind::Move | BackendOperationKind::Rename
-                    ) {
-                        self.marked_paths.retain(|p| !completed_set.contains(p));
-                        self.selected_paths.retain(|p| !completed_set.contains(p));
-                    }
-                    if !errors.is_empty() {
-                        let summary = errors
-                            .iter()
-                            .take(3)
-                            .map(|(path, error)| format!("{}: {}", path.display(), error))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let suffix = if errors.len() > 3 { " ..." } else { "" };
-                        self.notify(
-                            NotificationLevel::Warning,
-                            format!(
-                                "{} partially failed: {} failed ({}{})",
-                                operation.as_str(),
-                                errors.len(),
-                                summary,
-                                suffix
-                            ),
-                        );
-                    }
-                    self.pending_refresh = true;
-                }
-                _ => {}
+                } if errors.is_empty() => Some(deleted.len()),
+                _ => None,
+            };
+            let result_data = match &event.update {
+                TaskUpdate::Finished { data, .. }
+                | TaskUpdate::Failed { data, .. }
+                | TaskUpdate::Cancelled { data } => data.clone(),
+                TaskUpdate::Progress(_) => None,
+            };
+            if let Some(data) = result_data.as_ref() {
+                self.apply_task_result_data(data);
+            }
+            if let TaskUpdate::Failed { failure, .. } = &event.update {
+                self.notify_task_failure(event.task_id, failure);
+            }
+            if let Some(deleted) = finished_deleted {
+                self.notify(
+                    NotificationLevel::Success,
+                    format!("Deleted {} file(s)", deleted),
+                );
             }
         }
         changed
@@ -5830,10 +6085,13 @@ impl App {
                 } else {
                     Some(format!("Terminal output (tail):\n{}", tail))
                 };
-                TaskUpdate::Failed(TaskFailure::new(
-                    format!("Terminal exited with code {}", code),
-                    detail,
-                ))
+                TaskUpdate::Failed {
+                    failure: TaskFailure::new(
+                        format!("Terminal exited with code {}", code),
+                        detail,
+                    ),
+                    data: None,
+                }
             };
             self.apply_task_event(TaskEvent { task_id: id, update });
             if was_active {
