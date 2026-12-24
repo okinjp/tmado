@@ -121,10 +121,10 @@ tmado.toml.sample    全設定のコメント付きサンプル
 | データ | パス | 扱い |
 |---|---|---|
 | ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | disposable。削除可 |
-| OneDrive トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`） | 状態データ。Unix は `0600` |
+| OneDrive トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時: macOS `~/Library/Application Support/tmado/onedrive_token.json`、その他 `~/.local/state/tmado/onedrive_token.json`） | 状態データ。Unix は `0600` |
 
 - 詳細は [`docs/cache-storage-design.md`](docs/cache-storage-design.md) を参照してください。
-- 旧 `metadata.db` / `./dd4x_cache.db` / 旧トークン配置からの移行フォールバックはありません（公開前の方針）。
+- 旧 `metadata.db` / `./dd4x_cache.db` / 旧 `~/.cache/tmado/onedrive_token.json` からの移行フォールバックはありません（公開前の方針）。macOS の旧 `~/.local/state/tmado/onedrive_token.json` は読み込み時のみフォールバックします。
 - 新しい実行時ファイルを追加する場合は `src/core/paths.rs` にパス解決を追加し、キャッシュと状態データの性質を分けてください。
 
 ## 拡張ガイド
