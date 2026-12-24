@@ -1,14 +1,14 @@
 use super::{
-    BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions,
-    OperationContext, StorageBackend,
+    BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions, OperationContext,
+    StorageBackend,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use serde::Deserialize;
 
 pub struct RcloneBackend {
     remote: String,
@@ -35,7 +35,11 @@ impl RcloneBackend {
             entries.push(FileMetadata {
                 path: base_path.join(&item.name),
                 display_name: None,
-                size: if item.is_dir { 0 } else { item.size.max(0) as u64 },
+                size: if item.is_dir {
+                    0
+                } else {
+                    item.size.max(0) as u64
+                },
                 is_dir: item.is_dir,
                 is_symlink: false,
                 modified: item.mod_time,
@@ -46,11 +50,8 @@ impl RcloneBackend {
     }
 
     async fn run_rclone(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("rclone")
-            .args(args)
-            .output()
-            .await?;
-        
+        let output = Command::new("rclone").args(args).output().await?;
+
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         } else {
@@ -187,16 +188,16 @@ impl StorageBackend for RcloneBackend {
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
         let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
         let entries = self.list_directory(&parent.to_path_buf()).await?;
-        entries.into_iter()
-            .find(|e| {
-                e.path.file_name() == path.file_name()
-            })
+        entries
+            .into_iter()
+            .find(|e| e.path.file_name() == path.file_name())
             .ok_or_else(|| anyhow!("File not found in rclone: {:?}", path))
     }
 
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String> {
         let meta = self.get_metadata(path).await?;
-        meta.hash.ok_or_else(|| anyhow!("No hash available from rclone for {:?}", path))
+        meta.hash
+            .ok_or_else(|| anyhow!("No hash available from rclone for {:?}", path))
     }
 
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
@@ -205,7 +206,7 @@ impl StorageBackend for RcloneBackend {
             .args(["cat", &full_path])
             .output()
             .await?;
-        
+
         if output.status.success() {
             Ok(output.stdout)
         } else {
@@ -219,7 +220,14 @@ impl StorageBackend for RcloneBackend {
         let offset_str = offset.to_string();
         let count_str = length.to_string();
         let output = Command::new("rclone")
-            .args(["cat", "--offset", &offset_str, "--count", &count_str, &full_path])
+            .args([
+                "cat",
+                "--offset",
+                &offset_str,
+                "--count",
+                &count_str,
+                &full_path,
+            ])
             .output()
             .await?;
         if output.status.success() {
@@ -236,7 +244,7 @@ impl StorageBackend for RcloneBackend {
             .args(["rcat", &full_path])
             .stdin(std::process::Stdio::piped())
             .spawn()?;
-        
+
         use tokio::io::AsyncWriteExt;
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(data).await?;
@@ -257,7 +265,7 @@ impl StorageBackend for RcloneBackend {
             .args(["deletefile", &full_path])
             .status()
             .await?;
-        
+
         if status.success() {
             Ok(())
         } else {
@@ -309,7 +317,9 @@ impl StorageBackend for RcloneBackend {
         }
         let full_from = self.full_path(from);
         let full_to = self.full_path(to);
-        self.run_rclone(&["moveto", &full_from, &full_to]).await.map(|_| ())
+        self.run_rclone(&["moveto", &full_from, &full_to])
+            .await
+            .map(|_| ())
     }
 
     async fn delete_entry(
@@ -457,7 +467,10 @@ mod tests {
         let backend = RcloneBackend::new("myremote".to_string());
         assert_eq!(backend.full_path(std::path::Path::new("/")), "myremote:");
         assert_eq!(backend.full_path(std::path::Path::new("")), "myremote:");
-        assert_eq!(backend.full_path(std::path::Path::new("foo/bar")), "myremote:foo/bar");
+        assert_eq!(
+            backend.full_path(std::path::Path::new("foo/bar")),
+            "myremote:foo/bar"
+        );
     }
 
     #[test]

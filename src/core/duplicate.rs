@@ -1,9 +1,9 @@
+use crate::core::{cache::Cache, ProgressUpdate, StorageBackend};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use crate::core::{StorageBackend, ProgressUpdate, cache::Cache};
 
 pub struct DuplicateDetector {
     cache: Cache,
@@ -31,7 +31,9 @@ impl DuplicateDetector {
         let mut stack = vec![root.clone()];
         let mut file_count = 0;
         while let Some(current_path) = stack.pop() {
-            if cancel_token.is_cancelled() { return Ok(HashMap::new()); }
+            if cancel_token.is_cancelled() {
+                return Ok(HashMap::new());
+            }
             let entries = backend.list_directory(&current_path).await?;
             for entry in entries {
                 if entry.is_dir {
@@ -61,7 +63,9 @@ impl DuplicateDetector {
         let mut processed = 0;
 
         for (_size, paths) in potential_dupes {
-            if cancel_token.is_cancelled() { return Ok(HashMap::new()); }
+            if cancel_token.is_cancelled() {
+                return Ok(HashMap::new());
+            }
             processed += 1;
             if let Some(ref tx) = progress_tx {
                 let _ = tx.send(ProgressUpdate::Running {
@@ -72,7 +76,9 @@ impl DuplicateDetector {
             }
 
             for path in paths {
-                if cancel_token.is_cancelled() { return Ok(HashMap::new()); }
+                if cancel_token.is_cancelled() {
+                    return Ok(HashMap::new());
+                }
                 let scope = backend.scope_id_for_path(path);
                 let meta = match backend.get_metadata(path).await {
                     Ok(meta) => meta,
@@ -81,7 +87,10 @@ impl DuplicateDetector {
                         continue;
                     }
                 };
-                let hash = if let Some(cached_hash) = self.cache.get_hash_scoped(&scope, path, meta.size, meta.modified) {
+                let hash = if let Some(cached_hash) =
+                    self.cache
+                        .get_hash_scoped(&scope, path, meta.size, meta.modified)
+                {
                     cached_hash
                 } else {
                     let new_hash = match backend
@@ -97,7 +106,13 @@ impl DuplicateDetector {
                             continue;
                         }
                     };
-                    self.cache.update_hash_scoped(&scope, path, meta.size, meta.modified, &new_hash);
+                    self.cache.update_hash_scoped(
+                        &scope,
+                        path,
+                        meta.size,
+                        meta.modified,
+                        &new_hash,
+                    );
                     new_hash
                 };
                 duplicates.entry(hash).or_default().push(path.clone());
@@ -132,7 +147,14 @@ mod tests {
         fs::write(&file2, b"duplicate content").await?;
         fs::write(&file3, b"unique content").await?;
 
-        let duplicates = detector.find_duplicates(&backend, &dir.path().to_path_buf(), None, CancellationToken::new()).await?;
+        let duplicates = detector
+            .find_duplicates(
+                &backend,
+                &dir.path().to_path_buf(),
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
 
         assert_eq!(duplicates.len(), 1);
         let paths = duplicates.values().next().unwrap();
@@ -156,7 +178,12 @@ mod tests {
         std::os::unix::fs::symlink(dir.path(), sub.join("loop"))?;
 
         let duplicates = detector
-            .find_duplicates(&backend, &dir.path().to_path_buf(), None, CancellationToken::new())
+            .find_duplicates(
+                &backend,
+                &dir.path().to_path_buf(),
+                None,
+                CancellationToken::new(),
+            )
             .await?;
 
         assert_eq!(duplicates.len(), 1);
@@ -176,7 +203,12 @@ mod tests {
         fs::write(&file1, b"same").await?;
         std::os::unix::fs::symlink(&file1, &link)?;
         let duplicates = detector
-            .find_duplicates(&backend, &dir.path().to_path_buf(), None, CancellationToken::new())
+            .find_duplicates(
+                &backend,
+                &dir.path().to_path_buf(),
+                None,
+                CancellationToken::new(),
+            )
             .await?;
         assert!(duplicates.is_empty());
         Ok(())
@@ -199,5 +231,4 @@ mod tests {
         assert!(duplicates.is_empty());
         Ok(())
     }
-
 }

@@ -1,7 +1,7 @@
 use crate::core::config::SshConfig;
 use crate::core::{
-    expand_path, BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind,
-    FileMetadata, MoveOptions, OperationContext, PreviewPolicy, StorageBackend,
+    expand_path, BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind, FileMetadata,
+    MoveOptions, OperationContext, PreviewPolicy, StorageBackend,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -295,8 +295,8 @@ pub fn validate_ssh_raw_arg(arg: &str) -> Result<()> {
         );
     }
     const SEPARATE_VALUE_FLAGS: &[&str] = &[
-        "-o", "-i", "-F", "-J", "-l", "-p", "-L", "-R", "-D", "-W", "-b", "-c", "-E", "-e",
-        "-I", "-m", "-O", "-Q", "-S", "-w", "-B",
+        "-o", "-i", "-F", "-J", "-l", "-p", "-L", "-R", "-D", "-W", "-b", "-c", "-E", "-e", "-I",
+        "-m", "-O", "-Q", "-S", "-w", "-B",
     ];
     if SEPARATE_VALUE_FLAGS.contains(&arg) {
         anyhow::bail!(
@@ -450,7 +450,11 @@ pub fn sudo_wrap_command(command: &str) -> String {
 }
 
 pub fn remote_command_in_dir(cwd: &Path, command: &str) -> String {
-    format!("cd -- {} && {}", shell_quote(&path_for_remote(cwd)), command)
+    format!(
+        "cd -- {} && {}",
+        shell_quote(&path_for_remote(cwd)),
+        command
+    )
 }
 
 pub fn remote_shell_command(cwd: &Path, shell_config: Option<&str>) -> String {
@@ -462,11 +466,7 @@ pub fn remote_shell_command(cwd: &Path, shell_config: Option<&str>) -> String {
     )
 }
 
-pub fn remote_editor_command(
-    cwd: &Path,
-    editor_config: Option<&str>,
-    target: &Path,
-) -> String {
+pub fn remote_editor_command(cwd: &Path, editor_config: Option<&str>, target: &Path) -> String {
     let editor = editor_config.unwrap_or("\"${EDITOR:-vim}\"");
     format!(
         "cd -- {} && {} {}",
@@ -589,16 +589,28 @@ pub trait RemoteSftp: Send + Sync {
     async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError>;
     async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError>;
     async fn mkdir(&self, _path: &str) -> std::result::Result<(), SftpError> {
-        Err(SftpError::Protocol("MKDIR is not supported by this SFTP transport".to_string()))
+        Err(SftpError::Protocol(
+            "MKDIR is not supported by this SFTP transport".to_string(),
+        ))
     }
     async fn rmdir(&self, _path: &str) -> std::result::Result<(), SftpError> {
-        Err(SftpError::Protocol("RMDIR is not supported by this SFTP transport".to_string()))
+        Err(SftpError::Protocol(
+            "RMDIR is not supported by this SFTP transport".to_string(),
+        ))
     }
     async fn rename(&self, _from: &str, _to: &str) -> std::result::Result<(), SftpError> {
-        Err(SftpError::Protocol("RENAME is not supported by this SFTP transport".to_string()))
+        Err(SftpError::Protocol(
+            "RENAME is not supported by this SFTP transport".to_string(),
+        ))
     }
-    async fn set_stat(&self, _path: &str, _attrs: &SftpAttrs) -> std::result::Result<(), SftpError> {
-        Err(SftpError::Protocol("SETSTAT is not supported by this SFTP transport".to_string()))
+    async fn set_stat(
+        &self,
+        _path: &str,
+        _attrs: &SftpAttrs,
+    ) -> std::result::Result<(), SftpError> {
+        Err(SftpError::Protocol(
+            "SETSTAT is not supported by this SFTP transport".to_string(),
+        ))
     }
     async fn hash_file(&self, path: &str) -> std::result::Result<String, SftpError>;
     async fn read_link(&self, path: &str) -> std::result::Result<String, SftpError>;
@@ -772,9 +784,9 @@ impl SftpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|e| {
-            SftpError::Transport(format!("failed to start ssh: {}", e))
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|e| SftpError::Transport(format!("failed to start ssh: {}", e)))?;
         let stdin = child
             .stdin
             .take()
@@ -1103,9 +1115,7 @@ impl SftpClient {
                         .into_iter()
                         .next()
                         .map(|entry| SftpResult::Text(entry.name))
-                        .ok_or_else(|| {
-                            SftpError::Protocol("empty READLINK response".to_string())
-                        }),
+                        .ok_or_else(|| SftpError::Protocol("empty READLINK response".to_string())),
                     other => Err(SftpError::Protocol(format!(
                         "unexpected READLINK response: {:?}",
                         other
@@ -1370,7 +1380,10 @@ impl SftpPool {
 #[async_trait]
 impl RemoteSftp for SftpPool {
     async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
-        match self.execute(SftpCommand::RealPath(path.to_string())).await? {
+        match self
+            .execute(SftpCommand::RealPath(path.to_string()))
+            .await?
+        {
             SftpResult::Text(text) => Ok(text),
             other => Err(SftpError::Protocol(format!(
                 "unexpected REALPATH result: {:?}",
@@ -1443,11 +1456,7 @@ impl RemoteSftp for SftpPool {
         length: u64,
     ) -> std::result::Result<Vec<u8>, SftpError> {
         match self
-            .execute(SftpCommand::ReadRange(
-                path.to_string(),
-                offset,
-                length,
-            ))
+            .execute(SftpCommand::ReadRange(path.to_string(), offset, length))
             .await?
         {
             SftpResult::Data(data) => Ok(data),
@@ -1538,7 +1547,10 @@ impl RemoteSftp for SftpPool {
     }
 
     async fn read_link(&self, path: &str) -> std::result::Result<String, SftpError> {
-        match self.execute(SftpCommand::ReadLink(path.to_string())).await? {
+        match self
+            .execute(SftpCommand::ReadLink(path.to_string()))
+            .await?
+        {
             SftpResult::Text(text) => Ok(text),
             other => Err(SftpError::Protocol(format!(
                 "unexpected READLINK result: {:?}",
@@ -1608,11 +1620,7 @@ impl SshBackend {
         FileMetadata {
             path: path.to_path_buf(),
             display_name: None,
-            size: if is_dir {
-                0
-            } else {
-                attrs.size.unwrap_or(0)
-            },
+            size: if is_dir { 0 } else { attrs.size.unwrap_or(0) },
             is_dir,
             is_symlink,
             modified,
@@ -1637,8 +1645,7 @@ impl SshBackend {
                         meta.size = size;
                     }
                     if let Some(mtime) = target.mtime {
-                        meta.modified =
-                            DateTime::<Utc>::from_timestamp(mtime as i64, 0);
+                        meta.modified = DateTime::<Utc>::from_timestamp(mtime as i64, 0);
                     }
                 }
             }
@@ -1687,12 +1694,13 @@ impl SshBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let resolved = match tokio::time::timeout(Duration::from_millis(1500), command.output()).await {
-            Ok(Ok(output)) if output.status.success() => {
-                parse_getent_name(&String::from_utf8_lossy(&output.stdout))
-            }
-            _ => None,
-        };
+        let resolved =
+            match tokio::time::timeout(Duration::from_millis(1500), command.output()).await {
+                Ok(Ok(output)) if output.status.success() => {
+                    parse_getent_name(&String::from_utf8_lossy(&output.stdout))
+                }
+                _ => None,
+            };
         self.name_cache
             .lock()
             .unwrap()
@@ -1707,7 +1715,11 @@ impl SshBackend {
             return Ok(id);
         }
         if !self.resolve_remote_names {
-            anyhow::bail!("{} names require numeric ids in test mode: '{}'", if user { "user" } else { "group" }, name);
+            anyhow::bail!(
+                "{} names require numeric ids in test mode: '{}'",
+                if user { "user" } else { "group" },
+                name
+            );
         }
         let lookup = if user {
             format!("getent passwd {}", shell_quote(name))
@@ -1723,10 +1735,20 @@ impl SshBackend {
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_millis(2000), command.output())
             .await
-            .map_err(|_| anyhow!("Timed out resolving remote {} '{}'", if user { "user" } else { "group" }, name))?
+            .map_err(|_| {
+                anyhow!(
+                    "Timed out resolving remote {} '{}'",
+                    if user { "user" } else { "group" },
+                    name
+                )
+            })?
             .map_err(|e| anyhow!("Failed to run ssh for id lookup: {}", e))?;
         if !output.status.success() {
-            anyhow::bail!("Unknown remote {} '{}'", if user { "user" } else { "group" }, name);
+            anyhow::bail!(
+                "Unknown remote {} '{}'",
+                if user { "user" } else { "group" },
+                name
+            );
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let line = text.lines().next().unwrap_or("");
@@ -1736,7 +1758,13 @@ impl SshBackend {
             line.split(':').nth(2)
         };
         raw.and_then(|v| v.trim().parse::<u32>().ok())
-            .ok_or_else(|| anyhow!("Unknown remote {} '{}'", if user { "user" } else { "group" }, name))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Unknown remote {} '{}'",
+                    if user { "user" } else { "group" },
+                    name
+                )
+            })
     }
 
     fn is_dir_attrs(attrs: &SftpAttrs) -> bool {
@@ -1771,7 +1799,11 @@ impl SshBackend {
                         Err(SftpError::Status { .. }) => {
                             // Another process may have created it, or this is a
                             // server that rejects mkdir on an existing dir.
-                            let attrs = self.ops.lstat(&candidate).await.map_err(anyhow::Error::from)?;
+                            let attrs = self
+                                .ops
+                                .lstat(&candidate)
+                                .await
+                                .map_err(anyhow::Error::from)?;
                             if !Self::is_dir_attrs(&attrs) {
                                 anyhow::bail!("Cannot create directory: {}", candidate);
                             }
@@ -1800,15 +1832,26 @@ impl SshBackend {
         }
         if is_dir {
             if !recursive {
-                let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+                let entries = self
+                    .ops
+                    .list_dir(&remote)
+                    .await
+                    .map_err(anyhow::Error::from)?;
                 let has_children = entries
                     .iter()
                     .any(|e| e.name != "." && e.name != ".." && !e.name.is_empty());
                 if has_children {
-                    anyhow::bail!("Directory is not empty (recursive=false): {}", path.display());
+                    anyhow::bail!(
+                        "Directory is not empty (recursive=false): {}",
+                        path.display()
+                    );
                 }
             } else {
-                let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+                let entries = self
+                    .ops
+                    .list_dir(&remote)
+                    .await
+                    .map_err(anyhow::Error::from)?;
                 for entry in entries {
                     if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
                         continue;
@@ -1819,7 +1862,10 @@ impl SshBackend {
             }
             self.ops.rmdir(&remote).await.map_err(anyhow::Error::from)?;
         } else {
-            self.ops.remove_file(&remote).await.map_err(anyhow::Error::from)?;
+            self.ops
+                .remove_file(&remote)
+                .await
+                .map_err(anyhow::Error::from)?;
         }
         *current = current.saturating_add(1);
         ctx.report(*current, 0, format!("Removing {}", path.display()));
@@ -1837,7 +1883,11 @@ impl SshBackend {
         ctx.check_cancel()?;
         let src_remote = path_for_remote(src);
         let dest_remote = path_for_remote(dest);
-        let attrs = self.ops.lstat(&src_remote).await.map_err(anyhow::Error::from)?;
+        let attrs = self
+            .ops
+            .lstat(&src_remote)
+            .await
+            .map_err(anyhow::Error::from)?;
         let is_dir = Self::is_dir_attrs(&attrs);
         if is_dir {
             if !options.recursive {
@@ -1850,14 +1900,24 @@ impl SshBackend {
                         anyhow::bail!("Destination already exists: {}", dest.display());
                     }
                     self.delete_recursive(dest, true, ctx, current).await?;
-                    self.ops.mkdir(&dest_remote).await.map_err(anyhow::Error::from)?;
+                    self.ops
+                        .mkdir(&dest_remote)
+                        .await
+                        .map_err(anyhow::Error::from)?;
                 } else if !options.overwrite {
                     anyhow::bail!("Destination already exists: {}", dest.display());
                 }
             } else {
-                self.ops.mkdir(&dest_remote).await.map_err(anyhow::Error::from)?;
+                self.ops
+                    .mkdir(&dest_remote)
+                    .await
+                    .map_err(anyhow::Error::from)?;
             }
-            let entries = self.ops.list_dir(&src_remote).await.map_err(anyhow::Error::from)?;
+            let entries = self
+                .ops
+                .list_dir(&src_remote)
+                .await
+                .map_err(anyhow::Error::from)?;
             for entry in entries {
                 if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
                     continue;
@@ -1872,29 +1932,52 @@ impl SshBackend {
                 .await?;
             }
             if let Some(permissions) = attrs.permissions {
-                let _ = self.ops.set_stat(&dest_remote, &SftpAttrs {
-                    permissions: Some(permissions),
-                    ..SftpAttrs::default()
-                }).await;
+                let _ = self
+                    .ops
+                    .set_stat(
+                        &dest_remote,
+                        &SftpAttrs {
+                            permissions: Some(permissions),
+                            ..SftpAttrs::default()
+                        },
+                    )
+                    .await;
             }
         } else {
             if self.ops.lstat(&dest_remote).await.is_ok() {
                 if !options.overwrite {
                     anyhow::bail!("Destination already exists: {}", dest.display());
                 }
-                let existing = self.ops.lstat(&dest_remote).await.map_err(anyhow::Error::from)?;
+                let existing = self
+                    .ops
+                    .lstat(&dest_remote)
+                    .await
+                    .map_err(anyhow::Error::from)?;
                 if Self::is_dir_attrs(&existing) {
                     Box::pin(self.delete_recursive(dest, true, ctx, current)).await?;
                 }
             }
-            let data = self.ops.read_file(&src_remote).await.map_err(anyhow::Error::from)?;
+            let data = self
+                .ops
+                .read_file(&src_remote)
+                .await
+                .map_err(anyhow::Error::from)?;
             ctx.check_cancel()?;
-            self.ops.write_file(&dest_remote, &data).await.map_err(anyhow::Error::from)?;
+            self.ops
+                .write_file(&dest_remote, &data)
+                .await
+                .map_err(anyhow::Error::from)?;
             if let Some(permissions) = attrs.permissions {
-                let _ = self.ops.set_stat(&dest_remote, &SftpAttrs {
-                    permissions: Some(permissions),
-                    ..SftpAttrs::default()
-                }).await;
+                let _ = self
+                    .ops
+                    .set_stat(
+                        &dest_remote,
+                        &SftpAttrs {
+                            permissions: Some(permissions),
+                            ..SftpAttrs::default()
+                        },
+                    )
+                    .await;
             }
         }
         *current = current.saturating_add(1);
@@ -1929,7 +2012,11 @@ impl SshBackend {
         *current = current.saturating_add(1);
         ctx.report(*current, 0, format!("chmod {}", path.display()));
         if recursive && Self::is_dir_attrs(&attrs) {
-            let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+            let entries = self
+                .ops
+                .list_dir(&remote)
+                .await
+                .map_err(anyhow::Error::from)?;
             for entry in entries {
                 if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
                     continue;
@@ -1973,7 +2060,11 @@ impl SshBackend {
         *current = current.saturating_add(1);
         ctx.report(*current, 0, format!("chown {}", path.display()));
         if recursive && Self::is_dir_attrs(&attrs) {
-            let entries = self.ops.list_dir(&remote).await.map_err(anyhow::Error::from)?;
+            let entries = self
+                .ops
+                .list_dir(&remote)
+                .await
+                .map_err(anyhow::Error::from)?;
             for entry in entries {
                 if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
                     continue;
@@ -2074,18 +2165,10 @@ impl StorageBackend for SshBackend {
 
     async fn get_file_info(&self, path: &PathBuf) -> Result<FileInfo> {
         let remote = path_for_remote(path);
-        let attrs = self
-            .ops
-            .lstat(&remote)
-            .await
-            .map_err(anyhow::Error::from)?;
+        let attrs = self.ops.lstat(&remote).await.map_err(anyhow::Error::from)?;
         let kind = attrs_kind(&attrs);
         let symlink_target = if kind == FileKind::Symlink {
-            self.ops
-                .read_link(&remote)
-                .await
-                .ok()
-                .map(PathBuf::from)
+            self.ops.read_link(&remote).await.ok().map(PathBuf::from)
         } else {
             None
         };
@@ -2221,7 +2304,8 @@ impl StorageBackend for SshBackend {
         ctx: &OperationContext,
     ) -> Result<()> {
         let mut current = 0;
-        self.delete_recursive(path, recursive, ctx, &mut current).await
+        self.delete_recursive(path, recursive, ctx, &mut current)
+            .await
     }
 
     async fn copy_entry(
@@ -2232,7 +2316,8 @@ impl StorageBackend for SshBackend {
         ctx: &OperationContext,
     ) -> Result<()> {
         let mut current = 0;
-        self.copy_recursive(src, dest, options, ctx, &mut current).await
+        self.copy_recursive(src, dest, options, ctx, &mut current)
+            .await
     }
 
     async fn move_entry(
@@ -2266,7 +2351,8 @@ impl StorageBackend for SshBackend {
         ctx: &OperationContext,
     ) -> Result<()> {
         let mut current = 0;
-        self.set_mode_recursive(path, mode, recursive, ctx, &mut current).await
+        self.set_mode_recursive(path, mode, recursive, ctx, &mut current)
+            .await
     }
 
     async fn set_owner(
@@ -2278,18 +2364,23 @@ impl StorageBackend for SshBackend {
         ctx: &OperationContext,
     ) -> Result<()> {
         let uid = match owner {
-            Some(value) if !value.trim().is_empty() => Some(self.resolve_remote_id(value, true).await?),
+            Some(value) if !value.trim().is_empty() => {
+                Some(self.resolve_remote_id(value, true).await?)
+            }
             _ => None,
         };
         let gid = match group {
-            Some(value) if !value.trim().is_empty() => Some(self.resolve_remote_id(value, false).await?),
+            Some(value) if !value.trim().is_empty() => {
+                Some(self.resolve_remote_id(value, false).await?)
+            }
             _ => None,
         };
         if uid.is_none() && gid.is_none() {
             anyhow::bail!("chown requires an owner or group");
         }
         let mut current = 0;
-        self.set_owner_recursive(path, uid, gid, recursive, ctx, &mut current).await
+        self.set_owner_recursive(path, uid, gid, recursive, ctx, &mut current)
+            .await
     }
 }
 
@@ -2310,12 +2401,11 @@ pub fn build_ssh_watch_command(
             Ok((spec.non_tty_args("sh -s"), script))
         }
         "python" => {
-            let remote = format!(
-                "python3 - {} {}",
-                dir,
-                interval
-            );
-            Ok((spec.non_tty_args(&remote), python_watch_script().to_string()))
+            let remote = format!("python3 - {} {}", dir, interval);
+            Ok((
+                spec.non_tty_args(&remote),
+                python_watch_script().to_string(),
+            ))
         }
         "poll" => {
             let script = poll_watch_script(&dir, interval);
@@ -2523,18 +2613,9 @@ mod tests {
         assert!(sftp.contains(&"jump".to_string()));
         assert!(sftp.contains(&"-4".to_string()));
         // CLI option appears before config option and defaults.
-        let cli_pos = sftp
-            .iter()
-            .position(|a| a == "ConnectTimeout=5")
-            .unwrap();
-        let cfg_pos = sftp
-            .iter()
-            .position(|a| a == "ProxyJump=bastion")
-            .unwrap();
-        let default_pos = sftp
-            .iter()
-            .position(|a| a == "BatchMode=yes")
-            .unwrap();
+        let cli_pos = sftp.iter().position(|a| a == "ConnectTimeout=5").unwrap();
+        let cfg_pos = sftp.iter().position(|a| a == "ProxyJump=bastion").unwrap();
+        let default_pos = sftp.iter().position(|a| a == "BatchMode=yes").unwrap();
         assert!(cli_pos < cfg_pos && cfg_pos < default_pos);
         assert!(sftp.contains(&"-s".to_string()));
         assert_eq!(spec.destination(), "alice@example.com");
@@ -2571,10 +2652,7 @@ mod tests {
     fn test_shell_quote_blocks_command_injection() {
         let quoted = shell_quote("x'; touch /tmp/pwn; echo '");
         assert!(!quoted.contains("; touch unquoted"));
-        assert_eq!(
-            quoted,
-            "'x'\\''; touch /tmp/pwn; echo '\\'''"
-        );
+        assert_eq!(quoted, "'x'\\''; touch /tmp/pwn; echo '\\'''");
     }
 
     #[test]
@@ -2596,7 +2674,8 @@ mod tests {
         let dest = parse_ssh_destination("host").unwrap();
         let spec =
             SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config).unwrap();
-        let (args, script) = build_ssh_watch_command(&spec, "auto", Path::new("/srv/x"), 1000).unwrap();
+        let (args, script) =
+            build_ssh_watch_command(&spec, "auto", Path::new("/srv/x"), 1000).unwrap();
         assert!(args.contains(&"-T".to_string()));
         assert!(args.contains(&"sh -s".to_string()));
         assert!(script.contains("inotifywait"));
@@ -2651,20 +2730,32 @@ mod tests {
             let mut out = Vec::new();
             if let Some(names) = dirs.get(path) {
                 for name in names {
-                    if let Some((data, _)) = self.files.lock().unwrap().get(&format!("{}/{}", path.trim_end_matches('/'), name)) {
+                    if let Some((data, _)) = self.files.lock().unwrap().get(&format!(
+                        "{}/{}",
+                        path.trim_end_matches('/'),
+                        name
+                    )) {
                         out.push(SftpDirEntry {
                             name: name.clone(),
                             attrs: attrs_for_file(data.len()),
                         });
-                    } else if dirs.contains_key(&format!("{}/{}", path.trim_end_matches('/'), name)) {
+                    } else if dirs.contains_key(&format!("{}/{}", path.trim_end_matches('/'), name))
+                    {
                         out.push(SftpDirEntry {
                             name: name.clone(),
                             attrs: attrs_for_dir(),
                         });
-                    } else if self.symlinks.lock().unwrap().contains_key(&format!("{}/{}", path.trim_end_matches('/'), name)) {
+                    } else if self.symlinks.lock().unwrap().contains_key(&format!(
+                        "{}/{}",
+                        path.trim_end_matches('/'),
+                        name
+                    )) {
                         let mut attrs = attrs_for_file(7);
                         attrs.permissions = Some(0o120777);
-                        out.push(SftpDirEntry { name: name.clone(), attrs });
+                        out.push(SftpDirEntry {
+                            name: name.clone(),
+                            attrs,
+                        });
                     }
                 }
             } else {
@@ -2835,7 +2926,11 @@ mod tests {
                 message: "No such file".to_string(),
             })
         }
-        async fn set_stat(&self, path: &str, attrs: &SftpAttrs) -> std::result::Result<(), SftpError> {
+        async fn set_stat(
+            &self,
+            path: &str,
+            attrs: &SftpAttrs,
+        ) -> std::result::Result<(), SftpError> {
             let files = self.files.lock().unwrap();
             if let Some((data, _)) = files.get(path) {
                 let data = data.clone();
@@ -2876,18 +2971,18 @@ mod tests {
     #[tokio::test]
     async fn test_ssh_backend_mapping_with_mock_sftp() -> Result<()> {
         let mock = Arc::new(MockSftp::new());
-        mock.files.lock().unwrap().insert(
-            "/home/test/a.txt".to_string(),
-            (b"hello".to_vec(), None),
-        );
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("/home/test/a.txt".to_string(), (b"hello".to_vec(), None));
         mock.files.lock().unwrap().insert(
             "/home/test/link_target".to_string(),
             (b"0123456789".to_vec(), None),
         );
-        mock.dirs
-            .lock()
-            .unwrap()
-            .insert("/home/test".to_string(), vec!["a.txt".to_string(), "sub".to_string(), "link".to_string()]);
+        mock.dirs.lock().unwrap().insert(
+            "/home/test".to_string(),
+            vec!["a.txt".to_string(), "sub".to_string(), "link".to_string()],
+        );
         mock.dirs
             .lock()
             .unwrap()
@@ -2916,7 +3011,9 @@ mod tests {
         assert!(!link.is_dir);
         assert_eq!(link.size, 10);
 
-        let meta = backend.get_metadata(&PathBuf::from("/home/test/a.txt")).await?;
+        let meta = backend
+            .get_metadata(&PathBuf::from("/home/test/a.txt"))
+            .await?;
         assert_eq!(meta.size, 5);
         assert!(!meta.is_dir);
         assert!(meta.modified.is_some());
@@ -2929,7 +3026,9 @@ mod tests {
             .write_file(&PathBuf::from("/home/test/new.txt"), b"new")
             .await?;
         assert_eq!(
-            backend.read_file(&PathBuf::from("/home/test/new.txt")).await?,
+            backend
+                .read_file(&PathBuf::from("/home/test/new.txt"))
+                .await?,
             b"new"
         );
         assert_eq!(
@@ -2938,8 +3037,13 @@ mod tests {
                 .await?,
             blake3::hash(b"new").to_string()
         );
-        backend.delete_file(&PathBuf::from("/home/test/new.txt")).await?;
-        assert!(backend.read_file(&PathBuf::from("/home/test/new.txt")).await.is_err());
+        backend
+            .delete_file(&PathBuf::from("/home/test/new.txt"))
+            .await?;
+        assert!(backend
+            .read_file(&PathBuf::from("/home/test/new.txt"))
+            .await
+            .is_err());
         assert_eq!(backend.max_search_file_bytes(), Some(1024 * 1024));
         Ok(())
     }
@@ -2950,7 +3054,10 @@ mod tests {
             parse_getent_name("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"),
             Some("alice".to_string())
         );
-        assert_eq!(parse_getent_name("staff:x:100:\n"), Some("staff".to_string()));
+        assert_eq!(
+            parse_getent_name("staff:x:100:\n"),
+            Some("staff".to_string())
+        );
         assert_eq!(parse_getent_name(""), None);
         assert_eq!(parse_getent_name(":x:0:\n"), None);
     }
@@ -2958,18 +3065,17 @@ mod tests {
     #[tokio::test]
     async fn test_ssh_file_info_mapping_from_mock_sftp() -> Result<()> {
         let mock = Arc::new(MockSftp::new());
-        mock.files.lock().unwrap().insert(
-            "/home/test/a.txt".to_string(),
-            (b"hello".to_vec(), None),
-        );
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("/home/test/a.txt".to_string(), (b"hello".to_vec(), None));
         mock.symlinks.lock().unwrap().insert(
             "/home/test/link".to_string(),
             "/home/test/a.txt".to_string(),
         );
         let config = SshConfig::default();
         let dest = parse_ssh_destination("host").unwrap();
-        let spec =
-            SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
+        let spec = SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
         let backend = SshBackend::with_ops(spec, mock, 1024 * 1024);
         let info = backend
             .get_file_info(&PathBuf::from("/home/test/a.txt"))
@@ -3039,26 +3145,25 @@ mod tests {
     #[tokio::test]
     async fn test_ssh_backend_high_level_operations_with_mock_sftp() -> Result<()> {
         let mock = Arc::new(MockSftp::new());
-        mock.dirs
-            .lock()
-            .unwrap()
-            .insert("/home/test".to_string(), vec!["a.txt".to_string(), "dir".to_string()]);
+        mock.dirs.lock().unwrap().insert(
+            "/home/test".to_string(),
+            vec!["a.txt".to_string(), "dir".to_string()],
+        );
         mock.dirs
             .lock()
             .unwrap()
             .insert("/home/test/dir".to_string(), vec!["b.txt".to_string()]);
-        mock.files.lock().unwrap().insert(
-            "/home/test/a.txt".to_string(),
-            (b"hello".to_vec(), None),
-        );
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("/home/test/a.txt".to_string(), (b"hello".to_vec(), None));
         mock.files.lock().unwrap().insert(
             "/home/test/dir/b.txt".to_string(),
             (b"world".to_vec(), None),
         );
         let config = SshConfig::default();
         let dest = parse_ssh_destination("host").unwrap();
-        let spec =
-            SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
+        let spec = SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
         let backend = SshBackend::with_ops(spec, mock.clone(), 1024 * 1024);
         let caps = backend.capabilities();
         assert!(caps.shell && caps.create_dir && caps.copy && caps.move_items && caps.rename);
@@ -3070,26 +3175,41 @@ mod tests {
         backend
             .create_dir(&PathBuf::from("/home/test/new/child"), true)
             .await?;
-        assert!(mock.dirs.lock().unwrap().contains_key("/home/test/new/child"));
+        assert!(mock
+            .dirs
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/new/child"));
 
         // copy file and directory, reject overwrite when false.
         backend
             .copy_entry(
                 &PathBuf::from("/home/test/a.txt"),
                 &PathBuf::from("/home/test/copy.txt"),
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true,
+                },
                 &ctx,
             )
             .await?;
         assert_eq!(
-            mock.files.lock().unwrap().get("/home/test/copy.txt").unwrap().0,
+            mock.files
+                .lock()
+                .unwrap()
+                .get("/home/test/copy.txt")
+                .unwrap()
+                .0,
             b"hello".to_vec()
         );
         assert!(backend
             .copy_entry(
                 &PathBuf::from("/home/test/a.txt"),
                 &PathBuf::from("/home/test/copy.txt"),
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true
+                },
                 &ctx,
             )
             .await
@@ -3098,12 +3218,23 @@ mod tests {
             .copy_entry(
                 &PathBuf::from("/home/test/dir"),
                 &PathBuf::from("/home/test/dir_copy"),
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true,
+                },
                 &ctx,
             )
             .await?;
-        assert!(mock.dirs.lock().unwrap().contains_key("/home/test/dir_copy"));
-        assert!(mock.files.lock().unwrap().contains_key("/home/test/dir_copy/b.txt"));
+        assert!(mock
+            .dirs
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/dir_copy"));
+        assert!(mock
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/dir_copy/b.txt"));
 
         // rename and move.
         backend
@@ -3113,7 +3244,11 @@ mod tests {
                 false,
             )
             .await?;
-        assert!(mock.files.lock().unwrap().contains_key("/home/test/renamed.txt"));
+        assert!(mock
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/renamed.txt"));
         backend
             .move_entry(
                 &PathBuf::from("/home/test/renamed.txt"),
@@ -3122,23 +3257,44 @@ mod tests {
                 &ctx,
             )
             .await?;
-        assert!(mock.files.lock().unwrap().contains_key("/home/test/moved.txt"));
+        assert!(mock
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/moved.txt"));
 
         // chmod and chown update attributes.
-        backend.set_mode(&PathBuf::from("/home/test/moved.txt"), 0o600, false, &ctx).await?;
+        backend
+            .set_mode(&PathBuf::from("/home/test/moved.txt"), 0o600, false, &ctx)
+            .await?;
         assert_eq!(
-            mock.lstat("/home/test/moved.txt").await.unwrap().permissions.unwrap() & 0o777,
+            mock.lstat("/home/test/moved.txt")
+                .await
+                .unwrap()
+                .permissions
+                .unwrap()
+                & 0o777,
             0o600
         );
         backend
-            .set_owner(&PathBuf::from("/home/test/moved.txt"), Some("1000"), Some("1001"), false, &ctx)
+            .set_owner(
+                &PathBuf::from("/home/test/moved.txt"),
+                Some("1000"),
+                Some("1001"),
+                false,
+                &ctx,
+            )
             .await?;
 
         // delete file, non-recursive dir rejection, recursive dir delete.
         backend
             .delete_entry(&PathBuf::from("/home/test/moved.txt"), false, &ctx)
             .await?;
-        assert!(!mock.files.lock().unwrap().contains_key("/home/test/moved.txt"));
+        assert!(!mock
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/moved.txt"));
         assert!(backend
             .delete_entry(&PathBuf::from("/home/test/dir_copy"), false, &ctx)
             .await
@@ -3146,8 +3302,11 @@ mod tests {
         backend
             .delete_entry(&PathBuf::from("/home/test/dir_copy"), true, &ctx)
             .await?;
-        assert!(!mock.dirs.lock().unwrap().contains_key("/home/test/dir_copy"));
+        assert!(!mock
+            .dirs
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/dir_copy"));
         Ok(())
     }
-
 }

@@ -1,11 +1,11 @@
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, MouseEventKind};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
-use crossterm::event::{Event, KeyCode, MouseEventKind};
-use anyhow::Result;
 
 use crate::core::file_info::{sanitize_display, FileInfo};
 use crate::tui::app::App;
@@ -159,14 +159,18 @@ impl Component for FileInfoComponent {
             }
         }
         let text = lines.join("\n");
-        let max_scroll = wrapped_line_count(&text, content.width)
-            .saturating_sub(content.height as usize) as u16;
+        let max_scroll =
+            wrapped_line_count(&text, content.width).saturating_sub(content.height as usize) as u16;
         self.last_max_scroll = max_scroll;
         self.last_page = content.height.saturating_sub(1).max(1);
         if let Some(state) = app.file_info.as_mut() {
             state.scroll = state.scroll.min(max_scroll);
         }
-        let scroll = app.file_info.as_ref().map(|state| state.scroll).unwrap_or(0);
+        let scroll = app
+            .file_info
+            .as_ref()
+            .map(|state| state.scroll)
+            .unwrap_or(0);
         f.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: false })
@@ -185,8 +189,11 @@ impl Component for FileInfoComponent {
             let footer = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
             let hint = " [Esc/q/i] Close  [Arrows/PgUp/PgDn] Scroll  [R] Reload ";
             f.render_widget(
-                Paragraph::new(truncate_end_width(hint, footer.width as usize))
-                    .style(Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM)),
+                Paragraph::new(truncate_end_width(hint, footer.width as usize)).style(
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::DIM),
+                ),
                 footer,
             );
         }

@@ -1,16 +1,16 @@
-use ratatui::{
-    widgets::{Block, Borders, Paragraph, Clear},
-    layout::{Rect, Layout, Direction, Constraint},
-    style::{Color, Style},
-    Frame,
-};
-use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
-use anyhow::Result;
+use crate::core::config::ElevationMode;
+use crate::core::{ssh, ActionRunner};
 use crate::tui::app::{App, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{centered_rect_in, popup_bounds, truncate_end_width};
-use crate::core::config::ElevationMode;
-use crate::core::{ssh, ActionRunner};
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Style},
+    widgets::{Block, Borders, Clear, Paragraph},
+    Frame,
+};
 
 pub struct ActionFormComponent {
     input_areas: Vec<(usize, Rect)>,
@@ -75,8 +75,12 @@ impl Component for ActionFormComponent {
         let optional = Self::has_optional_toggle(&action, app);
         let elevated = Self::elevated_now(&action, app);
         let bounds = popup_bounds(f.area());
-        let width = ((bounds.width as u32 * 70 / 100) as u16).max(1).min(bounds.width);
-        let height = ((bounds.height as u32 * 60 / 100) as u16).max(1).min(bounds.height);
+        let width = ((bounds.width as u32 * 70 / 100) as u16)
+            .max(1)
+            .min(bounds.width);
+        let height = ((bounds.height as u32 * 60 / 100) as u16)
+            .max(1)
+            .min(bounds.height);
         let area = centered_rect_in(bounds, width, height);
         self.last_full_area = Some(area);
         f.render_widget(Clear, area);
@@ -106,7 +110,13 @@ impl Component for ActionFormComponent {
 
         let field_count = app.action_placeholders.len();
         let inner_h = inner.height;
-        let btn_h: u16 = if inner_h >= 5 { 3 } else if inner_h >= 1 { 1 } else { 0 };
+        let btn_h: u16 = if inner_h >= 5 {
+            3
+        } else if inner_h >= 1 {
+            1
+        } else {
+            0
+        };
         let toggle_h: u16 = if optional && inner_h > btn_h { 1 } else { 0 };
         let content_h = inner_h.saturating_sub(btn_h).saturating_sub(toggle_h);
         let all_fields_height = (field_count as u16).saturating_mul(3);
@@ -144,19 +154,29 @@ impl Component for ActionFormComponent {
 
         for slot in 0..visible_fields {
             let idx = field_start + slot;
-            let Some((_, hint)) = app.action_placeholders.get(idx) else { continue; };
+            let Some((_, hint)) = app.action_placeholders.get(idx) else {
+                continue;
+            };
             let y = inner.y.saturating_add(slot as u16 * field_height);
             if y >= inner.bottom() {
                 break;
             }
             let h = field_height.min(inner.bottom().saturating_sub(y));
             let rect = Rect::new(inner.x, y, inner.width, h);
-            let style = if app.action_focus_idx == idx { Style::default().fg(Color::Yellow) } else { Style::default() };
+            let style = if app.action_focus_idx == idx {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default()
+            };
             let input = app.action_inputs.get(idx).map(|s| s.as_str()).unwrap_or("");
             if field_height >= 3 && h >= 3 {
                 f.render_widget(
-                    Paragraph::new(input)
-                        .block(Block::default().title(format!(" {} ", hint)).borders(Borders::ALL).border_style(style)),
+                    Paragraph::new(input).block(
+                        Block::default()
+                            .title(format!(" {} ", hint))
+                            .borders(Borders::ALL)
+                            .border_style(style),
+                    ),
                     rect,
                 );
             } else {
@@ -169,18 +189,31 @@ impl Component for ActionFormComponent {
             self.input_areas.push((idx, rect));
         }
 
-        let fields_used = if visible_fields == 0 { 0 } else { visible_fields as u16 * field_height };
+        let fields_used = if visible_fields == 0 {
+            0
+        } else {
+            visible_fields as u16 * field_height
+        };
         if preview_height > 0 {
             let preview_rect = Rect::new(
                 inner.x,
                 inner.y.saturating_add(fields_used),
                 inner.width,
-                preview_height.min(inner.bottom().saturating_sub(inner.y.saturating_add(fields_used))),
+                preview_height.min(
+                    inner
+                        .bottom()
+                        .saturating_sub(inner.y.saturating_add(fields_used)),
+                ),
             );
             if preview_rect.height > 0 {
                 let (preview_body, preview_title) = if action.is_backend_operation() {
-                    let summary = app.backend_operation_preview(&action, &app.action_inputs, elevated);
-                    let title = if elevated { " Operation [sudo] " } else { " Operation " };
+                    let summary =
+                        app.backend_operation_preview(&action, &app.action_inputs, elevated);
+                    let title = if elevated {
+                        " Operation [sudo] "
+                    } else {
+                        " Operation "
+                    };
                     (summary, title)
                 } else {
                     let selected_paths = app.selected_action_paths();
@@ -193,7 +226,10 @@ impl Component for ActionFormComponent {
                     ) {
                         Ok(commands) => {
                             let display_commands: Vec<String> = if elevated {
-                                commands.iter().map(|cmd| ssh::sudo_wrap_command(cmd)).collect()
+                                commands
+                                    .iter()
+                                    .map(|cmd| ssh::sudo_wrap_command(cmd))
+                                    .collect()
                             } else {
                                 commands
                             };
@@ -209,34 +245,44 @@ impl Component for ActionFormComponent {
                         }
                         Err(error) => format!("Invalid template: {}", error),
                     };
-                    let title = if elevated { " Preview [sudo] " } else { " Preview " };
+                    let title = if elevated {
+                        " Preview [sudo] "
+                    } else {
+                        " Preview "
+                    };
                     (format!("Command:\n{}", cmd_preview), title)
                 };
                 f.render_widget(
                     Paragraph::new(preview_body)
-                        .block(Block::default().title(preview_title).borders(Borders::ALL).border_style(Style::default().dim()))
+                        .block(
+                            Block::default()
+                                .title(preview_title)
+                                .borders(Borders::ALL)
+                                .border_style(Style::default().dim()),
+                        )
                         .wrap(ratatui::widgets::Wrap { trim: false }),
-                    preview_rect
+                    preview_rect,
                 );
             }
         }
 
         if toggle_h > 0 {
-            let toggle_rect = Rect::new(
-                inner.x,
-                inner.y.saturating_add(content_h),
-                inner.width,
-                1,
-            );
+            let toggle_rect = Rect::new(inner.x, inner.y.saturating_add(content_h), inner.width, 1);
             let focused = app.action_focus_idx == field_count;
-            let marker = if app.action_elevated_now { "[x]" } else { "[ ]" };
+            let marker = if app.action_elevated_now {
+                "[x]"
+            } else {
+                "[ ]"
+            };
             let line = format!(" Run with sudo: {} (password prompt on terminal)", marker);
             f.render_widget(
-                Paragraph::new(truncate_end_width(&line, toggle_rect.width as usize)).style(if focused {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                }),
+                Paragraph::new(truncate_end_width(&line, toggle_rect.width as usize)).style(
+                    if focused {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default()
+                    },
+                ),
                 toggle_rect,
             );
             self.toggle_area = Some(toggle_rect);
@@ -271,25 +317,39 @@ impl Component for ActionFormComponent {
         if btn_h >= 3 {
             f.render_widget(
                 Paragraph::new(" [ Run ] ")
-                    .block(Block::default().title(" Enter ").borders(Borders::ALL).border_style(run_style))
+                    .block(
+                        Block::default()
+                            .title(" Enter ")
+                            .borders(Borders::ALL)
+                            .border_style(run_style),
+                    )
                     .alignment(ratatui::layout::Alignment::Center),
-                btn_chunks[0]
+                btn_chunks[0],
             );
             f.render_widget(
                 Paragraph::new(" [ Cancel ] ")
-                    .block(Block::default().title(" Esc ").borders(Borders::ALL).border_style(cancel_style))
+                    .block(
+                        Block::default()
+                            .title(" Esc ")
+                            .borders(Borders::ALL)
+                            .border_style(cancel_style),
+                    )
                     .alignment(ratatui::layout::Alignment::Center),
-                btn_chunks[1]
+                btn_chunks[1],
             );
         } else {
             let run_line = truncate_end_width("[ Run ]", btn_chunks[0].width as usize);
             let cancel_line = truncate_end_width("[ Cancel ]", btn_chunks[1].width as usize);
             f.render_widget(
-                Paragraph::new(run_line).style(run_style).alignment(ratatui::layout::Alignment::Center),
+                Paragraph::new(run_line)
+                    .style(run_style)
+                    .alignment(ratatui::layout::Alignment::Center),
                 Rect::new(btn_chunks[0].x, btn_chunks[0].y, btn_chunks[0].width, 1),
             );
             f.render_widget(
-                Paragraph::new(cancel_line).style(cancel_style).alignment(ratatui::layout::Alignment::Center),
+                Paragraph::new(cancel_line)
+                    .style(cancel_style)
+                    .alignment(ratatui::layout::Alignment::Center),
                 Rect::new(btn_chunks[1].x, btn_chunks[1].y, btn_chunks[1].width, 1),
             );
         }
@@ -313,7 +373,11 @@ impl Component for ActionFormComponent {
                         return Ok(Message::Consume);
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        app.action_focus_idx = if app.action_focus_idx == 0 { total - 1 } else { app.action_focus_idx - 1 };
+                        app.action_focus_idx = if app.action_focus_idx == 0 {
+                            total - 1
+                        } else {
+                            app.action_focus_idx - 1
+                        };
                         return Ok(Message::Consume);
                     }
                     KeyCode::Enter => {
@@ -364,7 +428,11 @@ impl Component for ActionFormComponent {
                 let toggle_idx = if optional { Some(field_count) } else { None };
 
                 for (i, area) in &self.input_areas {
-                    if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+                    if x >= area.x
+                        && x < area.x + area.width
+                        && y >= area.y
+                        && y < area.y + area.height
+                    {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                             app.action_focus_idx = *i;
                         }
@@ -373,7 +441,11 @@ impl Component for ActionFormComponent {
                 }
 
                 if let Some(area) = self.toggle_area {
-                    if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+                    if x >= area.x
+                        && x < area.x + area.width
+                        && y >= area.y
+                        && y < area.y + area.height
+                    {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                             if let Some(idx) = toggle_idx {
                                 app.action_focus_idx = idx;
@@ -385,7 +457,11 @@ impl Component for ActionFormComponent {
                 }
 
                 if let Some(area) = self.run_area {
-                    if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+                    if x >= area.x
+                        && x < area.x + area.width
+                        && y >= area.y
+                        && y < area.y + area.height
+                    {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                             app.action_focus_idx = run_idx;
                             if let Err(e) = app.execute_pending_action() {
@@ -397,7 +473,11 @@ impl Component for ActionFormComponent {
                 }
 
                 if let Some(area) = self.cancel_area {
-                    if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+                    if x >= area.x
+                        && x < area.x + area.width
+                        && y >= area.y
+                        && y < area.y + area.height
+                    {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                             app.input_mode = InputMode::Normal;
                             app.pending_action = None;
@@ -408,7 +488,11 @@ impl Component for ActionFormComponent {
                 }
 
                 if let Some(area) = self.last_full_area {
-                    if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+                    if x >= area.x
+                        && x < area.x + area.width
+                        && y >= area.y
+                        && y < area.y + area.height
+                    {
                         return Ok(Message::Consume);
                     }
                 }

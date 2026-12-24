@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use crate::core::{ProgressUpdate, StorageBackend};
 use anyhow::Result;
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use crate::core::{StorageBackend, ProgressUpdate};
 
 pub struct SearchEngine;
 
@@ -20,11 +20,16 @@ impl SearchEngine {
         let mut scanned = 0;
 
         if let Some(ref tx) = progress_tx {
-            let _ = tx.send(ProgressUpdate::Started(format!("Searching for '{}'...", query)));
+            let _ = tx.send(ProgressUpdate::Started(format!(
+                "Searching for '{}'...",
+                query
+            )));
         }
 
         while let Some(current_path) = stack.pop() {
-            if cancel_token.is_cancelled() { return Ok(Vec::new()); }
+            if cancel_token.is_cancelled() {
+                return Ok(Vec::new());
+            }
             let entries = backend.list_directory(&current_path).await?;
             for entry in entries {
                 if entry.is_dir {
@@ -46,17 +51,25 @@ impl SearchEngine {
                     if entry.is_symlink {
                         continue;
                     }
-                    if max_file_bytes.map(|limit| limit > 0 && entry.size > limit).unwrap_or(false) {
+                    if max_file_bytes
+                        .map(|limit| limit > 0 && entry.size > limit)
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
-                    match backend.file_contains(&entry.path, query, &cancel_token).await {
+                    match backend
+                        .file_contains(&entry.path, query, &cancel_token)
+                        .await
+                    {
                         Ok(true) => results.push(entry.path),
                         Ok(false) => {}
                         Err(error) => {
                             log::debug!("Search skipped {:?}: {}", entry.path, error);
                         }
                     }
-                    if cancel_token.is_cancelled() { return Ok(results); }
+                    if cancel_token.is_cancelled() {
+                        return Ok(results);
+                    }
                 }
             }
         }
@@ -146,14 +159,9 @@ mod tests {
         fs::write(dir.path().join("binary.bin"), b"\xff\xfehello\x00world\xff").await?;
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let results = SearchEngine::search(
-            &backend,
-            &dir.path().to_path_buf(),
-            "hello",
-            None,
-            cancel,
-        )
-        .await?;
+        let results =
+            SearchEngine::search(&backend, &dir.path().to_path_buf(), "hello", None, cancel)
+                .await?;
         assert!(results.is_empty());
 
         let results = SearchEngine::search(
@@ -167,5 +175,4 @@ mod tests {
         assert_eq!(results.len(), 1);
         Ok(())
     }
-
 }

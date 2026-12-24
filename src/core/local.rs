@@ -1,4 +1,7 @@
-use super::{BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind, FileMetadata, MoveOptions, OperationContext, StorageBackend};
+use super::{
+    BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind, FileMetadata, MoveOptions,
+    OperationContext, StorageBackend,
+};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -36,7 +39,11 @@ impl StorageBackend for LocalBackend {
             let metadata = match self.get_metadata(&entry.path()).await {
                 Ok(m) => m,
                 Err(e) => {
-                    log::warn!("Skipping entry due to metadata error for {:?}: {}", entry.path(), e);
+                    log::warn!(
+                        "Skipping entry due to metadata error for {:?}: {}",
+                        entry.path(),
+                        e
+                    );
                     continue; // Skip instead of failing the whole listing
                 }
             };
@@ -70,7 +77,10 @@ impl StorageBackend for LocalBackend {
         let is_symlink = metadata.file_type().is_symlink();
         let is_dir = if is_symlink {
             // For symlinks, we might want to know if the target is a directory
-            fs::metadata(path).await.map(|m| m.is_dir()).unwrap_or(false)
+            fs::metadata(path)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
         } else {
             metadata.is_dir()
         };
@@ -89,7 +99,8 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String> {
-        self.hash_file_cancellable(path, CancellationToken::new()).await
+        self.hash_file_cancellable(path, CancellationToken::new())
+            .await
     }
 
     async fn hash_file_cancellable(
@@ -208,7 +219,11 @@ impl StorageBackend for LocalBackend {
             return Ok(());
         }
         if path_is_same_or_descendant(to, from) {
-            bail!("Cannot move {} into itself or its descendant {}", from.display(), to.display());
+            bail!(
+                "Cannot move {} into itself or its descendant {}",
+                from.display(),
+                to.display()
+            );
         }
         if !overwrite && fs::symlink_metadata(to).await.is_ok() {
             bail!("Destination already exists: {}", to.display());
@@ -250,7 +265,11 @@ impl StorageBackend for LocalBackend {
         ctx: &OperationContext,
     ) -> Result<()> {
         if path_is_same_or_descendant(dest, src) {
-            bail!("Cannot copy {} into itself or its descendant {}", src.display(), dest.display());
+            bail!(
+                "Cannot copy {} into itself or its descendant {}",
+                src.display(),
+                dest.display()
+            );
         }
         let src = src.clone();
         let dest = dest.clone();
@@ -275,7 +294,11 @@ impl StorageBackend for LocalBackend {
             return Ok(());
         }
         if path_is_same_or_descendant(dest, src) {
-            bail!("Cannot move {} into itself or its descendant {}", src.display(), dest.display());
+            bail!(
+                "Cannot move {} into itself or its descendant {}",
+                src.display(),
+                dest.display()
+            );
         }
         if !options.overwrite && fs::symlink_metadata(dest).await.is_ok() {
             bail!("Destination already exists: {}", dest.display());
@@ -295,7 +318,10 @@ impl StorageBackend for LocalBackend {
                 self.copy_entry(
                     src,
                     dest,
-                    &CopyOptions { overwrite: true, recursive: true },
+                    &CopyOptions {
+                        overwrite: true,
+                        recursive: true,
+                    },
                     ctx,
                 )
                 .await?;
@@ -375,15 +401,8 @@ fn resolve_user_name(uid: u32) -> Option<String> {
     loop {
         let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &mut passwd,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut result,
-            )
-        };
+        let rc =
+            unsafe { libc::getpwuid_r(uid, &mut passwd, buf.as_mut_ptr(), buf.len(), &mut result) };
         if rc == libc::ERANGE && buf.len() < 256 * 1024 {
             buf.resize(buf.len() * 2, 0);
             continue;
@@ -392,7 +411,11 @@ fn resolve_user_name(uid: u32) -> Option<String> {
             return None;
         }
         let name = unsafe { CStr::from_ptr(passwd.pw_name) }.to_str().ok()?;
-        return if name.is_empty() { None } else { Some(name.to_string()) };
+        return if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        };
     }
 }
 
@@ -403,15 +426,8 @@ fn resolve_group_name(gid: u32) -> Option<String> {
     loop {
         let mut group: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getgrgid_r(
-                gid,
-                &mut group,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut result,
-            )
-        };
+        let rc =
+            unsafe { libc::getgrgid_r(gid, &mut group, buf.as_mut_ptr(), buf.len(), &mut result) };
         if rc == libc::ERANGE && buf.len() < 256 * 1024 {
             buf.resize(buf.len() * 2, 0);
             continue;
@@ -420,7 +436,11 @@ fn resolve_group_name(gid: u32) -> Option<String> {
             return None;
         }
         let name = unsafe { CStr::from_ptr(group.gr_name) }.to_str().ok()?;
-        return if name.is_empty() { None } else { Some(name.to_string()) };
+        return if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        };
     }
 }
 
@@ -451,7 +471,11 @@ fn local_file_info(path: &std::path::Path) -> Result<FileInfo> {
     Ok(FileInfo {
         path: path.to_path_buf(),
         kind,
-        size: if kind == FileKind::Directory { None } else { Some(meta.len()) },
+        size: if kind == FileKind::Directory {
+            None
+        } else {
+            Some(meta.len())
+        },
         mode: Some(meta.mode()),
         uid: Some(uid),
         gid: Some(gid),
@@ -460,9 +484,18 @@ fn local_file_info(path: &std::path::Path) -> Result<FileInfo> {
         nlink: Some(meta.nlink()),
         inode: Some(meta.ino()),
         blocks: Some(meta.blocks()),
-        modified: chrono::DateTime::<chrono::Utc>::from_timestamp(meta.mtime(), meta.mtime_nsec() as u32),
-        accessed: chrono::DateTime::<chrono::Utc>::from_timestamp(meta.atime(), meta.atime_nsec() as u32),
-        changed: chrono::DateTime::<chrono::Utc>::from_timestamp(meta.ctime(), meta.ctime_nsec() as u32),
+        modified: chrono::DateTime::<chrono::Utc>::from_timestamp(
+            meta.mtime(),
+            meta.mtime_nsec() as u32,
+        ),
+        accessed: chrono::DateTime::<chrono::Utc>::from_timestamp(
+            meta.atime(),
+            meta.atime_nsec() as u32,
+        ),
+        changed: chrono::DateTime::<chrono::Utc>::from_timestamp(
+            meta.ctime(),
+            meta.ctime_nsec() as u32,
+        ),
         symlink_target,
         hash: None,
     })
@@ -491,7 +524,10 @@ fn remove_local_path(
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_dir() {
         if !recursive {
-            bail!("Directory delete requires recursive mode: {}", path.display());
+            bail!(
+                "Directory delete requires recursive mode: {}",
+                path.display()
+            );
         }
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
@@ -625,7 +661,13 @@ fn resolve_uid(value: &str) -> Result<libc::uid_t> {
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
         let rc = unsafe {
-            libc::getpwnam_r(raw.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result)
+            libc::getpwnam_r(
+                raw.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
         };
         if rc == libc::ERANGE && buf.len() < 256 * 1024 {
             buf.resize(buf.len() * 2, 0);
@@ -650,7 +692,13 @@ fn resolve_gid(value: &str) -> Result<libc::gid_t> {
         let mut grp: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = std::ptr::null_mut();
         let rc = unsafe {
-            libc::getgrnam_r(raw.as_ptr(), &mut grp, buf.as_mut_ptr(), buf.len(), &mut result)
+            libc::getgrnam_r(
+                raw.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
         };
         if rc == libc::ERANGE && buf.len() < 256 * 1024 {
             buf.resize(buf.len() * 2, 0);
@@ -680,13 +728,7 @@ fn set_local_owner(
         let meta = std::fs::symlink_metadata(&current_path)?;
         let raw = CString::new(current_path.as_os_str().as_bytes())
             .map_err(|_| anyhow::anyhow!("Path contains NUL byte"))?;
-        let rc = unsafe {
-            libc::lchown(
-                raw.as_ptr(),
-                uid.unwrap_or(!0),
-                gid.unwrap_or(!0),
-            )
-        };
+        let rc = unsafe { libc::lchown(raw.as_ptr(), uid.unwrap_or(!0), gid.unwrap_or(!0)) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -812,17 +854,26 @@ mod tests {
             .copy_entry(
                 &src_dir,
                 &copy_dir,
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true,
+                },
                 &ctx,
             )
             .await?;
         assert_eq!(std::fs::read(copy_dir.join("a.txt"))?, b"hello");
-        assert_eq!(std::fs::read(copy_dir.join("nested").join("b.txt"))?, b"world");
+        assert_eq!(
+            std::fs::read(copy_dir.join("nested").join("b.txt"))?,
+            b"world"
+        );
         assert!(backend
             .copy_entry(
                 &src_dir,
                 &copy_dir,
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true
+                },
                 &ctx,
             )
             .await
@@ -831,7 +882,10 @@ mod tests {
             .copy_entry(
                 &src_dir,
                 &copy_dir,
-                &CopyOptions { overwrite: true, recursive: true },
+                &CopyOptions {
+                    overwrite: true,
+                    recursive: true,
+                },
                 &ctx,
             )
             .await?;
@@ -841,7 +895,10 @@ mod tests {
             .copy_entry(
                 &src_dir,
                 &src_dir.join("nested"),
-                &CopyOptions { overwrite: true, recursive: true },
+                &CopyOptions {
+                    overwrite: true,
+                    recursive: true
+                },
                 &ctx,
             )
             .await
@@ -849,11 +906,18 @@ mod tests {
 
         // rename and move with overwrite semantics.
         let renamed = dir.path().join("renamed.txt");
-        backend.rename_entry(&copy_dir.join("a.txt"), &renamed, false).await?;
+        backend
+            .rename_entry(&copy_dir.join("a.txt"), &renamed, false)
+            .await?;
         assert!(!copy_dir.join("a.txt").exists());
         assert_eq!(std::fs::read(&renamed)?, b"hello");
-        assert!(backend.rename_entry(&src_dir.join("a.txt"), &renamed, false).await.is_err());
-        backend.rename_entry(&src_dir.join("a.txt"), &renamed, true).await?;
+        assert!(backend
+            .rename_entry(&src_dir.join("a.txt"), &renamed, false)
+            .await
+            .is_err());
+        backend
+            .rename_entry(&src_dir.join("a.txt"), &renamed, true)
+            .await?;
         let moved_dir = dir.path().join("moved");
         backend
             .move_entry(
@@ -893,7 +957,10 @@ mod tests {
         let cancelled = tokio_util::sync::CancellationToken::new();
         cancelled.cancel();
         let cancel_ctx = OperationContext::new(cancelled);
-        assert!(backend.delete_entry(&src_dir, false, &cancel_ctx).await.is_err());
+        assert!(backend
+            .delete_entry(&src_dir, false, &cancel_ctx)
+            .await
+            .is_err());
 
         #[cfg(unix)]
         {
@@ -917,5 +984,4 @@ mod tests {
         }
         Ok(())
     }
-
 }

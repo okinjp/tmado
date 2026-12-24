@@ -1,16 +1,19 @@
+use crate::tui::app::{App, Focus, PreviewPaneMode, ViewMode};
+use crate::tui::components::{Component, Message};
+use crate::tui::ui::{
+    centered_rect_in, page_step, popup_bounds, popup_title_budget, rect_contains,
+    render_popup_close_button, render_scroll_indicator, truncate_end_width, wrapped_line_count,
+};
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
-    widgets::{Block, Borders, Paragraph, Clear, Wrap},
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind, MouseButton};
-use anyhow::Result;
 use ratatui_image::picker::ProtocolType;
-use crate::tui::app::{App, Focus, ViewMode, PreviewPaneMode};
-use crate::tui::components::{Component, Message};
-use crate::tui::ui::{centered_rect_in, page_step, popup_bounds, popup_title_budget, rect_contains, render_popup_close_button, render_scroll_indicator, truncate_end_width, wrapped_line_count};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuideSection {
@@ -169,7 +172,13 @@ impl GuideOverlayComponent {
         let proto_text = if temporary {
             let detected = info
                 .detected_protocol
-                .map(|p| format!("{} [{}]", App::protocol_label(p), info.detected_source.label()))
+                .map(|p| {
+                    format!(
+                        "{} [{}]",
+                        App::protocol_label(p),
+                        info.detected_source.label()
+                    )
+                })
                 .unwrap_or_else(|| "-".to_string());
             format!(
                 "{} (temporary; detected: {}) (may not display on this terminal)",
@@ -181,10 +190,22 @@ impl GuideOverlayComponent {
         let mut lines = vec![
             " [ Information ]".to_string(),
             format!(" TERM            : {}", info.term.as_deref().unwrap_or("-")),
-            format!(" Program         : {}", info.term_program.as_deref().unwrap_or("-")),
-            format!(" Multiplexer     : {}", info.multiplexer.as_deref().unwrap_or("-")),
-            format!(" Size            : {} x {}", frame_area.width, frame_area.height),
-            format!(" Cell            : {} x {} px", info.font_size.0, info.font_size.1),
+            format!(
+                " Program         : {}",
+                info.term_program.as_deref().unwrap_or("-")
+            ),
+            format!(
+                " Multiplexer     : {}",
+                info.multiplexer.as_deref().unwrap_or("-")
+            ),
+            format!(
+                " Size            : {} x {}",
+                frame_area.width, frame_area.height
+            ),
+            format!(
+                " Cell            : {} x {} px",
+                info.font_size.0, info.font_size.1
+            ),
             format!(" Image protocol  : {}", proto_text),
             "                   [Halfblocks] [Sixel] [Kitty*] [iTerm2] [Reset]".to_string(),
             "                   [p] Next  [Shift-p] Prev  [Backspace] Reset".to_string(),
@@ -279,8 +300,12 @@ impl Component for GuideOverlayComponent {
         }
 
         let bounds = popup_bounds(f.area());
-        let width = ((bounds.width as u32 * 80 / 100) as u16).max(1).min(bounds.width);
-        let height = ((bounds.height as u32 * 80 / 100) as u16).max(1).min(bounds.height);
+        let width = ((bounds.width as u32 * 80 / 100) as u16)
+            .max(1)
+            .min(bounds.width);
+        let height = ((bounds.height as u32 * 80 / 100) as u16)
+            .max(1)
+            .min(bounds.height);
         let area = centered_rect_in(bounds, width, height);
         self.last_area = Some(area);
         f.render_widget(Clear, area);
@@ -317,10 +342,18 @@ impl Component for GuideOverlayComponent {
         for (i, section) in GuideSection::ALL.iter().enumerate() {
             let label = labels[i].to_string();
             let width = label.chars().count() as u16;
-            let rect = Rect::new(x, inner.y, width.min(inner.width.saturating_sub(x.saturating_sub(inner.x))), 1);
+            let rect = Rect::new(
+                x,
+                inner.y,
+                width.min(inner.width.saturating_sub(x.saturating_sub(inner.x))),
+                1,
+            );
             self.tab_rects.push((*section, rect));
             let style = if *section == self.section {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::Cyan)
             };
@@ -353,10 +386,7 @@ impl Component for GuideOverlayComponent {
                 let para = Paragraph::new(text).wrap(Wrap { trim: false });
                 self.max_scroll = total.saturating_sub(content_rect.height as usize) as u16;
                 self.scroll[idx] = self.scroll[idx].min(self.max_scroll);
-                f.render_widget(
-                    para.scroll((self.scroll[idx], 0)),
-                    content_rect,
-                );
+                f.render_widget(para.scroll((self.scroll[idx], 0)), content_rect);
             }
             GuideSection::PreviewEdit => {
                 let text = Self::preview_edit_text(app);
@@ -364,10 +394,7 @@ impl Component for GuideOverlayComponent {
                 let para = Paragraph::new(text).wrap(Wrap { trim: false });
                 self.max_scroll = total.saturating_sub(content_rect.height as usize) as u16;
                 self.scroll[idx] = self.scroll[idx].min(self.max_scroll);
-                f.render_widget(
-                    para.scroll((self.scroll[idx], 0)),
-                    content_rect,
-                );
+                f.render_widget(para.scroll((self.scroll[idx], 0)), content_rect);
             }
             GuideSection::Information => {
                 let lines = Self::information_lines(app, f.area());
@@ -385,7 +412,10 @@ impl Component for GuideOverlayComponent {
                         let line = &lines[7];
                         let mut offset = 0usize;
                         for token in line.split_whitespace() {
-                            let token_start = line[offset..].find(token).map(|i| offset + i).unwrap_or(offset);
+                            let token_start = line[offset..]
+                                .find(token)
+                                .map(|i| offset + i)
+                                .unwrap_or(offset);
                             let token_end = token_start + token.chars().count();
                             let rect = Rect::new(
                                 content_rect.x.saturating_add(token_start as u16),

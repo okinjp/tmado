@@ -58,9 +58,7 @@ struct Args {
 
 impl Args {
     fn start_path(&self) -> PathBuf {
-        self.path_arg
-            .clone()
-            .unwrap_or_else(|| self.path.clone())
+        self.path_arg.clone().unwrap_or_else(|| self.path.clone())
     }
 }
 
@@ -76,7 +74,7 @@ fn init_logger(path: PathBuf) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    
+
     #[cfg(debug_assertions)]
     if let Some(ref log_path) = args.debug_log {
         init_logger(log_path.clone())?;
@@ -100,15 +98,18 @@ async fn main() -> anyhow::Result<()> {
             config.storage.onedrive.configured_redirect_uri(),
         )?;
         let token = match config.storage.onedrive.auth_method {
-            core::config::OneDriveAuthMethod::DeviceFlow => core::onedrive::auth::authenticate_device_flow(&auth_client)
-                .await
-                .map_err(|error| {
-                    log::error!("OneDrive device-flow authentication failed: {:#}", error);
-                    error
-                })?,
+            core::config::OneDriveAuthMethod::DeviceFlow => {
+                core::onedrive::auth::authenticate_device_flow(&auth_client)
+                    .await
+                    .map_err(|error| {
+                        log::error!("OneDrive device-flow authentication failed: {:#}", error);
+                        error
+                    })?
+            }
         };
-        let token_path = core::onedrive::default_token_path()
-            .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
+        let token_path = core::onedrive::default_token_path().ok_or_else(|| {
+            anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)")
+        })?;
         core::onedrive::save_token(&token_path, &token)?;
         println!(
             "OneDrive authentication succeeded. Token saved to {}\nOpen od:// in tmado to browse OneDrive for Business, SharePoint sites, and shared files (for example: tmado --path od://).",
@@ -131,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
         log::error!("Application error: {:?}", e);
         return Err(e);
     }
-    
+
     Ok(())
 }
 
@@ -179,7 +180,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(args.ssh.as_deref(), Some("alice@example.com:2222"));
-        assert_eq!(args.ssh_option, vec!["ProxyJump=bastion", "ConnectTimeout=5"]);
+        assert_eq!(
+            args.ssh_option,
+            vec!["ProxyJump=bastion", "ConnectTimeout=5"]
+        );
         assert_eq!(args.ssh_arg, vec!["-4"]);
         assert_eq!(args.ssh_config, Some(PathBuf::from("/tmp/ssh_config")));
         assert_eq!(args.ssh_identity, Some(PathBuf::from("/tmp/key")));

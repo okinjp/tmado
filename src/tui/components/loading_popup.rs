@@ -1,11 +1,11 @@
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
-use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
-use anyhow::Result;
 
 use crate::tui::app::{App, DirectoryLoadMode};
 use crate::tui::components::{Component, Message};
@@ -105,7 +105,11 @@ impl Component for LoadingPopupComponent {
                     inner.width as usize,
                 ))
                 .alignment(ratatui::layout::Alignment::Center)
-                .style(Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM)),
+                .style(
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::DIM),
+                ),
                 hint_rect,
             );
         }
@@ -118,11 +122,7 @@ impl Component for LoadingPopupComponent {
         f.render_widget(
             Paragraph::new(truncate_end_width("[ Cancel ]", btn_width as usize))
                 .alignment(ratatui::layout::Alignment::Center)
-                .style(
-                    Style::default()
-                        .fg(Color::Red)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                .style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
             cancel_rect,
         );
     }

@@ -1,54 +1,54 @@
-use ratatui::{
-    layout::{Layout, Constraint, Direction},
-    Terminal,
-};
+use anyhow::Result;
 use crossterm::{
     event::{self, EnableMouseCapture, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen},
 };
-use std::{io, path::{PathBuf}};
-use anyhow::Result;
+use ratatui::{
+    layout::{Constraint, Direction, Layout},
+    Terminal,
+};
+use std::{io, path::PathBuf};
 
 mod app;
 mod components;
-mod utils;
 mod events;
 mod handler;
-mod tasks;
-mod task_display;
 mod marquee;
-mod preview_service;
 mod notifications;
-mod ui;
+mod preview_service;
 mod ssh_watch;
+mod task_display;
+mod tasks;
+mod ui;
+mod utils;
 
-pub use app::{App, Focus, ViewMode, InputMode};
-use components::{Component, Message};
-use components::explorer::ExplorerComponent;
-use components::preview::PreviewComponent;
-use components::status_bar::{StatusBarAction, StatusBarComponent};
-use components::action_menu::ActionMenuComponent;
-use components::guide_overlay::GuideOverlayComponent;
-use components::file_info::FileInfoComponent;
-use components::input_box::InputBoxComponent;
-use components::action_form::ActionFormComponent;
-use components::duplicate::DuplicateComponent;
-use components::search::SearchComponent;
-use components::task::TaskComponent;
-use components::quit_confirm::QuitConfirmComponent;
-use components::loading_popup::LoadingPopupComponent;
-use components::delete_confirm::DeleteConfirmComponent;
-use crate::tui::ui::{rect_contains, InputLayer};
-use crate::tui::events::{TuiEvent, BackendEvent};
 use crate::core::ssh::SshCliOptions;
+use crate::core::ssh::SshConnectionSpec;
+use crate::tui::events::{BackendEvent, TuiEvent};
 use crate::tui::handler::EventHandler;
 use crate::tui::ssh_watch::SshWatcher;
-use crate::core::ssh::SshConnectionSpec;
-use std::time::Duration;
+use crate::tui::ui::{rect_contains, InputLayer};
+pub use app::{App, Focus, InputMode, ViewMode};
+use components::action_form::ActionFormComponent;
+use components::action_menu::ActionMenuComponent;
+use components::delete_confirm::DeleteConfirmComponent;
+use components::duplicate::DuplicateComponent;
+use components::explorer::ExplorerComponent;
+use components::file_info::FileInfoComponent;
+use components::guide_overlay::GuideOverlayComponent;
+use components::input_box::InputBoxComponent;
+use components::loading_popup::LoadingPopupComponent;
+use components::preview::PreviewComponent;
+use components::quit_confirm::QuitConfirmComponent;
+use components::search::SearchComponent;
+use components::status_bar::{StatusBarAction, StatusBarComponent};
+use components::task::TaskComponent;
+use components::{Component, Message};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
+use std::time::Duration;
 
 pub async fn run_tui(
     path: PathBuf,
@@ -658,7 +658,6 @@ async fn run_app(mut app: App) -> Result<()> {
     run_result
 }
 
-
 const DOUBLE_ESC_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,8 +667,7 @@ enum TerminalKeyAction {
 }
 
 fn is_global_escape(key: &event::KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char(']'))
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(']'))
 }
 
 fn terminal_key_action(
@@ -993,7 +991,10 @@ fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Resu
     let (mode, encoding) = {
         let parser = session.parser.lock().unwrap();
         let screen = parser.screen();
-        (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
+        (
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+        )
     };
     let inner = app
         .ui_layout
@@ -1019,12 +1020,14 @@ fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
-    use std::sync::Arc;
     use crate::tui::app::{App, Focus};
-    use ratatui::layout::Rect;
-    use crossterm::event::{Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind, MouseButton, KeyModifiers};
     use crate::tui::tasks::TaskStatus;
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+    use std::sync::Arc;
+    use tempfile::tempdir;
 
     #[test]
     fn test_terminal_esc_forward_and_double_esc_detach_logic() {
@@ -1101,7 +1104,10 @@ mod tests {
         handle_terminal_event(&mut app, &esc).await?;
 
         for _ in 0..200 {
-            if std::fs::metadata(&output).map(|m| m.len() >= 1).unwrap_or(false) {
+            if std::fs::metadata(&output)
+                .map(|m| m.len() >= 1)
+                .unwrap_or(false)
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1156,13 +1162,19 @@ mod tests {
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
 
-        app.notify(crate::tui::notifications::NotificationLevel::Error, "Task 'x' cancelled");
+        app.notify(
+            crate::tui::notifications::NotificationLevel::Error,
+            "Task 'x' cancelled",
+        );
         assert!(clear_error_on_escape(&mut app, &esc));
         assert!(app.notifications.current().is_none());
 
         // Esc in terminal focus must be forwarded, not consumed to clear UI.
         app.focus = Focus::Terminal;
-        app.notify(crate::tui::notifications::NotificationLevel::Error, "banner");
+        app.notify(
+            crate::tui::notifications::NotificationLevel::Error,
+            "banner",
+        );
         assert!(!clear_error_on_escape(&mut app, &esc));
         assert!(app.notifications.current().is_some());
 
@@ -1191,28 +1203,30 @@ mod tests {
         let db_dir = tempdir()?;
         let db_path = db_dir.path().join("test.db");
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
-        
+
         app.explorer_area = Rect::new(0, 0, 10, 10);
         app.preview_area = Rect::new(10, 0, 10, 10);
-        
+
         // Click explorer
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 5,
             row: 5,
             modifiers: KeyModifiers::empty(),
-        }).await?;
+        })
+        .await?;
         assert_eq!(app.focus, Focus::Explorer);
-        
+
         // Click preview
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 15,
             row: 5,
             modifiers: KeyModifiers::empty(),
-        }).await?;
+        })
+        .await?;
         assert_eq!(app.focus, Focus::Preview);
-        
+
         Ok(())
     }
 
@@ -1248,7 +1262,11 @@ mod tests {
 
         app.run_keyword_search().await?;
         assert_eq!(app.task_manager.tasks().len(), 1);
-        assert!(app.notifications.current_message().unwrap_or("").contains("already"));
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("already"));
 
         app.notifications.dismiss_all();
         app.input_value = "needle two".to_string();
@@ -1315,7 +1333,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(finished);
-        assert_eq!(app.task_manager.get(id).unwrap().status, TaskStatus::Finished);
+        assert_eq!(
+            app.task_manager.get(id).unwrap().status,
+            TaskStatus::Finished
+        );
         assert!(!app.terminals.contains_key(&target));
 
         // Cancel a long-running terminal task.
@@ -1336,7 +1357,10 @@ mod tests {
             .unwrap()
             .id;
         app.cancel_task_by_id(running);
-        assert_eq!(app.task_manager.get(running).unwrap().status, TaskStatus::Cancelled);
+        assert_eq!(
+            app.task_manager.get(running).unwrap().status,
+            TaskStatus::Cancelled
+        );
         Ok(())
     }
 
@@ -1372,7 +1396,11 @@ mod tests {
         assert!(!file_path.exists());
         assert!(app.selected_paths.is_empty());
         assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
-        assert!(app.notifications.current_message().unwrap_or("").contains("Deleted 1"));
+        assert!(app
+            .notifications
+            .current_message()
+            .unwrap_or("")
+            .contains("Deleted 1"));
         Ok(())
     }
 
@@ -1413,7 +1441,10 @@ mod tests {
         assert!(app.selected_paths.contains(&missing_path));
         let task = &app.task_manager.tasks()[0];
         assert!(matches!(task.status, TaskStatus::Failed(_)));
-        assert!(matches!(task.result, Some(crate::core::TaskData::Deleted { .. })));
+        assert!(matches!(
+            task.result,
+            Some(crate::core::TaskData::Deleted { .. })
+        ));
         assert!(app
             .notifications
             .current_message()
@@ -1483,7 +1514,8 @@ mod tests {
             column: 3,
             row: 4,
             modifiers: KeyModifiers::empty(),
-        }).await?;
+        })
+        .await?;
         assert_eq!(app.table_state.selected(), Some(2));
         assert_eq!(app.focus, Focus::Explorer);
         Ok(())
@@ -1491,10 +1523,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_iterm2_and_halfblocks_image_preview_render() -> Result<()> {
+        use crate::tui::events::PreviewData;
         use ratatui::backend::TestBackend;
         use ratatui::widgets::{Block, Borders};
         use ratatui_image::picker::ProtocolType;
-        use crate::tui::events::PreviewData;
 
         let dir = tempdir()?;
         let db_dir = tempdir()?;
@@ -1517,9 +1549,19 @@ mod tests {
         assert!(app.has_image_preview());
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
         terminal.draw(|f| {
-            app.render_image_preview(f, Rect::new(0, 0, 60, 20), Block::default().borders(Borders::ALL));
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
         })?;
-        let symbols: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(symbols.contains('▀') || symbols.contains('▄'));
 
         // iTerm2
@@ -1530,9 +1572,19 @@ mod tests {
         app.apply_preview_data(image_path.clone(), PreviewData::Image(dyn_img));
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
         terminal.draw(|f| {
-            app.render_image_preview(f, Rect::new(0, 0, 60, 20), Block::default().borders(Borders::ALL));
+            app.render_image_preview(
+                f,
+                Rect::new(0, 0, 60, 20),
+                Block::default().borders(Borders::ALL),
+            );
         })?;
-        let symbols: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(symbols.contains("\x1b]1337;File=inline=1;"));
         Ok(())
     }
@@ -1581,26 +1633,41 @@ mod tests {
             "fn main() {}\n",
         );
         assert!(!lines.is_empty());
-        assert!(lines.iter().flat_map(|l| l.spans.iter()).any(|s| s.style.fg.is_some()));
+        assert!(lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .any(|s| s.style.fg.is_some()));
     }
 
     #[test]
     fn test_visual_fixture_images_render_with_halfblocks() -> Result<()> {
         use ratatui::buffer::Buffer;
         use ratatui::widgets::StatefulWidget;
-        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visual");
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visual");
         let picker = ratatui_image::picker::Picker::halfblocks();
         let area = Rect::new(0, 0, 60, 20);
         let mut image_count = 0;
         for entry in std::fs::read_dir(&fixture_dir)? {
             let path = entry?.path();
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            if !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) { continue; }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                continue;
+            }
             assert!(std::fs::metadata(&path)?.len() < 1_048_576);
             let image = image::open(&path)?;
             let mut protocol = picker.new_resize_protocol(image);
             let mut buffer = Buffer::empty(area);
-            StatefulWidget::render(ratatui_image::StatefulImage::default(), area, &mut buffer, &mut protocol);
+            StatefulWidget::render(
+                ratatui_image::StatefulImage::default(),
+                area,
+                &mut buffer,
+                &mut protocol,
+            );
             let symbols: String = buffer.content().iter().map(|c| c.symbol()).collect();
             assert!(symbols.contains('▀'), "no Halfblocks output for {:?}", path);
             image_count += 1;
@@ -1611,9 +1678,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_image_preview_fills_frame_and_zooms() -> Result<()> {
+        use crate::tui::events::PreviewData;
         use ratatui::backend::TestBackend;
         use ratatui::widgets::{Block, Borders};
-        use crate::tui::events::PreviewData;
 
         let dir = tempdir()?;
         let db_dir = tempdir()?;
@@ -1636,7 +1703,11 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
         let mut render = |app: &mut App| -> Result<Rect> {
             terminal.draw(|f| {
-                app.render_image_preview(f, Rect::new(0, 0, 60, 20), Block::default().borders(Borders::ALL));
+                app.render_image_preview(
+                    f,
+                    Rect::new(0, 0, 60, 20),
+                    Block::default().borders(Borders::ALL),
+                );
             })?;
             app.preview_image
                 .as_ref()
@@ -1704,11 +1775,17 @@ mod tests {
         std::fs::write(dir.path().join("visible.txt"), "public")?;
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.refresh().await?;
-        assert!(app.entries.iter().all(|e| e.path.file_name().and_then(|n| n.to_str()) != Some(".hidden")));
+        assert!(app
+            .entries
+            .iter()
+            .all(|e| e.path.file_name().and_then(|n| n.to_str()) != Some(".hidden")));
 
         app.config.show_hidden = true;
         app.refresh().await?;
-        assert!(app.entries.iter().any(|e| e.path.file_name().and_then(|n| n.to_str()) == Some(".hidden")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.path.file_name().and_then(|n| n.to_str()) == Some(".hidden")));
         Ok(())
     }
 
@@ -1721,30 +1798,57 @@ mod tests {
         std::fs::write(dir.path().join("beta.txt"), "b")?;
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.refresh().await?;
-        assert!(app.entries.iter().any(|entry| entry.path.ends_with("alpha.txt")));
-        assert!(app.entries.iter().any(|entry| entry.path.ends_with("beta.txt")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("alpha.txt")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("beta.txt")));
 
         app.set_name_filter("ALP".to_string());
-        assert!(app.entries.iter().any(|entry| entry.path.ends_with("alpha.txt")));
-        assert!(!app.entries.iter().any(|entry| entry.path.ends_with("beta.txt")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("alpha.txt")));
+        assert!(!app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("beta.txt")));
 
         app.clear_name_filter();
-        assert!(app.entries.iter().any(|entry| entry.path.ends_with("beta.txt")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("beta.txt")));
         Ok(())
     }
 
     async fn dispatch_preview_event(app: &mut App, event: BackendEvent) {
         match event {
-            BackendEvent::PreviewLoaded { request_id, path, data } => {
+            BackendEvent::PreviewLoaded {
+                request_id,
+                path,
+                data,
+            } => {
                 app.apply_preview_event(request_id, path, data);
             }
-            BackendEvent::PreviewDecoded { request_id, path, result } => {
+            BackendEvent::PreviewDecoded {
+                request_id,
+                path,
+                result,
+            } => {
                 app.apply_decoded_image(request_id, path, result);
             }
             BackendEvent::PreviewEncoded { key, result } => {
                 app.apply_encoded_preview(key, result);
             }
-            BackendEvent::PreviewHighlighted { request_id, path, lines } => {
+            BackendEvent::PreviewHighlighted {
+                request_id,
+                path,
+                lines,
+            } => {
                 app.apply_highlighted(request_id, path, lines);
             }
             BackendEvent::FileChanged(_) => {}
@@ -1822,7 +1926,10 @@ mod tests {
 
         wait_for_preview(&mut app, &mut rx, |app| app.original_image.is_some()).await?;
         assert!(app.has_image_preview());
-        assert!(app.preview_loading.is_some(), "placeholder should remain until encode completes");
+        assert!(
+            app.preview_loading.is_some(),
+            "placeholder should remain until encode completes"
+        );
 
         let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
         let started = std::time::Instant::now();
@@ -1858,7 +1965,10 @@ mod tests {
             );
         })?;
         assert!(app.preview_pending_key.is_some());
-        assert_ne!(app.preview_render_key, Some(app.preview_pending_key.unwrap()));
+        assert_ne!(
+            app.preview_render_key,
+            Some(app.preview_pending_key.unwrap())
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_millis(150),
             "zoom render must not block on encoding: {:?}",
@@ -1936,7 +2046,12 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if app.service_stats_for_test().prefetched >= 2
-                && app.preview_service.as_ref().map(|s| s.cache_entries()).unwrap_or(0) >= 3
+                && app
+                    .preview_service
+                    .as_ref()
+                    .map(|s| s.cache_entries())
+                    .unwrap_or(0)
+                    >= 3
             {
                 break;
             }
@@ -2055,14 +2170,16 @@ mod tests {
         assert!(app.next_tick_delay().is_some());
         let text = app.loading_text().unwrap();
         assert!(text.ends_with(&format!("Loading {}", image_path.display())));
-        assert!(["| Loading", "/ Loading", "- Loading", "\\ Loading"].iter().any(|p| text.starts_with(p)));
+        assert!(["| Loading", "/ Loading", "- Loading", "\\ Loading"]
+            .iter()
+            .any(|p| text.starts_with(p)));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_explorer_draws_visible_rows_with_offset() -> Result<()> {
-        use ratatui::backend::TestBackend;
         use crate::tui::components::{explorer::ExplorerComponent, Component};
+        use ratatui::backend::TestBackend;
 
         let dir = tempdir()?;
         let db_dir = tempdir()?;
@@ -2095,13 +2212,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_wheel_in_preview_pans_without_reloading() -> Result<()> {
-        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind, KeyModifiers};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let dir = tempdir()?;
         let db_dir = tempdir()?;
         let db_path = db_dir.path().join("test.db");
         let image_path = dir.path().join("photo.png");
-        image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255]))
-            .save(&image_path)?;
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255])).save(&image_path)?;
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.picker = Some(ratatui_image::picker::Picker::halfblocks());
         app.refresh().await?;
@@ -2176,14 +2292,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "manual performance comparison benchmark"]
     async fn bench_preview_speed_comparison() -> Result<()> {
-        use std::time::Instant;
-        use ratatui::backend::TestBackend;
-        use ratatui::widgets::{Block, Borders};
-        use crate::tui::events::{BackendEvent, PreviewData, TuiEvent};
         use crate::core::config::PreviewSettings;
+        use crate::tui::events::{BackendEvent, PreviewData, TuiEvent};
         use crate::tui::preview_service::{
             build_decode_request, DecodeKind, HighlightRequest, ImageCacheKey, PreviewService,
         };
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{Block, Borders};
+        use std::time::Instant;
 
         async fn recv_backend_event(
             rx: &mut tokio::sync::mpsc::Receiver<TuiEvent>,
@@ -2238,7 +2354,10 @@ mod tests {
             .await;
         let worker_decode_event = recv_backend_event(&mut rx).await;
         let worker_decode = start.elapsed();
-        assert!(matches!(worker_decode_event, Some(BackendEvent::PreviewDecoded { result: Ok(_), .. })));
+        assert!(matches!(
+            worker_decode_event,
+            Some(BackendEvent::PreviewDecoded { result: Ok(_), .. })
+        ));
 
         service.begin_selection(2);
         let start = Instant::now();
@@ -2254,7 +2373,10 @@ mod tests {
             .await;
         let cache_hit_event = recv_backend_event(&mut rx).await;
         let cache_hit = start.elapsed();
-        assert!(matches!(cache_hit_event, Some(BackendEvent::PreviewDecoded { result: Ok(_), .. })));
+        assert!(matches!(
+            cache_hit_event,
+            Some(BackendEvent::PreviewDecoded { result: Ok(_), .. })
+        ));
         let service_stats = service.stats();
 
         // Baseline: synchronous encode during render (old behavior).
@@ -2270,7 +2392,10 @@ mod tests {
         )
         .await?;
         sync_app.picker = Some(ratatui_image::picker::Picker::halfblocks());
-        sync_app.apply_preview_data(image_path.clone(), PreviewData::Image(image::open(&fixture)?));
+        sync_app.apply_preview_data(
+            image_path.clone(),
+            PreviewData::Image(image::open(&fixture)?),
+        );
         let mut sync_terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
         let start = Instant::now();
         sync_terminal.draw(|f| {
@@ -2384,26 +2509,77 @@ mod tests {
         let async_highlight_total = async_highlight_request + start_wait.elapsed();
 
         println!("=== preview performance benchmark (debug build) ===");
-        println!("old decode from file        : {:.2} ms", old_file_decode.as_secs_f64() * 1000.0);
-        println!("old decode from memory      : {:.2} ms", old_mem_decode.as_secs_f64() * 1000.0);
-        println!("new worker decode roundtrip : {:.2} ms", worker_decode.as_secs_f64() * 1000.0);
-        println!("new cache hit decode        : {:.3} ms", cache_hit.as_secs_f64() * 1000.0);
-        println!("  decoded={} cache_hits={}", service_stats.decoded, service_stats.cache_hits);
-        println!("old sync render (encode)    : {:.2} ms", sync_render_block.as_secs_f64() * 1000.0);
-        println!("old 10x zoom UI (blocking)  : {:.2} ms", sync_ten_zoom_ui.as_secs_f64() * 1000.0);
-        println!("new async render request    : {:.3} ms", async_render_request.as_secs_f64() * 1000.0);
-        println!("new 10x zoom UI request     : {:.3} ms", ten_zoom_ui.as_secs_f64() * 1000.0);
-        println!("new 10x zoom until latest   : {:.2} ms", ten_zoom_total.as_secs_f64() * 1000.0);
-        println!("  encoded={} superseded={} cache_bytes={}", app_stats.encoded, app_stats.encode_superseded, app.preview_service.as_ref().map(|s| s.cache_bytes()).unwrap_or(0));
-        println!("old sync highlight ({}KB)    : {:.2} ms", content_kb, sync_highlight.as_secs_f64() * 1000.0);
-        println!("new highlight request       : {:.3} ms", async_highlight_request.as_secs_f64() * 1000.0);
-        println!("new highlight roundtrip     : {:.2} ms", async_highlight_total.as_secs_f64() * 1000.0);
+        println!(
+            "old decode from file        : {:.2} ms",
+            old_file_decode.as_secs_f64() * 1000.0
+        );
+        println!(
+            "old decode from memory      : {:.2} ms",
+            old_mem_decode.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new worker decode roundtrip : {:.2} ms",
+            worker_decode.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new cache hit decode        : {:.3} ms",
+            cache_hit.as_secs_f64() * 1000.0
+        );
+        println!(
+            "  decoded={} cache_hits={}",
+            service_stats.decoded, service_stats.cache_hits
+        );
+        println!(
+            "old sync render (encode)    : {:.2} ms",
+            sync_render_block.as_secs_f64() * 1000.0
+        );
+        println!(
+            "old 10x zoom UI (blocking)  : {:.2} ms",
+            sync_ten_zoom_ui.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new async render request    : {:.3} ms",
+            async_render_request.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new 10x zoom UI request     : {:.3} ms",
+            ten_zoom_ui.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new 10x zoom until latest   : {:.2} ms",
+            ten_zoom_total.as_secs_f64() * 1000.0
+        );
+        println!(
+            "  encoded={} superseded={} cache_bytes={}",
+            app_stats.encoded,
+            app_stats.encode_superseded,
+            app.preview_service
+                .as_ref()
+                .map(|s| s.cache_bytes())
+                .unwrap_or(0)
+        );
+        println!(
+            "old sync highlight ({}KB)    : {:.2} ms",
+            content_kb,
+            sync_highlight.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new highlight request       : {:.3} ms",
+            async_highlight_request.as_secs_f64() * 1000.0
+        );
+        println!(
+            "new highlight roundtrip     : {:.2} ms",
+            async_highlight_total.as_secs_f64() * 1000.0
+        );
 
         // Coalescing comparison: two rapid encode requests for the same image.
         async fn rapid_encode_roundtrip(
             delay_ms: u64,
             fixture: &std::path::Path,
-        ) -> Result<(std::time::Duration, crate::tui::preview_service::PreviewStatsSnapshot)> {
+        ) -> Result<(
+            std::time::Duration,
+            crate::tui::preview_service::PreviewStatsSnapshot,
+        )> {
             use crate::core::config::ImageScaleMode;
             use crate::tui::preview_service::{EncodeRequest, PreviewImage, PreviewRenderKey};
             let (tx, mut rx) = tokio::sync::mpsc::channel(100);
@@ -2452,10 +2628,8 @@ mod tests {
             }
             Ok((start.elapsed(), service.stats()))
         }
-        let (no_coalesce_time, no_coalesce_stats) =
-            rapid_encode_roundtrip(0, &fixture).await?;
-        let (coalesce_time, coalesce_stats) =
-            rapid_encode_roundtrip(20, &fixture).await?;
+        let (no_coalesce_time, no_coalesce_stats) = rapid_encode_roundtrip(0, &fixture).await?;
+        let (coalesce_time, coalesce_stats) = rapid_encode_roundtrip(20, &fixture).await?;
         println!(
             "rapid 2 encodes, no coalesce: {:.1} ms (encoded={}, superseded={})",
             no_coalesce_time.as_secs_f64() * 1000.0,
@@ -2472,7 +2646,9 @@ mod tests {
         // Large-image encode with lazy pyramid levels (4096x2730, Halfblocks).
         {
             use crate::core::config::ImageScaleMode;
-            use crate::tui::preview_service::{encode_image, EncodeRequest, PreviewImage, PreviewRenderKey};
+            use crate::tui::preview_service::{
+                encode_image, EncodeRequest, PreviewImage, PreviewRenderKey,
+            };
             let picker = ratatui_image::picker::Picker::halfblocks();
             let large_image = PreviewImage::new(image::DynamicImage::new_rgb8(4096, 2730));
             let area = Rect::new(0, 0, 58, 18);
@@ -2504,14 +2680,25 @@ mod tests {
             let start = Instant::now();
             let _ = encode_image(make_req(4.0, 40), &picker).expect("encode large image");
             let large_pan_cached = start.elapsed();
-            println!("large 4096x2730 fit (first, builds level): {:.1} ms", large_fit.as_secs_f64() * 1000.0);
-            println!("large 4096x2730 fit (cached level)      : {:.1} ms", large_fit_cached.as_secs_f64() * 1000.0);
-            println!("large 4096x2730 zoom4 pan (new level)   : {:.1} ms", large_zoom_pan.as_secs_f64() * 1000.0);
-            println!("large 4096x2730 zoom4 pan (cached)      : {:.1} ms", large_pan_cached.as_secs_f64() * 1000.0);
+            println!(
+                "large 4096x2730 fit (first, builds level): {:.1} ms",
+                large_fit.as_secs_f64() * 1000.0
+            );
+            println!(
+                "large 4096x2730 fit (cached level)      : {:.1} ms",
+                large_fit_cached.as_secs_f64() * 1000.0
+            );
+            println!(
+                "large 4096x2730 zoom4 pan (new level)   : {:.1} ms",
+                large_zoom_pan.as_secs_f64() * 1000.0
+            );
+            println!(
+                "large 4096x2730 zoom4 pan (cached)      : {:.1} ms",
+                large_pan_cached.as_secs_f64() * 1000.0
+            );
         }
         Ok(())
     }
-
 
     fn mouse_left_down(column: u16, row: u16) -> MouseEvent {
         MouseEvent {
@@ -2586,10 +2773,7 @@ mod tests {
             .contains("disabled while viewing an image"));
         app.notifications.dismiss_all();
         let mut preview = PreviewComponent::new();
-        let e_key = Event::Key(KeyEvent::new(
-            KeyCode::Char('e'),
-            KeyModifiers::empty(),
-        ));
+        let e_key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty()));
         preview.handle_event(&e_key, &mut app).await?;
         assert_eq!(app.task_manager.tasks().len(), task_count);
         assert!(app
@@ -2743,7 +2927,10 @@ mod tests {
         app.show_guide_overlay = true;
         let mut guide = GuideOverlayComponent::new();
         let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 40))?;
-        let draw = |guide: &mut GuideOverlayComponent, app: &mut App, terminal: &mut ratatui::Terminal<TestBackend>| -> Result<String> {
+        let draw = |guide: &mut GuideOverlayComponent,
+                    app: &mut App,
+                    terminal: &mut ratatui::Terminal<TestBackend>|
+         -> Result<String> {
             terminal.draw(|f| guide.draw(f, f.area(), app))?;
             Ok(terminal
                 .backend()
@@ -2802,10 +2989,7 @@ mod tests {
             .find(|(proto, _)| *proto == ratatui_image::picker::ProtocolType::Kitty)
             .map(|(_, rect)| *rect)
             .expect("kitty chip");
-        let chip_click = mouse_left_down(
-            kitty_rect.x + kitty_rect.width / 2,
-            kitty_rect.y,
-        );
+        let chip_click = mouse_left_down(kitty_rect.x + kitty_rect.width / 2, kitty_rect.y);
         guide
             .handle_event(&Event::Mouse(chip_click), &mut app)
             .await?;
@@ -2868,48 +3052,57 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
         terminal.draw(|f| explorer.draw(f, area, &mut app))?;
         let size_col = app.ui_layout.explorer_header_columns[1];
-        app.handle_mouse_event(mouse_left_down(
-            size_col.x + size_col.width / 2,
-            size_col.y,
-        ))
-        .await?;
+        app.handle_mouse_event(mouse_left_down(size_col.x + size_col.width / 2, size_col.y))
+            .await?;
         assert_eq!(app.sort_by, crate::tui::app::SortBy::Size);
-        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Descending);
+        assert_eq!(
+            app.sort_direction,
+            crate::tui::app::SortDirection::Descending
+        );
         let names: Vec<String> = app
             .entries
             .iter()
             .filter_map(|e| e.path.file_name().map(|n| n.to_string_lossy().to_string()))
             .filter(|name| name.ends_with(".txt"))
             .collect();
-        assert_eq!(names, vec!["b_big.txt".to_string(), "a_small.txt".to_string()]);
+        assert_eq!(
+            names,
+            vec!["b_big.txt".to_string(), "a_small.txt".to_string()]
+        );
         // Clicking the same header toggles direction.
         terminal.draw(|f| explorer.draw(f, area, &mut app))?;
         let size_col = app.ui_layout.explorer_header_columns[1];
-        app.handle_mouse_event(mouse_left_down(
-            size_col.x + size_col.width / 2,
-            size_col.y,
-        ))
-        .await?;
-        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Ascending);
+        app.handle_mouse_event(mouse_left_down(size_col.x + size_col.width / 2, size_col.y))
+            .await?;
+        assert_eq!(
+            app.sort_direction,
+            crate::tui::app::SortDirection::Ascending
+        );
         // Keyboard sort uses the same state and toggles on repeated press.
         let n_key = Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         explorer.handle_event(&n_key, &mut app).await?;
         assert_eq!(app.sort_by, crate::tui::app::SortBy::Name);
-        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Ascending);
+        assert_eq!(
+            app.sort_direction,
+            crate::tui::app::SortDirection::Ascending
+        );
         explorer.handle_event(&n_key, &mut app).await?;
-        assert_eq!(app.sort_direction, crate::tui::app::SortDirection::Descending);
+        assert_eq!(
+            app.sort_direction,
+            crate::tui::app::SortDirection::Descending
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn test_duplicates_checkbox_mouse_and_popups_outside_noop() -> Result<()> {
-        use crate::tui::components::duplicate::DuplicateComponent;
+        use crate::core::config::ActionConfig;
         use crate::tui::components::action_form::ActionFormComponent;
         use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::duplicate::DuplicateComponent;
         use crate::tui::components::input_box::InputBoxComponent;
         use crate::tui::components::quit_confirm::QuitConfirmComponent;
         use crate::tui::components::Component;
-        use crate::core::config::ActionConfig;
         use crossterm::event::Event;
         use ratatui::backend::TestBackend;
 
@@ -2952,10 +3145,7 @@ mod tests {
         assert!(app.waiting_to_quit);
         let no_rect = quit.no_rect().expect("no button");
         quit.handle_event(
-            &Event::Mouse(mouse_left_down(
-                no_rect.x + no_rect.width / 2,
-                no_rect.y,
-            )),
+            &Event::Mouse(mouse_left_down(no_rect.x + no_rect.width / 2, no_rect.y)),
             &mut app,
         )
         .await?;
@@ -2965,10 +3155,7 @@ mod tests {
         let yes_rect = quit.yes_rect().expect("yes button");
         let msg = quit
             .handle_event(
-                &Event::Mouse(mouse_left_down(
-                    yes_rect.x + yes_rect.width / 2,
-                    yes_rect.y,
-                )),
+                &Event::Mouse(mouse_left_down(yes_rect.x + yes_rect.width / 2, yes_rect.y)),
                 &mut app,
             )
             .await?;
@@ -3047,25 +3234,22 @@ mod tests {
             bar.draw(f, Rect::new(0, 19, 100, 1), &mut app);
         })?;
         let guide_rect = app.ui_layout.status_guide_rect.expect("guide hint rect");
-        let refresh_rect = app.ui_layout.status_refresh_rect.expect("refresh hint rect");
+        let refresh_rect = app
+            .ui_layout
+            .status_refresh_rect
+            .expect("refresh hint rect");
         app.show_guide_overlay = false;
         assert_eq!(
             StatusBarComponent::handle_mouse(
                 &app,
-                &mouse_left_down(
-                    guide_rect.x + guide_rect.width / 2,
-                    guide_rect.y,
-                )
+                &mouse_left_down(guide_rect.x + guide_rect.width / 2, guide_rect.y,)
             ),
             StatusBarAction::OpenGuide
         );
         assert_eq!(
             StatusBarComponent::handle_mouse(
                 &app,
-                &mouse_left_down(
-                    refresh_rect.x + refresh_rect.width / 2,
-                    refresh_rect.y,
-                )
+                &mouse_left_down(refresh_rect.x + refresh_rect.width / 2, refresh_rect.y,)
             ),
             StatusBarAction::Refresh
         );
@@ -3123,17 +3307,20 @@ mod tests {
             row: 5,
             modifiers: KeyModifiers::empty(),
         };
-        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown)).await?;
+        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown))
+            .await?;
         assert_eq!(app.table_state.selected(), Some(3));
         let request_before = app.preview_request_id;
         app.table_state.select(Some(app.entries.len() - 1));
-        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown)).await?;
+        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown))
+            .await?;
         assert_eq!(app.table_state.selected(), Some(app.entries.len() - 1));
         assert_eq!(app.preview_request_id, request_before);
 
         app.config.reverse_scroll = true;
         app.table_state.select(Some(2));
-        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown)).await?;
+        app.handle_mouse_event(wheel(MouseEventKind::ScrollDown))
+            .await?;
         assert_eq!(app.table_state.selected(), Some(1));
         Ok(())
     }
@@ -3174,7 +3361,10 @@ mod tests {
         assert!(labels.contains(&"Task History"));
         assert!(items.iter().any(|i| i.action == ContextMenuAction::Refresh
             && i.shortcut.as_deref().unwrap_or("").starts_with("R /")));
-        let edit = items.iter().find(|i| i.action == ContextMenuAction::Edit).unwrap();
+        let edit = items
+            .iter()
+            .find(|i| i.action == ContextMenuAction::Edit)
+            .unwrap();
         assert!(edit.enabled);
 
         // ToggleMark action from menu.
@@ -3267,6 +3457,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_narrow_screen_popups_stay_windowed_and_clamped() -> Result<()> {
+        use crate::core::config::ActionConfig;
         use crate::tui::components::action_form::ActionFormComponent;
         use crate::tui::components::action_menu::ActionMenuComponent;
         use crate::tui::components::guide_overlay::GuideOverlayComponent;
@@ -3274,7 +3465,6 @@ mod tests {
         use crate::tui::components::quit_confirm::QuitConfirmComponent;
         use crate::tui::components::Component;
         use crate::tui::ui::{popup_bounds, rect_contains};
-        use crate::core::config::ActionConfig;
         use ratatui::backend::TestBackend;
         let dir = tempdir()?;
         let db_dir = tempdir()?;
@@ -3387,7 +3577,10 @@ mod tests {
             7,
             KeyModifiers::empty(),
         ));
-        let mouse = match left { Event::Mouse(m) => m, _ => unreachable!() };
+        let mouse = match left {
+            Event::Mouse(m) => m,
+            _ => unreachable!(),
+        };
         assert_eq!(
             encode_mouse_event(&mouse, inner, M::Press, E::Sgr),
             Some(b"\x1b[<0;6;3M".to_vec())
@@ -3397,7 +3590,12 @@ mod tests {
             encode_mouse_event(&mouse, Rect::new(0, 0, 5, 5), M::Press, E::Sgr),
             None
         );
-        let release = make(MouseEventKind::Up(MouseButton::Left), 15, 7, KeyModifiers::empty());
+        let release = make(
+            MouseEventKind::Up(MouseButton::Left),
+            15,
+            7,
+            KeyModifiers::empty(),
+        );
         assert_eq!(encode_mouse_event(&release, inner, M::Press, E::Sgr), None);
         assert_eq!(
             encode_mouse_event(&release, inner, M::PressRelease, E::Sgr),
@@ -3419,12 +3617,20 @@ mod tests {
             Some(b"\x1b[<64;6;3M".to_vec())
         );
         let moved = make(MouseEventKind::Moved, 15, 7, KeyModifiers::empty());
-        assert_eq!(encode_mouse_event(&moved, inner, M::ButtonMotion, E::Sgr), None);
+        assert_eq!(
+            encode_mouse_event(&moved, inner, M::ButtonMotion, E::Sgr),
+            None
+        );
         assert_eq!(
             encode_mouse_event(&moved, inner, M::AnyMotion, E::Sgr),
             Some(b"\x1b[<35;6;3M".to_vec())
         );
-        let drag = make(MouseEventKind::Drag(MouseButton::Left), 15, 7, KeyModifiers::empty());
+        let drag = make(
+            MouseEventKind::Drag(MouseButton::Left),
+            15,
+            7,
+            KeyModifiers::empty(),
+        );
         assert_eq!(
             encode_mouse_event(&drag, inner, M::ButtonMotion, E::Sgr),
             Some(b"\x1b[<32;6;3M".to_vec())
@@ -3433,7 +3639,12 @@ mod tests {
             encode_mouse_event(&mouse, inner, M::Press, E::Default),
             Some(vec![27, b'[', b'M', 32, 38, 35])
         );
-        let far = make(MouseEventKind::Down(MouseButton::Left), 310, 7, KeyModifiers::empty());
+        let far = make(
+            MouseEventKind::Down(MouseButton::Left),
+            310,
+            7,
+            KeyModifiers::empty(),
+        );
         let wide = Rect::new(10, 5, 400, 10);
         assert_eq!(encode_mouse_event(&far, wide, M::Press, E::Default), None);
         let utf8 = encode_mouse_event(&far, wide, M::Press, E::Utf8).unwrap();
@@ -3480,7 +3691,14 @@ mod tests {
         assert_eq!(list_row_at(area, 5, 10, false, 1), Some(5));
         assert_eq!(list_row_at(area, 5, 10, false, 5), None);
         let w = scroll_window_for_selection(8, 0, 20, 5);
-        assert_eq!(w, ScrollWindow { offset: 4, visible: 5, total: 20 });
+        assert_eq!(
+            w,
+            ScrollWindow {
+                offset: 4,
+                visible: 5,
+                total: 20
+            }
+        );
         let w = scroll_window_for_selection(0, 4, 20, 5);
         assert_eq!(w.offset, 0);
     }
@@ -3489,10 +3707,22 @@ mod tests {
     fn test_protocol_parsing_and_terminal_version() {
         use ratatui_image::picker::ProtocolType;
         assert_eq!(App::parse_preview_protocol("auto"), None);
-        assert_eq!(App::parse_preview_protocol("halfblocks"), Some(ProtocolType::Halfblocks));
-        assert_eq!(App::parse_preview_protocol("sixel"), Some(ProtocolType::Sixel));
-        assert_eq!(App::parse_preview_protocol("kitty"), Some(ProtocolType::Kitty));
-        assert_eq!(App::parse_preview_protocol("iterm2"), Some(ProtocolType::Iterm2));
+        assert_eq!(
+            App::parse_preview_protocol("halfblocks"),
+            Some(ProtocolType::Halfblocks)
+        );
+        assert_eq!(
+            App::parse_preview_protocol("sixel"),
+            Some(ProtocolType::Sixel)
+        );
+        assert_eq!(
+            App::parse_preview_protocol("kitty"),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            App::parse_preview_protocol("iterm2"),
+            Some(ProtocolType::Iterm2)
+        );
         assert_eq!(App::parse_preview_protocol("unknown"), None);
         let response = b"\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\";
         assert_eq!(
@@ -3507,7 +3737,11 @@ mod tests {
     fn test_wezterm_env_detection_and_lazy_challenge_conditions() {
         use ratatui_image::picker::ProtocolType;
         assert!(App::env_indicates_wezterm(Some("WezTerm"), None, false));
-        assert!(App::env_indicates_wezterm(Some("wezterm-nightly"), None, false));
+        assert!(App::env_indicates_wezterm(
+            Some("wezterm-nightly"),
+            None,
+            false
+        ));
         assert!(App::env_indicates_wezterm(None, Some("WezTerm"), false));
         assert!(!App::env_indicates_wezterm(Some("iTerm.app"), None, true));
         assert!(!App::env_indicates_wezterm(Some("herdr"), None, true));
@@ -3586,7 +3820,10 @@ mod tests {
         );
         assert!(!app.protocol_challenge_pending);
         assert_eq!(app.current_protocol_for_display(), ProtocolType::Iterm2);
-        assert_eq!(app.terminal_info.detected_protocol, Some(ProtocolType::Iterm2));
+        assert_eq!(
+            app.terminal_info.detected_protocol,
+            Some(ProtocolType::Iterm2)
+        );
         assert_eq!(
             app.terminal_info.terminal_version.as_deref(),
             Some("WezTerm 20240203-110809-5046fc22")
@@ -3599,7 +3836,10 @@ mod tests {
         app.protocol_challenge_pending = true;
         app.apply_protocol_challenge_result(Some("kitty 0.34.0".to_string()), 12);
         assert_eq!(app.current_protocol_for_display(), ProtocolType::Kitty);
-        assert_eq!(app.terminal_info.detected_protocol, Some(ProtocolType::Kitty));
+        assert_eq!(
+            app.terminal_info.detected_protocol,
+            Some(ProtocolType::Kitty)
+        );
         Ok(())
     }
 
@@ -3660,7 +3900,9 @@ mod tests {
         assert_eq!(app.list_state.selected(), Some(11));
         search.handle_event(&key(KeyCode::PageUp), &mut app).await?;
         assert_eq!(app.list_state.selected(), Some(0));
-        search.handle_event(&key(KeyCode::PageDown), &mut app).await?;
+        search
+            .handle_event(&key(KeyCode::PageDown), &mut app)
+            .await?;
         assert_eq!(app.list_state.selected(), Some(11));
 
         // Tab switches panes; Esc in Preview returns to list without leaving Search.
@@ -3726,14 +3968,13 @@ mod tests {
             .await;
         app.list_state.select(Some(1));
         app.update_preview().await?;
-        app.apply_preview_data(
-            img1.clone(),
-            PreviewData::Image(image::open(&img1)?),
-        );
+        app.apply_preview_data(img1.clone(), PreviewData::Image(image::open(&img1)?));
 
         let mut preview = PreviewComponent::new();
         let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
-        preview.handle_event(&key(KeyCode::Char('n')), &mut app).await?;
+        preview
+            .handle_event(&key(KeyCode::Char('n')), &mut app)
+            .await?;
         assert_eq!(app.list_state.selected(), Some(2));
         assert_eq!(app.table_state.selected(), table_before);
 
@@ -3766,7 +4007,9 @@ mod tests {
         app.terminals.insert(text_path.clone(), session);
         app.list_state.select(Some(0));
         app.focus = Focus::Explorer;
-        search.handle_event(&key(KeyCode::Char('e')), &mut app).await?;
+        search
+            .handle_event(&key(KeyCode::Char('e')), &mut app)
+            .await?;
         assert_eq!(app.focus, Focus::Terminal);
         assert_eq!(app.active_terminal, Some(text_path.clone()));
         assert_eq!(app.view_mode, ViewMode::Search);
@@ -3778,7 +4021,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_preview_double_click_edit_requires_three_clicks_from_results() -> Result<()> {
+    async fn test_search_preview_double_click_edit_requires_three_clicks_from_results() -> Result<()>
+    {
         use crate::tui::components::search::SearchComponent;
         use crate::tui::components::Component;
         use crossterm::event::Event;
@@ -3832,7 +4076,8 @@ mod tests {
                 root: dir.path().to_path_buf(),
                 query: "needle".into(),
             },
-            "Search 'needle' in a workspace with a deliberately long description for wrapping".into(),
+            "Search 'needle' in a workspace with a deliberately long description for wrapping"
+                .into(),
             dir.path().to_path_buf(),
         );
         app.task_manager.mark_running(id1);
@@ -4029,7 +4274,10 @@ mod tests {
             &mut app,
         )
         .await?;
-        assert_eq!(app.task_manager.get(id2).unwrap().status, TaskStatus::Cancelled);
+        assert_eq!(
+            app.task_manager.get(id2).unwrap().status,
+            TaskStatus::Cancelled
+        );
 
         let (id3, _) = app.task_manager.add_task(
             TaskKind::KeywordSearch {
@@ -4043,14 +4291,14 @@ mod tests {
         assert_eq!(app.selected_task_id, Some(id3));
         app.focus = Focus::Preview;
         task.handle_event(
-            &Event::Key(KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL,
-            )),
+            &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             &mut app,
         )
         .await?;
-        assert_eq!(app.task_manager.get(id3).unwrap().status, TaskStatus::Cancelled);
+        assert_eq!(
+            app.task_manager.get(id3).unwrap().status,
+            TaskStatus::Cancelled
+        );
         Ok(())
     }
 
@@ -4116,14 +4364,14 @@ mod tests {
         app.show_guide_overlay = false;
         let _ = guide_terminal.draw(|f| guide.draw(f, f.area(), &mut app));
 
-        app.enter_search_view(vec![dir.path().join("note.txt")]).await;
+        app.enter_search_view(vec![dir.path().join("note.txt")])
+            .await;
         app.focus = Focus::Preview;
         app.show_guide_overlay = true;
         guide_terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
         assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
         Ok(())
     }
-
 
     #[tokio::test]
     async fn test_ssh_cli_validation_and_goto_restrictions() -> Result<()> {
@@ -4160,7 +4408,10 @@ mod tests {
             &app.config.storage.ssh,
         )?;
         app.terminal_info.backend = format!("SSH {}", spec.display_destination());
-        assert!(app.terminal_info.backend.contains("SSH alice@example.com:2222"));
+        assert!(app
+            .terminal_info
+            .backend
+            .contains("SSH alice@example.com:2222"));
         app.ssh_connection = Some(spec);
         app.ssh_home = Some(PathBuf::from("/home/alice"));
         let err = app
@@ -4180,13 +4431,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_ssh_path_resolution_and_watch_defaults() -> Result<()> {
-        use crate::core::ssh::{resolve_remote_path, SshConnectionSpec, SshCliOptions};
+        use crate::core::ssh::{resolve_remote_path, SshCliOptions, SshConnectionSpec};
         use std::path::Path;
         let home = PathBuf::from("/home/alice");
-        assert_eq!(
-            resolve_remote_path("~", Path::new("/srv"), &home),
-            home
-        );
+        assert_eq!(resolve_remote_path("~", Path::new("/srv"), &home), home);
         assert_eq!(
             resolve_remote_path("sub", Path::new("/srv"), &home),
             PathBuf::from("/srv/sub")
@@ -4208,15 +4456,19 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
     fn test_terminal_restore_sequence_and_writer() {
         let seq = terminal_restore_sequence();
         for token in [
-            "?1003l", "?1002l", "?1000l", "?1015l", "?1006l", "?1005l", "?1004l",
-            "?2004l", "?25h", "0m", "?1049l", "2J", "?1049l", "Ga=d",
+            "?1003l", "?1002l", "?1000l", "?1015l", "?1006l", "?1005l", "?1004l", "?2004l", "?25h",
+            "0m", "?1049l", "2J", "?1049l", "Ga=d",
         ] {
-            assert!(seq.contains(token), "missing restore token {} in {:?}", token, seq);
+            assert!(
+                seq.contains(token),
+                "missing restore token {} in {:?}",
+                token,
+                seq
+            );
         }
         let mut out = Vec::new();
         write_restore_sequence(&mut out).unwrap();
@@ -4263,9 +4515,19 @@ mod tests {
         let mut component = FileInfoComponent::new();
         let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 25))?;
         terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
-        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(text.contains("File Info: note.txt"));
-        assert!(text.contains("[x]"), "file info close button missing: {}", text);
+        assert!(
+            text.contains("[x]"),
+            "file info close button missing: {}",
+            text
+        );
         assert!(text.contains("Loading file info"));
         let bounds = popup_bounds(Rect::new(0, 0, 100, 25));
         let area = component.last_area().expect("popup area");
@@ -4300,7 +4562,13 @@ mod tests {
         // Stale request id is ignored.
         app.apply_file_info_event(request_id + 100, file.clone(), Err("stale".to_string()));
         terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
-        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(text.contains("12,345 bytes"));
         assert!(text.contains("-rw-r----- (0640)"));
         assert!(text.contains("alice (uid 1000)"));
@@ -4340,7 +4608,13 @@ mod tests {
             Err("permission denied".to_string()),
         );
         terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
-        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(text.contains("permission denied"));
         let mut narrow = ratatui::Terminal::new(TestBackend::new(30, 8))?;
         narrow.draw(|f| component.draw(f, f.area(), &mut app))?;
@@ -4380,7 +4654,10 @@ mod tests {
             }
         }
         let task = &app.task_manager.tasks()[0];
-        assert_eq!(task.status, TaskStatus::Failed("Terminal exited with code 7".to_string()));
+        assert_eq!(
+            task.status,
+            TaskStatus::Failed("Terminal exited with code 7".to_string())
+        );
         let failure = task.failure.as_ref().expect("failure detail");
         assert!(failure.summary.contains("code 7"));
         assert!(failure.detail.as_deref().unwrap_or("").contains("boom"));
@@ -4430,7 +4707,10 @@ mod tests {
             backends: Vec::new(),
         };
         app.execute_action_task(&action, &[])?;
-        assert!(matches!(app.task_manager.tasks()[0].kind, crate::tui::tasks::TaskKind::BulkAction { .. }));
+        assert!(matches!(
+            app.task_manager.tasks()[0].kind,
+            crate::tui::tasks::TaskKind::BulkAction { .. }
+        ));
         for _ in 0..200 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             app.tick_tasks().await;
@@ -4487,7 +4767,9 @@ mod tests {
         };
         app.config.actions = vec![action.clone()];
         let items = ActionMenuComponent::build_items(&app);
-        assert!(items.iter().any(|item| item.label.contains("[sudo optional]")));
+        assert!(items
+            .iter()
+            .any(|item| item.label.contains("[sudo optional]")));
         app.pending_action = Some(action);
         app.input_mode = InputMode::Action;
         app.action_elevated_now = false;
@@ -4497,7 +4779,13 @@ mod tests {
         let mut form = ActionFormComponent::new();
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 20))?;
         terminal.draw(|f| form.draw(f, f.area(), &mut app))?;
-        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(text.contains("Run with sudo"));
         assert!(text.contains("[sudo optional]"));
         let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -4607,20 +4895,14 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("Shell action is not available on OneDrive"));
-        let chmod = items
-            .iter()
-            .find(|i| i.label.starts_with("Chmod"))
-            .unwrap();
+        let chmod = items.iter().find(|i| i.label.starts_with("Chmod")).unwrap();
         assert!(!chmod.enabled);
         assert!(chmod
             .disabled_reason
             .as_deref()
             .unwrap_or("")
             .contains("not supported on OneDrive"));
-        let chown = items
-            .iter()
-            .find(|i| i.label.starts_with("Chown"))
-            .unwrap();
+        let chown = items.iter().find(|i| i.label.starts_with("Chown")).unwrap();
         assert!(!chown.enabled);
         let copy = items.iter().find(|i| i.label == "Copy").unwrap();
         assert!(copy.enabled, "reason: {:?}", copy.disabled_reason);
@@ -4718,16 +5000,29 @@ mod tests {
         app.execute_action_task(&delete_action, &[])?;
         for _ in 0..300 {
             app.tick_tasks().await;
-            if app.task_manager.tasks().last().unwrap().status.is_terminal() {
+            if app
+                .task_manager
+                .tasks()
+                .last()
+                .unwrap()
+                .status
+                .is_terminal()
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(app.task_manager.tasks().last().unwrap().status, TaskStatus::Finished);
+        assert_eq!(
+            app.task_manager.tasks().last().unwrap().status,
+            TaskStatus::Finished
+        );
         assert!(!copied.exists());
         assert!(!app.marked_paths.contains(&copied));
         assert!(!app.selected_paths.contains(&copied));
-        assert!(app.duplicates.iter().all(|(_, paths)| !paths.contains(&copied)));
+        assert!(app
+            .duplicates
+            .iter()
+            .all(|(_, paths)| !paths.contains(&copied)));
         assert!(app.entries.iter().all(|e| e.path != copied));
         Ok(())
     }
@@ -5124,11 +5419,12 @@ mod tests {
         // Reopen search and return with Esc via SearchComponent.
         app.open_task_at(1).await;
         let mut search = SearchComponent::new();
-        search.handle_event(
-            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            &mut app,
-        )
-        .await?;
+        search
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
         assert_eq!(app.view_mode, ViewMode::Tasks);
         assert_eq!(app.selected_task_id, Some(search_id));
         Ok(())
@@ -5165,7 +5461,9 @@ mod tests {
         assert_eq!(app.view_mode, ViewMode::Explorer);
         assert_eq!(app.current_dir, dir.path().to_path_buf());
         assert_eq!(
-            app.entries.get(app.table_state.selected().unwrap()).map(|e| e.path.clone()),
+            app.entries
+                .get(app.table_state.selected().unwrap())
+                .map(|e| e.path.clone()),
             Some(note.clone())
         );
         assert!(app.navigate_back().await);
@@ -5239,12 +5537,18 @@ mod tests {
         assert_eq!(app.selected_task_id, Some(task_id));
         assert!(app.active_terminal.is_none());
         let notification = app.notifications.current().expect("detach info");
-        assert_eq!(notification.level, crate::tui::notifications::NotificationLevel::Info);
+        assert_eq!(
+            notification.level,
+            crate::tui::notifications::NotificationLevel::Info
+        );
         assert!(notification.message.contains("Detached"));
         // Detaching explicitly must not emit the background interactive warning.
         app.poll_terminal_tasks().await;
         let notification = app.notifications.current().expect("still info");
-        assert_eq!(notification.level, crate::tui::notifications::NotificationLevel::Info);
+        assert_eq!(
+            notification.level,
+            crate::tui::notifications::NotificationLevel::Info
+        );
         app.cancel_task_by_id(task_id);
         Ok(())
     }
@@ -5342,7 +5646,8 @@ mod tests {
         let mut input = InputBoxComponent::new();
         terminal.draw(|f| input.draw(f, f.area(), &mut app))?;
         let close = input.close_rect().expect("input close button");
-        input.handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
+        input
+            .handle_event(&Event::Mouse(mouse_left_down(0, 0)), &mut app)
             .await?;
         assert_eq!(app.input_mode, InputMode::Search);
         assert_eq!(app.input_value, "abc");
@@ -5435,10 +5740,7 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Action);
         let cancel = form.cancel_rect().expect("cancel button");
         form.handle_event(
-            &Event::Mouse(mouse_left_down(
-                cancel.x + cancel.width / 2,
-                cancel.y,
-            )),
+            &Event::Mouse(mouse_left_down(cancel.x + cancel.width / 2, cancel.y)),
             &mut app,
         )
         .await?;
@@ -5518,15 +5820,19 @@ mod tests {
         assert!(edit.disabled_reason.is_none());
 
         // The shell shortcut is allowed even if an image preview state is active.
-        app.original_image = Some(PreviewImage::new(
-            image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2)),
-        ));
+        app.original_image = Some(PreviewImage::new(image::DynamicImage::ImageRgba8(
+            image::RgbaImage::new(2, 2),
+        )));
         assert!(app.is_image_preview_active());
         app.open_in_editor()?;
         assert!(app.terminals.contains_key(dir.path()));
         let task = app.task_manager.tasks().last().expect("terminal task");
         assert!(matches!(&task.kind, TaskKind::Terminal { path, .. } if path == dir.path()));
-        assert!(task.description.starts_with("Shell:"), "{}", task.description);
+        assert!(
+            task.description.starts_with("Shell:"),
+            "{}",
+            task.description
+        );
         let first_id = task.id;
         let count = app.task_manager.tasks().len();
         app.open_in_editor()?;
@@ -5540,7 +5846,13 @@ mod tests {
         app.open_in_editor_for_path(dir.path())?;
         let task_id = app.task_manager.tasks().last().unwrap().id;
         assert!(app.terminals.contains_key(dir.path()));
-        assert!(app.task_manager.tasks().last().unwrap().description.starts_with("Shell:"));
+        assert!(app
+            .task_manager
+            .tasks()
+            .last()
+            .unwrap()
+            .description
+            .starts_with("Shell:"));
         app.cancel_task_by_id(task_id);
 
         // Preview double-click on `.` opens the shell.
@@ -5555,7 +5867,13 @@ mod tests {
         app.handle_mouse_event(click).await?;
         assert_eq!(app.task_manager.tasks().len(), before + 1);
         let task_id = app.task_manager.tasks().last().unwrap().id;
-        assert!(app.task_manager.tasks().last().unwrap().description.starts_with("Shell:"));
+        assert!(app
+            .task_manager
+            .tasks()
+            .last()
+            .unwrap()
+            .description
+            .starts_with("Shell:"));
         app.cancel_task_by_id(task_id);
 
         // `..` and normal directories remain non-editable.
@@ -5568,7 +5886,10 @@ mod tests {
                     .find(|item| item.action == ContextMenuAction::Edit)
                     .unwrap();
                 assert!(!edit.enabled);
-                assert_eq!(edit.disabled_reason.as_deref(), Some("Directory cannot be edited"));
+                assert_eq!(
+                    edit.disabled_reason.as_deref(),
+                    Some("Directory cannot be edited")
+                );
             }
         }
         app.refresh().await?;
@@ -5584,7 +5905,10 @@ mod tests {
             .find(|item| item.action == ContextMenuAction::Edit)
             .unwrap();
         assert!(!edit.enabled);
-        assert_eq!(edit.disabled_reason.as_deref(), Some("Directory cannot be edited"));
+        assert_eq!(
+            edit.disabled_reason.as_deref(),
+            Some("Directory cannot be edited")
+        );
 
         // Virtual backends do not offer the current-directory shell.
         use crate::core::onedrive::{auth, OneDriveBackend, TokenData};
@@ -5687,10 +6011,7 @@ mod tests {
         // Immediate return on cancel keeps the previous directory.
         popup
             .handle_event(
-                &Event::Mouse(mouse_left_down(
-                    cancel.x + cancel.width / 2,
-                    cancel.y,
-                )),
+                &Event::Mouse(mouse_left_down(cancel.x + cancel.width / 2, cancel.y)),
                 &mut app,
             )
             .await?;
@@ -5706,7 +6027,10 @@ mod tests {
         app.apply_directory_loaded_event(request_id, path, mode, result, opened)
             .await;
         assert_eq!(app.current_dir, sub);
-        assert!(app.entries.iter().any(|entry| entry.path.ends_with("inside.txt")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("inside.txt")));
         assert!(!app.loading_popup_visible());
 
         // Go to parent uses the modal too; Esc cancels and preserves the dir.
@@ -5759,5 +6083,4 @@ mod tests {
         app.cancel_activity();
         Ok(())
     }
-
 }

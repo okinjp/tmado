@@ -67,18 +67,13 @@ fn parse_placeholder(template: &str, start: usize) -> Option<(usize, Placeholder
     } else {
         return None;
     };
-    Some((
-        start + 1 + consumed,
-        Placeholder { index, hint },
-    ))
+    Some((start + 1 + consumed, Placeholder { index, hint }))
 }
 
 fn is_word_boundary(ch: Option<char>) -> bool {
     match ch {
         None => true,
-        Some(c) => {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')
-        }
+        Some(c) => c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>'),
     }
 }
 
@@ -152,7 +147,8 @@ where
                                 idx
                             );
                         }
-                        if bulk && placeholder.index == 0
+                        if bulk
+                            && placeholder.index == 0
                             && !placeholder_is_standalone(template, idx, end)
                         {
                             bail!(
@@ -298,10 +294,8 @@ where
                 }
                 '}' => {
                     out.push(ch);
-                    let closes = matches!(
-                        stack.last(),
-                        Some(ShellContext::Param { brace_depth: 1 })
-                    );
+                    let closes =
+                        matches!(stack.last(), Some(ShellContext::Param { brace_depth: 1 }));
                     if closes {
                         stack.pop();
                     } else if let Some(ShellContext::Param { brace_depth }) = stack.last_mut() {
@@ -334,7 +328,9 @@ fn quoted_path(path: &std::path::Path) -> Result<String> {
 
 fn placeholder_value(placeholder: &Placeholder, args: &[String]) -> Result<String> {
     if placeholder.index == 0 {
-        return Err(anyhow!("Internal error: path placeholder passed to argument resolver"));
+        return Err(anyhow!(
+            "Internal error: path placeholder passed to argument resolver"
+        ));
     }
     let value = args
         .get(placeholder.index - 1)
@@ -456,10 +452,7 @@ mod tests {
         let args = vec!["/tmp/out dir".to_string()];
         let results = ActionRunner::format_command(template, &selected, &args, true, " ")?;
         assert_eq!(results.len(), 1);
-        assert_eq!(
-            results[0],
-            "cp 'a.txt' 'b file.txt' '/tmp/out dir'"
-        );
+        assert_eq!(results[0], "cp 'a.txt' 'b file.txt' '/tmp/out dir'");
         Ok(())
     }
 
@@ -480,13 +473,8 @@ mod tests {
         let raw_arg = "arg'; rm -rf / #";
         let template = "printf '%s|%s' {0} {1:value}";
         let args = vec![raw_arg.to_string()];
-        let commands = ActionRunner::format_command(
-            template,
-            &[PathBuf::from(raw_path)],
-            &args,
-            false,
-            " ",
-        )?;
+        let commands =
+            ActionRunner::format_command(template, &[PathBuf::from(raw_path)], &args, false, " ")?;
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(&commands[0])
@@ -523,10 +511,7 @@ mod tests {
             " ",
         )?;
         assert_eq!(commands.len(), 1);
-        assert_eq!(
-            commands[0],
-            "echo --out='out'\\''file' 'a b.txt' 'c.txt'"
-        );
+        assert_eq!(commands[0], "echo --out='out'\\''file' 'a b.txt' 'c.txt'");
         Ok(())
     }
 
@@ -585,15 +570,9 @@ mod tests {
             use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt;
             let path = PathBuf::from(OsString::from_vec(vec![b'a', 0xff, b'b']));
-            let err = ActionRunner::format_command(
-                "echo {0}",
-                &[path],
-                &[],
-                false,
-                " ",
-            )
-            .unwrap_err()
-            .to_string();
+            let err = ActionRunner::format_command("echo {0}", &[path], &[], false, " ")
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("UTF-8"));
         }
     }

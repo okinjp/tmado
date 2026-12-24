@@ -27,7 +27,14 @@ impl SshWatcher {
         let (args, script) = build_ssh_watch_command(&spec, mode, watch_dir, interval_ms)?;
         let mut command = Command::new("ssh");
         command.args(args);
-        Self::spawn_command(command, Some(script), watch_dir.to_path_buf(), tx, WATCH_DEBOUNCE_MS).await
+        Self::spawn_command(
+            command,
+            Some(script),
+            watch_dir.to_path_buf(),
+            tx,
+            WATCH_DEBOUNCE_MS,
+        )
+        .await
     }
 
     async fn spawn_command(
@@ -131,7 +138,9 @@ impl SshWatcher {
                 }
             }
             for path in pending.drain() {
-                let _ = tx.send(TuiEvent::Backend(BackendEvent::FileChanged(path))).await;
+                let _ = tx
+                    .send(TuiEvent::Backend(BackendEvent::FileChanged(path)))
+                    .await;
             }
         });
         Ok(Self { handle })
@@ -169,16 +178,11 @@ mod tests {
             "printf 'C\\tfirst.txt\\nC\\tsecond.txt\\n'; sleep 0.05; printf 'MODIFY\\t/tmp/abs.txt\\n'",
         );
         let (tx, mut rx) = mpsc::channel(16);
-        let watcher = SshWatcher::start_test_command(
-            command,
-            watch_dir.clone(),
-            tx,
-            30,
-        )
-        .await?;
+        let watcher = SshWatcher::start_test_command(command, watch_dir.clone(), tx, 30).await?;
         let mut seen = HashSet::new();
         for _ in 0..3 {
-            let event = timeout(Duration::from_secs(3), rx.recv()).await?
+            let event = timeout(Duration::from_secs(3), rx.recv())
+                .await?
                 .ok_or_else(|| anyhow::anyhow!("watch channel closed"))?;
             match event {
                 TuiEvent::Backend(BackendEvent::FileChanged(path)) => {

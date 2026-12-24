@@ -1,18 +1,18 @@
-use ratatui::{
-    widgets::{Block, Borders, Table, Row, Cell, TableState},
-    layout::{Constraint, Rect, Layout, Direction},
-    style::{Color, Modifier, Style},
-    Frame,
-};
-use crossterm::event::{Event, KeyCode, KeyModifiers};
-use anyhow::Result;
-use std::time::Instant;
-use unicode_width::UnicodeWidthStr;
-use crate::tui::app::{App, Focus, ViewMode, SortBy, SortDirection, InputMode};
+use crate::tui::app::{App, Focus, InputMode, SortBy, SortDirection, ViewMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::marquee::MarqueeConfig;
 use crate::tui::ui::truncate_end_width;
 use crate::tui::utils::format_size;
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    widgets::{Block, Borders, Cell, Row, Table, TableState},
+    Frame,
+};
+use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 
 struct ExplorerRow {
     path: std::path::PathBuf,
@@ -49,19 +49,35 @@ impl ExplorerComponent {
             .iter()
             .map(|e| {
                 let name = if app.config.show_dotdot
-                    && app.current_dir.parent().map(|p| p == e.path).unwrap_or(false)
+                    && app
+                        .current_dir
+                        .parent()
+                        .map(|p| p == e.path)
+                        .unwrap_or(false)
                 {
                     "..".to_string()
                 } else if app.config.show_current && e.path == app.current_dir {
                     ".".to_string()
                 } else {
                     e.display_name.clone().unwrap_or_else(|| {
-                        e.path.file_name().unwrap_or_default().to_string_lossy().to_string()
+                        e.path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string()
                     })
                 };
                 let icon = if e.is_dir { "📁" } else { "📄" };
-                let mark = if app.selected_paths.contains(&e.path) { "[x] " } else { "" };
-                let size = if e.is_dir { "-".to_string() } else { format_size(e.size) };
+                let mark = if app.selected_paths.contains(&e.path) {
+                    "[x] "
+                } else {
+                    ""
+                };
+                let size = if e.is_dir {
+                    "-".to_string()
+                } else {
+                    format_size(e.size)
+                };
                 let date = e
                     .modified
                     .map(|m| m.format("%Y-%m-%d %H:%M").to_string())
@@ -81,13 +97,15 @@ impl ExplorerComponent {
 
 impl Component for ExplorerComponent {
     fn draw(&mut self, f: &mut Frame, area: Rect, app: &mut App) {
-        if app.view_mode != ViewMode::Explorer { return; }
-        
-        let theme_color = match app.config.theme_color.to_lowercase().as_str() { 
-            "blue" => Color::Blue, 
-            "green" => Color::Green, 
-            "cyan" => Color::Cyan, 
-            _ => Color::Yellow 
+        if app.view_mode != ViewMode::Explorer {
+            return;
+        }
+
+        let theme_color = match app.config.theme_color.to_lowercase().as_str() {
+            "blue" => Color::Blue,
+            "green" => Color::Green,
+            "cyan" => Color::Cyan,
+            _ => Color::Yellow,
         };
 
         self.refresh_rows_cache(app);
@@ -107,11 +125,8 @@ impl Component for ExplorerComponent {
             ])
             .split(header_rect);
         if header_cols.len() == 3 {
-            app.ui_layout.explorer_header_columns = [
-                header_cols[0],
-                header_cols[1],
-                header_cols[2],
-            ];
+            app.ui_layout.explorer_header_columns =
+                [header_cols[0], header_cols[1], header_cols[2]];
         }
         let total = self.cached_rows.len();
         // Borders (2 rows) + table header (1 row).
@@ -187,7 +202,9 @@ impl Component for ExplorerComponent {
 
         let title = if let Some(pending) = &app.pending_directory_load {
             match pending.mode {
-                crate::tui::app::DirectoryLoadMode::Refresh => " Files [Refreshing...] ".to_string(),
+                crate::tui::app::DirectoryLoadMode::Refresh => {
+                    " Files [Refreshing...] ".to_string()
+                }
                 crate::tui::app::DirectoryLoadMode::Navigate => " Files [Loading...] ".to_string(),
             }
         } else {
@@ -196,10 +213,10 @@ impl Component for ExplorerComponent {
         let block = Block::default()
             .title(title)
             .borders(Borders::ALL)
-            .border_style(if app.focus == Focus::Explorer { 
-                Style::default().fg(theme_color) 
-            } else { 
-                Style::default() 
+            .border_style(if app.focus == Focus::Explorer {
+                Style::default().fg(theme_color)
+            } else {
+                Style::default()
             });
 
         let marker = |by: SortBy| -> &'static str {
@@ -218,11 +235,14 @@ impl Component for ExplorerComponent {
             format!("Modified{}", marker(SortBy::Date)),
         ])
         .style(Style::default().add_modifier(Modifier::BOLD));
-        let table = Table::new(rows, [
-            Constraint::Percentage(55),
-            Constraint::Percentage(15),
-            Constraint::Percentage(30),
-        ])
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Percentage(55),
+                Constraint::Percentage(15),
+                Constraint::Percentage(30),
+            ],
+        )
         .header(header)
         .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::White))
         .block(block);
@@ -239,58 +259,132 @@ impl Component for ExplorerComponent {
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
         match event {
-            Event::Key(key) => {
-                match key.code {
-                    KeyCode::Down => {
-                        if key.modifiers == KeyModifiers::SHIFT { app.move_selection(10); } 
-                        else { app.move_selection(1); }
-                        let _ = app.update_preview().await;
-                        return Ok(Message::Consume);
+            Event::Key(key) => match key.code {
+                KeyCode::Down => {
+                    if key.modifiers == KeyModifiers::SHIFT {
+                        app.move_selection(10);
+                    } else {
+                        app.move_selection(1);
                     }
-                    KeyCode::Up => {
-                        if key.modifiers == KeyModifiers::SHIFT { app.move_selection(-10); } 
-                        else { app.move_selection(-1); }
-                        let _ = app.update_preview().await;
-                        return Ok(Message::Consume);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Up => {
+                    if key.modifiers == KeyModifiers::SHIFT {
+                        app.move_selection(-10);
+                    } else {
+                        app.move_selection(-1);
                     }
-                    KeyCode::PageUp => { app.move_selection(-25); let _ = app.update_preview().await; return Ok(Message::Consume); }
-                    KeyCode::PageDown => { app.move_selection(25); let _ = app.update_preview().await; return Ok(Message::Consume); }
-                    
-                    KeyCode::Left | KeyCode::Backspace => {
-                        if let Err(e) = app.go_to_parent().await { return Ok(Message::Error(e.to_string())); }
-                        return Ok(Message::Consume);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::PageUp => {
+                    app.move_selection(-25);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::PageDown => {
+                    app.move_selection(25);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Left | KeyCode::Backspace => {
+                    if let Err(e) = app.go_to_parent().await {
+                        return Ok(Message::Error(e.to_string()));
                     }
-                    KeyCode::Right | KeyCode::Enter => {
-                        if let Err(e) = app.activate_selected_entry().await {
-                            return Ok(Message::Error(e.to_string()));
-                        }
-                        return Ok(Message::Consume);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Right | KeyCode::Enter => {
+                    if let Err(e) = app.activate_selected_entry().await {
+                        return Ok(Message::Error(e.to_string()));
                     }
-                    
-                    KeyCode::Char('h') | KeyCode::Char('?') => { app.toggle_guide_overlay(); return Ok(Message::Consume); }
-                    KeyCode::Char('i') => {
-                        let selected = app.table_state.selected().unwrap_or(0);
-                        if let Some(entry) = app.entries.get(selected).cloned() {
-                            app.open_file_info_for_path(entry.path);
-                        }
-                        return Ok(Message::Consume);
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Char('h') | KeyCode::Char('?') => {
+                    app.toggle_guide_overlay();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('i') => {
+                    let selected = app.table_state.selected().unwrap_or(0);
+                    if let Some(entry) = app.entries.get(selected).cloned() {
+                        app.open_file_info_for_path(entry.path);
                     }
-                    
-                    KeyCode::Char('n') => { app.set_sort(SortBy::Name); return Ok(Message::Consume); }
-                    KeyCode::Char('z') => { app.set_sort(SortBy::Size); return Ok(Message::Consume); }
-                    KeyCode::Char('D') => { app.set_sort(SortBy::Date); return Ok(Message::Consume); }
-                    
-                    KeyCode::Char(' ') => { app.toggle_mark(); let _ = app.update_preview().await; return Ok(Message::Consume); }
-                
-                KeyCode::Char('/') => { app.notify_clear(); app.input_mode = InputMode::Filter; app.filter_original = Some(app.name_filter.clone()); app.input_value = app.name_filter.clone(); return Ok(Message::Consume); }
-                KeyCode::Char('a') => { app.action_menu_open = true; app.action_menu_state.select(Some(0)); app.menu_position = None; return Ok(Message::Consume); }
-                KeyCode::Char('s') => { app.notify_clear(); app.input_mode = InputMode::Search; app.input_value.clear(); return Ok(Message::Consume); }
-                KeyCode::Char('g') => { app.input_mode = InputMode::Path; app.input_value = app.current_dir.to_string_lossy().to_string(); app.completions.clear(); return Ok(Message::Consume); }
-                KeyCode::Char('t') => { app.navigate_to_tasks().await; return Ok(Message::Consume); }
-                KeyCode::Char('d') => { app.notify_clear(); if let Err(e) = app.run_duplicate_search().await { return Ok(Message::Error(format!("Search failed: {}", e))); } return Ok(Message::Consume); }
-                KeyCode::Char('r') => { app.jump_to_last_result().await; return Ok(Message::Consume); }
-                KeyCode::Char('e') => { if let Err(e) = app.open_in_editor() { return Ok(Message::Error(e.to_string())); } return Ok(Message::Consume); }
-                KeyCode::Char('q') => { if app.request_quit() { return Ok(Message::Quit); } return Ok(Message::Consume); }
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Char('n') => {
+                    app.set_sort(SortBy::Name);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('z') => {
+                    app.set_sort(SortBy::Size);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('D') => {
+                    app.set_sort(SortBy::Date);
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Char(' ') => {
+                    app.toggle_mark();
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Char('/') => {
+                    app.notify_clear();
+                    app.input_mode = InputMode::Filter;
+                    app.filter_original = Some(app.name_filter.clone());
+                    app.input_value = app.name_filter.clone();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('a') => {
+                    app.action_menu_open = true;
+                    app.action_menu_state.select(Some(0));
+                    app.menu_position = None;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('s') => {
+                    app.notify_clear();
+                    app.input_mode = InputMode::Search;
+                    app.input_value.clear();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('g') => {
+                    app.input_mode = InputMode::Path;
+                    app.input_value = app.current_dir.to_string_lossy().to_string();
+                    app.completions.clear();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('t') => {
+                    app.navigate_to_tasks().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('d') => {
+                    app.notify_clear();
+                    if let Err(e) = app.run_duplicate_search().await {
+                        return Ok(Message::Error(format!("Search failed: {}", e)));
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('r') => {
+                    app.jump_to_last_result().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('e') => {
+                    if let Err(e) = app.open_in_editor() {
+                        return Ok(Message::Error(e.to_string()));
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('q') => {
+                    if app.request_quit() {
+                        return Ok(Message::Quit);
+                    }
+                    return Ok(Message::Consume);
+                }
                 KeyCode::Esc => {
                     if !app.name_filter.is_empty() {
                         app.clear_name_filter();
@@ -305,11 +399,13 @@ impl Component for ExplorerComponent {
                     let _ = app.navigate_back().await;
                     return Ok(Message::Consume);
                 }
-                KeyCode::Tab => { app.toggle_focus(); return Ok(Message::Consume); }
-                    
-                    _ => {}
+                KeyCode::Tab => {
+                    app.toggle_focus();
+                    return Ok(Message::Consume);
                 }
-            }
+
+                _ => {}
+            },
             Event::Mouse(mouse) => {
                 // We can reuse the logic from App::handle_mouse_event or move it here.
                 // For now, let's call the existing app method but eventually move it.

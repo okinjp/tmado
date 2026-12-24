@@ -53,7 +53,10 @@ impl FileInfo {
     pub fn display_lines(&self, backend_label: &str) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(" General".to_string());
-        lines.push(format!("   Path        : {}", sanitize_display(&self.path.to_string_lossy())));
+        lines.push(format!(
+            "   Path        : {}",
+            sanitize_display(&self.path.to_string_lossy())
+        ));
         let mut type_label = match self.kind {
             FileKind::File => "Regular file",
             FileKind::Directory => "Directory",
@@ -65,7 +68,10 @@ impl FileInfo {
             type_label.push_str(&format!(" ({})", extra));
         }
         lines.push(format!("   Type        : {}", type_label));
-        lines.push(format!("   Backend     : {}", sanitize_display(backend_label)));
+        lines.push(format!(
+            "   Backend     : {}",
+            sanitize_display(backend_label)
+        ));
 
         if let Some(size) = self.size {
             lines.push(String::new());
@@ -304,10 +310,19 @@ mod tests {
         assert_eq!(format_size(1024), "1,024 bytes (1.00 KiB)");
         assert_eq!(format_size(1_234_567), "1,234,567 bytes (1.18 MiB)");
         assert_eq!(format_mode(0o100644, FileKind::File), "-rw-r--r-- (0644)");
-        assert_eq!(format_mode(0o040755, FileKind::Directory), "drwxr-xr-x (0755)");
-        assert_eq!(format_mode(0o120777, FileKind::Symlink), "lrwxrwxrwx (0777)");
+        assert_eq!(
+            format_mode(0o040755, FileKind::Directory),
+            "drwxr-xr-x (0755)"
+        );
+        assert_eq!(
+            format_mode(0o120777, FileKind::Symlink),
+            "lrwxrwxrwx (0777)"
+        );
         assert_eq!(format_mode(0o104755, FileKind::File), "-rwsr-xr-x (4755)");
-        assert_eq!(format_mode(0o041777, FileKind::Directory), "drwxrwxrwt (1777)");
+        assert_eq!(
+            format_mode(0o041777, FileKind::Directory),
+            "drwxrwxrwt (1777)"
+        );
         assert_eq!(format_mode(0o102755, FileKind::File), "-rwxr-sr-x (2755)");
     }
 

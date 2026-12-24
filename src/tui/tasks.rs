@@ -12,13 +12,33 @@ pub type TaskId = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskKind {
-    DuplicateSearch { root: PathBuf },
-    KeywordSearch { root: PathBuf, query: String },
-    DeleteFiles { paths: Vec<PathBuf> },
-    SmartMark { paths: Vec<PathBuf>, leave_newest: bool },
-    Terminal { path: PathBuf, command: String },
-    Action { path: PathBuf, name: String, command: String },
-    BulkAction { name: String, commands: Vec<String> },
+    DuplicateSearch {
+        root: PathBuf,
+    },
+    KeywordSearch {
+        root: PathBuf,
+        query: String,
+    },
+    DeleteFiles {
+        paths: Vec<PathBuf>,
+    },
+    SmartMark {
+        paths: Vec<PathBuf>,
+        leave_newest: bool,
+    },
+    Terminal {
+        path: PathBuf,
+        command: String,
+    },
+    Action {
+        path: PathBuf,
+        name: String,
+        command: String,
+    },
+    BulkAction {
+        name: String,
+        commands: Vec<String>,
+    },
     FileOperation {
         operation: BackendOperationKind,
         sources: Vec<PathBuf>,
@@ -63,8 +83,12 @@ impl TaskKind {
     pub fn is_interactive_terminal(&self) -> bool {
         matches!(
             self,
-            TaskKind::Terminal { .. } | TaskKind::Action { .. }
-                | TaskKind::FileOperation { privileged: true, .. }
+            TaskKind::Terminal { .. }
+                | TaskKind::Action { .. }
+                | TaskKind::FileOperation {
+                    privileged: true,
+                    ..
+                }
         )
     }
 
@@ -477,9 +501,17 @@ pub fn spawn_core_task<F, Fut>(
                         format!("Found {} duplicate groups", groups.len())
                     }
                     TaskData::Search(matches) => format!("Found {} matches", matches.len()),
-                    TaskData::FileOperation { operation, completed, errors } => {
+                    TaskData::FileOperation {
+                        operation,
+                        completed,
+                        errors,
+                    } => {
                         if errors.is_empty() {
-                            format!("{} completed ({} item(s))", operation.as_str(), completed.len())
+                            format!(
+                                "{} completed ({} item(s))",
+                                operation.as_str(),
+                                completed.len()
+                            )
                         } else {
                             format!(
                                 "{} completed: {} ok, {} failed",
@@ -511,10 +543,7 @@ pub fn spawn_core_task<F, Fut>(
                 data: None,
             },
         };
-        let _ = event_tx.send(TaskEvent {
-            task_id,
-            update,
-        });
+        let _ = event_tx.send(TaskEvent { task_id, update });
     });
 }
 
@@ -589,7 +618,10 @@ mod tests {
             },
         });
 
-        assert_eq!(mgr.get(id1).unwrap().status, TaskStatus::Failed("boom".into()));
+        assert_eq!(
+            mgr.get(id1).unwrap().status,
+            TaskStatus::Failed("boom".into())
+        );
         assert_eq!(mgr.get(id2).unwrap().status, TaskStatus::Finished);
         assert!(matches!(
             mgr.get(id2).unwrap().result,

@@ -1,13 +1,13 @@
 use ratatui::{
-    widgets::Paragraph,
-    layout::{Rect, Layout, Constraint, Direction},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style},
+    widgets::Paragraph,
     Frame,
 };
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::app::{App, ViewMode, Focus};
+use crate::tui::app::{App, Focus, ViewMode};
 use crate::tui::components::Component;
 use crate::tui::marquee::MarqueeConfig;
 use crate::tui::notifications::NotificationLevel;
@@ -48,8 +48,15 @@ impl StatusBarComponent {
     pub fn handle_mouse(app: &App, mouse: &crossterm::event::MouseEvent) -> StatusBarAction {
         let (x, y) = (mouse.column, mouse.row);
         let in_status = rect_contains(app.ui_layout.status, x, y);
-        if !matches!(mouse.kind, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
-            return if in_status { StatusBarAction::Consume } else { StatusBarAction::None };
+        if !matches!(
+            mouse.kind,
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        ) {
+            return if in_status {
+                StatusBarAction::Consume
+            } else {
+                StatusBarAction::None
+            };
         }
         if let Some(rect) = app.ui_layout.status_refresh_rect {
             if rect_contains(rect, x, y) {
@@ -94,12 +101,15 @@ impl StatusBarComponent {
         let refresh_hint = refresh_text.clone().unwrap_or_default();
 
         let hints = match (app.view_mode, app.focus) {
-            (ViewMode::Tasks, Focus::Preview) => format!(
-                "[Arrows] Scroll [Tab] List {}[h] Guide ",
-                refresh_hint
-            ),
+            (ViewMode::Tasks, Focus::Preview) => {
+                format!("[Arrows] Scroll [Tab] List {}[h] Guide ", refresh_hint)
+            }
             (ViewMode::Search, Focus::Preview) if app.has_image_preview() => {
-                let ss = if app.slideshow_active { "Stop SS" } else { "Start SS" };
+                let ss = if app.slideshow_active {
+                    "Stop SS"
+                } else {
+                    "Start SS"
+                };
                 format!(
                     "[n/p] Next/Prev [s] {} [i] Info [t] Tasks [Tab] List {}[h] Guide ",
                     ss, refresh_hint
@@ -118,12 +128,25 @@ impl StatusBarComponent {
                 refresh_hint
             ),
             (_, Focus::Preview) if app.has_image_preview() => {
-                let ss = if app.slideshow_active { "Stop SS" } else { "Start SS" };
-                format!("[n/p] Next/Prev [s] {} [i] Info {}[h] Guide ", ss, refresh_hint)
+                let ss = if app.slideshow_active {
+                    "Stop SS"
+                } else {
+                    "Start SS"
+                };
+                format!(
+                    "[n/p] Next/Prev [s] {} [i] Info {}[h] Guide ",
+                    ss, refresh_hint
+                )
             }
-            (_, Focus::Preview) => format!("[Arrows] Scroll [e] Edit [i] Info {}[h] Guide ", refresh_hint),
+            (_, Focus::Preview) => format!(
+                "[Arrows] Scroll [e] Edit [i] Info {}[h] Guide ",
+                refresh_hint
+            ),
             (_, Focus::Explorer) if app.view_mode == ViewMode::Explorer => {
-                format!("[Arrows] Nav [Enter] Open [i] Info [t] Tasks {}[h] Guide ", refresh_hint)
+                format!(
+                    "[Arrows] Nav [Enter] Open [i] Info [t] Tasks {}[h] Guide ",
+                    refresh_hint
+                )
             }
             (_, Focus::DuplicateGroups) | (_, Focus::DuplicatePaths) => {
                 format!(
@@ -145,10 +168,7 @@ impl StatusBarComponent {
         }
     }
 
-    fn build_primary(
-        app: &App,
-        tier: StatusTier,
-    ) -> (PrimaryKind, String, Option<Style>) {
+    fn build_primary(app: &App, tier: StatusTier) -> (PrimaryKind, String, Option<Style>) {
         let style_for_level = |level: NotificationLevel| match level {
             NotificationLevel::Error => Style::default().bg(Color::Red).fg(Color::White),
             NotificationLevel::Warning => Style::default().bg(Color::Yellow).fg(Color::Black),
@@ -367,22 +387,25 @@ impl Component for StatusBarComponent {
                 truncate_end_width(&dir_segment, dir_width)
             )
         } else {
-            app.status_dir_marquee
-                .sync(now, &marquee_config, format!("status:none:{}", dir_path), 0, 0);
+            app.status_dir_marquee.sync(
+                now,
+                &marquee_config,
+                format!("status:none:{}", dir_path),
+                0,
+                0,
+            );
             truncate_end_width(primary_text.trim_end(), left)
         };
 
         let hints_width = display_hints.width() as u16;
-        let hint_x = area.x.saturating_add(area.width).saturating_sub(hints_width);
+        let hint_x = area
+            .x
+            .saturating_add(area.width)
+            .saturating_sub(hints_width);
         let rect_for = |needle: &str| -> Option<Rect> {
             display_hints.find(needle).map(|byte_idx| {
                 let col = display_hints[..byte_idx].width() as u16;
-                Rect::new(
-                    hint_x.saturating_add(col),
-                    area.y,
-                    needle.width() as u16,
-                    1,
-                )
+                Rect::new(hint_x.saturating_add(col), area.y, needle.width() as u16, 1)
             })
         };
 
@@ -393,12 +416,10 @@ impl Component for StatusBarComponent {
 
         app.ui_layout.status = area;
         app.ui_layout.status_guide_rect = rect_for("[h] Guide ");
-        app.ui_layout.status_refresh_rect =
-            refresh_text.as_deref().and_then(|text| rect_for(text));
+        app.ui_layout.status_refresh_rect = refresh_text.as_deref().and_then(|text| rect_for(text));
 
-        let status_style = notification_style.unwrap_or_else(|| {
-            Style::default().bg(Color::White).fg(Color::Black)
-        });
+        let status_style = notification_style
+            .unwrap_or_else(|| Style::default().bg(Color::White).fg(Color::Black));
         f.render_widget(Paragraph::new(left_text).style(status_style), chunks[0]);
         if hints_width > 0 {
             f.render_widget(

@@ -1,9 +1,9 @@
-use crossterm::event::Event;
-use std::path::PathBuf;
-use std::sync::Arc;
 use crate::core::{ssh::SshConnectionSpec, FileInfo, FileMetadata, StorageBackend};
 use crate::tui::app::DirectoryLoadMode;
 use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
+use crossterm::event::Event;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 pub enum TuiEvent {
     Input(Event),
@@ -22,7 +22,11 @@ pub struct OpenedBackend {
 pub enum BackendEvent {
     FileChanged(PathBuf),
     /// Non-image preview result (text, binary, directory, archive, error text).
-    PreviewLoaded { request_id: u64, path: PathBuf, data: PreviewData },
+    PreviewLoaded {
+        request_id: u64,
+        path: PathBuf,
+        data: PreviewData,
+    },
     /// Image decoded (or failed to decode) in the preview decode worker.
     PreviewDecoded {
         request_id: u64,

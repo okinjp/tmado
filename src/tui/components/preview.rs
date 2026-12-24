@@ -1,11 +1,11 @@
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode};
 use ratatui::{
     layout::Rect,
     style::Style,
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
-use crossterm::event::{Event, KeyCode};
-use anyhow::Result;
 
 use crate::tui::app::{App, Focus};
 use crate::tui::components::{Component, Message};
@@ -144,93 +144,91 @@ impl Component for PreviewComponent {
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
         match event {
-            Event::Key(key) => {
-                match key.code {
-                    KeyCode::Char('+') | KeyCode::Char('=') => {
-                        app.zoom_preview(0.1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('-') | KeyCode::Char('_') => {
-                        app.zoom_preview(-0.1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('z') => {
-                        app.zoom_preview(0.1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('x') => {
-                        app.zoom_preview(-0.1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('m') => {
-                        app.cycle_image_scale_mode();
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('b') => {
-                        app.cycle_image_background();
-                        return Ok(Message::Consume);
-                    }
-
-                    KeyCode::Char('n') => {
-                        let _ = app.next_image().await;
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('p') => {
-                        let _ = app.prev_image().await;
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('s') => {
-                        app.toggle_slideshow();
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('h') | KeyCode::Char('?') => {
-                        app.toggle_guide_overlay();
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('i') => {
-                        if let Some(path) = app.current_preview_path() {
-                            app.open_file_info_for_path(path);
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('e') => {
-                        if let Some(path) = app.current_preview_path() {
-                            if let Err(e) = app.open_in_editor_for_path(&path) {
-                                return Ok(Message::Error(e.to_string()));
-                            }
-                        }
-                        return Ok(Message::Consume);
-                    }
-
-                    KeyCode::Up => {
-                        app.move_selection(-1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Down => {
-                        app.move_selection(1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Left => {
-                        app.move_preview_horizontal(-1);
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Right => {
-                        app.move_preview_horizontal(1);
-                        return Ok(Message::Consume);
-                    }
-
-                    KeyCode::Tab => {
-                        app.toggle_focus();
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Esc => {
-                        app.notify_clear();
-                        app.focus_list_pane();
-                        return Ok(Message::Consume);
-                    }
-                    _ => {}
+            Event::Key(key) => match key.code {
+                KeyCode::Char('+') | KeyCode::Char('=') => {
+                    app.zoom_preview(0.1);
+                    return Ok(Message::Consume);
                 }
-            }
+                KeyCode::Char('-') | KeyCode::Char('_') => {
+                    app.zoom_preview(-0.1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('z') => {
+                    app.zoom_preview(0.1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('x') => {
+                    app.zoom_preview(-0.1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('m') => {
+                    app.cycle_image_scale_mode();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('b') => {
+                    app.cycle_image_background();
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Char('n') => {
+                    let _ = app.next_image().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('p') => {
+                    let _ = app.prev_image().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('s') => {
+                    app.toggle_slideshow();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('h') | KeyCode::Char('?') => {
+                    app.toggle_guide_overlay();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('i') => {
+                    if let Some(path) = app.current_preview_path() {
+                        app.open_file_info_for_path(path);
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('e') => {
+                    if let Some(path) = app.current_preview_path() {
+                        if let Err(e) = app.open_in_editor_for_path(&path) {
+                            return Ok(Message::Error(e.to_string()));
+                        }
+                    }
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Up => {
+                    app.move_selection(-1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Down => {
+                    app.move_selection(1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Left => {
+                    app.move_preview_horizontal(-1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Right => {
+                    app.move_preview_horizontal(1);
+                    return Ok(Message::Consume);
+                }
+
+                KeyCode::Tab => {
+                    app.toggle_focus();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Esc => {
+                    app.notify_clear();
+                    app.focus_list_pane();
+                    return Ok(Message::Consume);
+                }
+                _ => {}
+            },
             Event::Mouse(mouse) => {
                 if let Err(e) = app.handle_mouse_event(*mouse).await {
                     return Ok(Message::Error(e.to_string()));

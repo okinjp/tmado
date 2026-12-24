@@ -22,9 +22,7 @@ impl NotificationLevel {
     pub fn default_ttl(self) -> Option<Duration> {
         match self {
             NotificationLevel::Error => None,
-            NotificationLevel::Warning | NotificationLevel::Success => {
-                Some(Duration::from_secs(6))
-            }
+            NotificationLevel::Warning | NotificationLevel::Success => Some(Duration::from_secs(6)),
             NotificationLevel::Info => Some(Duration::from_secs(4)),
         }
     }
@@ -143,13 +141,23 @@ mod tests {
     fn test_notification_priorities_and_ttl() {
         let now = Instant::now();
         let mut center = NotificationCenter::new();
-        center.push_at(NotificationLevel::Info, "info", now, Some(Duration::from_secs(4)));
+        center.push_at(
+            NotificationLevel::Info,
+            "info",
+            now,
+            Some(Duration::from_secs(4)),
+        );
         assert_eq!(center.current_message(), Some("info"));
         center.push_at(NotificationLevel::Error, "error", now, None);
         assert_eq!(center.current_message(), Some("error"));
         assert!(center.is_error());
         // Lower-priority notification is dropped while an error is active.
-        center.push_at(NotificationLevel::Success, "ok", now, Some(Duration::from_secs(4)));
+        center.push_at(
+            NotificationLevel::Success,
+            "ok",
+            now,
+            Some(Duration::from_secs(4)),
+        );
         assert_eq!(center.current_message(), Some("error"));
         // Error does not auto-expire.
         assert!(!center.expire_at(now + Duration::from_secs(3600)));
@@ -170,8 +178,14 @@ mod tests {
             NotificationLevel::Success.default_ttl(),
             NotificationLevel::Warning.default_ttl()
         );
-        assert_eq!(NotificationLevel::Success.default_ttl(), Some(Duration::from_secs(6)));
-        assert_eq!(NotificationLevel::Info.default_ttl(), Some(Duration::from_secs(4)));
+        assert_eq!(
+            NotificationLevel::Success.default_ttl(),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(
+            NotificationLevel::Info.default_ttl(),
+            Some(Duration::from_secs(4))
+        );
         assert_eq!(NotificationLevel::Error.default_ttl(), None);
     }
 
@@ -185,15 +199,16 @@ mod tests {
             now,
             Some(Duration::from_secs(6)),
         );
-        assert_eq!(
-            center.next_deadline(now),
-            Some(Duration::from_secs(6))
-        );
+        assert_eq!(center.next_deadline(now), Some(Duration::from_secs(6)));
         assert!(!center.expire_at(now + Duration::from_secs(5)));
         assert!(center.expire_at(now + Duration::from_secs(6)));
         assert!(center.current().is_none());
         assert_eq!(center.next_deadline(now), None);
-        center.push_with_ttl(NotificationLevel::Info, "temporary", Some(Duration::from_millis(1)));
+        center.push_with_ttl(
+            NotificationLevel::Info,
+            "temporary",
+            Some(Duration::from_millis(1)),
+        );
         assert_eq!(center.current_message(), Some("temporary"));
     }
 }

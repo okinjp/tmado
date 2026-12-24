@@ -1,8 +1,8 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,11 +64,7 @@ pub fn popup_close_rect(area: Rect) -> Option<Rect> {
 pub fn render_popup_close_button(f: &mut Frame, area: Rect) -> Option<Rect> {
     let rect = popup_close_rect(area)?;
     f.render_widget(
-        Paragraph::new("[x]").style(
-            Style::default()
-                .fg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Paragraph::new("[x]").style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
         rect,
     );
     Some(rect)
@@ -100,7 +96,10 @@ pub fn list_row_at(
     if area.width < 2 || area.height < 2 {
         return None;
     }
-    let top = area.y.saturating_add(1).saturating_add(if has_header { 1 } else { 0 });
+    let top = area
+        .y
+        .saturating_add(1)
+        .saturating_add(if has_header { 1 } else { 0 });
     let bottom = area.y.saturating_add(area.height.saturating_sub(1));
     if y < top || y >= bottom {
         return None;
@@ -177,11 +176,7 @@ pub fn page_step(visible: usize) -> usize {
 
 /// Draw a compact one-column scrollbar inside `area` (right edge).
 /// Returns false if there is nothing to scroll.
-pub fn render_scroll_indicator(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    window: ScrollWindow,
-) -> bool {
+pub fn render_scroll_indicator(f: &mut ratatui::Frame, area: Rect, window: ScrollWindow) -> bool {
     if !window.can_scroll() || area.height == 0 || area.width == 0 {
         return false;
     }
@@ -276,12 +271,10 @@ impl KeySpec {
                     && !key.modifiers.contains(KeyModifiers::ALT)
             }
             KeySpec::Ctrl(c) => {
-                key.code == KeyCode::Char(*c)
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                key.code == KeyCode::Char(*c) && key.modifiers.contains(KeyModifiers::CONTROL)
             }
             KeySpec::Alt(c) => {
-                key.code == KeyCode::Char(*c)
-                    && key.modifiers.contains(KeyModifiers::ALT)
+                key.code == KeyCode::Char(*c) && key.modifiers.contains(KeyModifiers::ALT)
             }
             KeySpec::F(n) => key.code == KeyCode::F(*n),
         }
@@ -304,7 +297,10 @@ impl KeySpec {
         match Self::parse(trimmed) {
             Ok(spec) if !conflicts_with_fixed_shortcut(&spec) => Some(spec),
             Ok(_) => {
-                log::warn!("refresh_alt_key '{}' conflicts with an existing shortcut; using F5", value);
+                log::warn!(
+                    "refresh_alt_key '{}' conflicts with an existing shortcut; using F5",
+                    value
+                );
                 Some(KeySpec::F(5))
             }
             Err(err) => {
@@ -318,7 +314,23 @@ impl KeySpec {
 fn conflicts_with_fixed_shortcut(spec: &KeySpec) -> bool {
     matches!(
         spec,
-        KeySpec::Char('r' | 'R' | 'q' | 'h' | '?' | 's' | 'd' | 'e' | 'a' | 'g' | 't' | 'n' | 'z' | 'D' | 'x' | ' ')
+        KeySpec::Char(
+            'r' | 'R'
+                | 'q'
+                | 'h'
+                | '?'
+                | 's'
+                | 'd'
+                | 'e'
+                | 'a'
+                | 'g'
+                | 't'
+                | 'n'
+                | 'z'
+                | 'D'
+                | 'x'
+                | ' '
+        )
     )
 }
 
@@ -327,7 +339,11 @@ pub fn wrapped_line_count(text: &str, width: u16) -> usize {
     text.lines()
         .map(|line| {
             let w = line.width();
-            if w == 0 { 1 } else { (w + width - 1) / width }
+            if w == 0 {
+                1
+            } else {
+                (w + width - 1) / width
+            }
         })
         .sum::<usize>()
         .max(1)
@@ -362,7 +378,9 @@ pub fn clamp_popup_rect(bounds: Rect, preferred: Rect) -> Rect {
     let width = preferred.width.min(bounds.width).max(1);
     let height = preferred.height.min(bounds.height).max(1);
     let max_x = bounds.x.saturating_add(bounds.width.saturating_sub(width));
-    let max_y = bounds.y.saturating_add(bounds.height.saturating_sub(height));
+    let max_y = bounds
+        .y
+        .saturating_add(bounds.height.saturating_sub(height));
     Rect::new(
         preferred.x.clamp(bounds.x, max_x),
         preferred.y.clamp(bounds.y, max_y),
@@ -375,8 +393,12 @@ pub fn centered_rect_in(bounds: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(bounds.width).max(1);
     let height = height.min(bounds.height).max(1);
     Rect::new(
-        bounds.x.saturating_add(bounds.width.saturating_sub(width) / 2),
-        bounds.y.saturating_add(bounds.height.saturating_sub(height) / 2),
+        bounds
+            .x
+            .saturating_add(bounds.width.saturating_sub(width) / 2),
+        bounds
+            .y
+            .saturating_add(bounds.height.saturating_sub(height) / 2),
         width,
         height,
     )

@@ -1,15 +1,18 @@
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Style},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
-use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
-use anyhow::Result;
 
 use crate::tui::app::App;
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{centered_rect_in, popup_bounds, popup_title_budget, rect_contains, render_popup_close_button, truncate_end_width};
+use crate::tui::ui::{
+    centered_rect_in, popup_bounds, popup_title_budget, rect_contains, render_popup_close_button,
+    truncate_end_width,
+};
 
 pub struct DeleteConfirmComponent {
     area: Option<Rect>,
@@ -77,19 +80,19 @@ impl Component for DeleteConfirmComponent {
             return;
         }
         let question = format!("Delete {} selected/marked file(s)?", count);
-        let question_area = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1));
+        let question_area = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
         f.render_widget(
             Paragraph::new(truncate_end_width(&question, question_area.width as usize))
                 .alignment(Alignment::Center)
                 .wrap(ratatui::widgets::Wrap { trim: false }),
             question_area,
         );
-        let buttons = Rect::new(
-            inner.x,
-            inner.bottom().saturating_sub(1),
-            inner.width,
-            1,
-        );
+        let buttons = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])

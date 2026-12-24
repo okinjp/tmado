@@ -1,13 +1,13 @@
-use std::time::{Duration};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
-use tokio::sync::mpsc;
-use crossterm::event::{self};
-use crate::tui::events::{TuiEvent, BackendEvent};
+use crate::tui::events::{BackendEvent, TuiEvent};
 use anyhow::Result;
-use notify::{Watcher, RecursiveMode, RecommendedWatcher};
+use crossterm::event::{self};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 #[derive(Clone)]
 pub struct InputControl {
@@ -97,7 +97,8 @@ impl EventHandler {
                     }
                 }
             }
-        }).expect("Failed to create watcher");
+        })
+        .expect("Failed to create watcher");
 
         let debounced_tx = tx.clone();
         tokio::spawn(async move {
@@ -161,7 +162,8 @@ impl EventHandler {
     }
 
     pub fn watch<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
-        self._watcher.watch(path.as_ref(), RecursiveMode::NonRecursive)?;
+        self._watcher
+            .watch(path.as_ref(), RecursiveMode::NonRecursive)?;
         Ok(())
     }
 

@@ -1,7 +1,7 @@
-use std::path::PathBuf;
-use anyhow::{Result, anyhow};
 use crate::core::StorageBackend;
+use anyhow::{anyhow, Result};
 use std::io::Read;
+use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 pub async fn list_archive_contents(
@@ -19,7 +19,8 @@ pub async fn list_archive_contents_cancellable(
     size: u64,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let ext = path.extension()
+    let ext = path
+        .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
@@ -154,8 +155,7 @@ async fn list_zip_contents(
     let mut eocd_pos = None;
     for i in (0..=data.len().saturating_sub(ZIP_EOCD_SIZE)).rev() {
         if &data[i..i + 4] == b"PK\x05\x06" {
-            let comment_len =
-                u16::from_le_bytes(data[i + 20..i + 22].try_into()?) as usize;
+            let comment_len = u16::from_le_bytes(data[i + 20..i + 22].try_into()?) as usize;
             if i + ZIP_EOCD_SIZE + comment_len == data.len() {
                 eocd_pos = Some(i);
                 break;
@@ -195,7 +195,9 @@ async fn list_zip_contents(
         .checked_add(cd_size_u64)
         .ok_or_else(|| anyhow!("Invalid ZIP: central directory offset overflow"))?;
     if cd_end > size {
-        return Err(anyhow!("Invalid ZIP: central directory is out of file range"));
+        return Err(anyhow!(
+            "Invalid ZIP: central directory is out of file range"
+        ));
     }
 
     let mut reader = ZipCdReader::new(backend, path, cd_offset_u64, cd_end, cancel);
@@ -222,12 +224,7 @@ async fn list_zip_contents(
             truncated = true;
             break;
         };
-        if out
-            .len()
-            .saturating_add(name_bytes.len())
-            .saturating_add(1)
-            > ZIP_OUTPUT_BUDGET
-        {
+        if out.len().saturating_add(name_bytes.len()).saturating_add(1) > ZIP_OUTPUT_BUDGET {
             truncated = true;
             break;
         }
@@ -251,17 +248,9 @@ async fn list_zip_contents(
     }
 }
 
-fn push_archive_entry(
-    out: &mut String,
-    entries: &mut usize,
-    name: &str,
-) -> bool {
+fn push_archive_entry(out: &mut String, entries: &mut usize, name: &str) -> bool {
     if *entries >= ARCHIVE_MAX_ENTRIES
-        || out
-            .len()
-            .saturating_add(name.len())
-            .saturating_add(1)
-            > ARCHIVE_OUTPUT_BUDGET
+        || out.len().saturating_add(name.len()).saturating_add(1) > ARCHIVE_OUTPUT_BUDGET
     {
         return false;
     }
@@ -356,7 +345,8 @@ async fn list_tar_gz_contents(
     let read_len = size.min(TAR_COMPRESSED_READ_LIMIT);
     let data = backend.read_range(path, 0, read_len).await?;
     let compressed_truncated = size > data.len() as u64;
-    let mut decoder = flate2::read::GzDecoder::new(&data[..]).take(TAR_DECOMPRESSED_LIMIT as u64 + 1);
+    let mut decoder =
+        flate2::read::GzDecoder::new(&data[..]).take(TAR_DECOMPRESSED_LIMIT as u64 + 1);
     let mut decompressed = Vec::new();
     let mut read_error = None;
     let mut decompressed_truncated = false;
@@ -457,19 +447,19 @@ async fn list_tar_gz_contents(
 mod tests {
     use super::*;
     use crate::core::local::LocalBackend;
-    use tempfile::tempdir;
     use std::fs::File;
     use std::io::Write;
+    use tempfile::tempdir;
 
     #[tokio::test]
     async fn test_list_zip() -> Result<()> {
         let dir = tempdir()?;
         let zip_path = dir.path().join("test.zip");
-        
+
         // Create a real zip file
         let file = File::create(&zip_path)?;
         let mut zip = zip::ZipWriter::new(file);
-        
+
         zip.start_file("hello.txt", zip::write::SimpleFileOptions::default())?;
         zip.write_all(b"hello world")?;
         zip.start_file("folder/file.rs", zip::write::SimpleFileOptions::default())?;
@@ -479,7 +469,7 @@ mod tests {
         let backend = LocalBackend;
         let size = std::fs::metadata(&zip_path)?.len();
         let contents = list_archive_contents(&backend, &zip_path, size).await?;
-        
+
         assert!(contents.contains("hello.txt"));
         assert!(contents.contains("folder/file.rs"));
         Ok(())
@@ -489,10 +479,10 @@ mod tests {
     async fn test_list_tar() -> Result<()> {
         let dir = tempdir()?;
         let tar_path = dir.path().join("test.tar");
-        
+
         let file = File::create(&tar_path)?;
         let mut tar = tar::Builder::new(file);
-        
+
         let mut header = tar::Header::new_gnu();
         header.set_path("test.txt")?;
         header.set_size(5);
@@ -503,7 +493,7 @@ mod tests {
         let backend = LocalBackend;
         let size = std::fs::metadata(&tar_path)?.len();
         let contents = list_archive_contents(&backend, &tar_path, size).await?;
-        
+
         assert!(contents.contains("test.txt"));
         Ok(())
     }
@@ -618,9 +608,7 @@ mod tests {
         assert!(contents.contains("nested/c.txt"));
         let requests = requests.lock().unwrap();
         assert!(!requests.is_empty());
-        assert!(requests
-            .iter()
-            .all(|length| *length <= ZIP_TAIL_READ_LIMIT));
+        assert!(requests.iter().all(|length| *length <= ZIP_TAIL_READ_LIMIT));
         Ok(())
     }
 
@@ -639,7 +627,6 @@ mod tests {
         assert!(err.contains("cancelled"));
         Ok(())
     }
-
 
     #[tokio::test]
     async fn test_tar_gz_limits_and_invalid_data() -> Result<()> {
@@ -669,7 +656,11 @@ mod tests {
         let size = std::fs::metadata(&invalid_path)?.len();
         let result = list_archive_contents(&LocalBackend, &invalid_path, size).await;
         assert!(result.is_err());
-        assert!(list_tar_gz_contents(&LocalBackend, &tar_gz_path, valid_size, &cancel).await.is_ok());
+        assert!(
+            list_tar_gz_contents(&LocalBackend, &tar_gz_path, valid_size, &cancel)
+                .await
+                .is_ok()
+        );
         Ok(())
     }
 
@@ -695,5 +686,4 @@ mod tests {
         assert!(contents.contains("... (truncated)"));
         Ok(())
     }
-
 }

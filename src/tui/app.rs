@@ -1,39 +1,48 @@
-use ratatui::{
-    widgets::{TableState, ListState, Block, Paragraph},
-    layout::{Rect},
-    style::{Color, Style, Stylize},
-};
-use crossterm::event::{MouseEvent, MouseEventKind, MouseButton};
-use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex}, sync::atomic::{AtomicBool, Ordering}, collections::{HashSet, HashMap, VecDeque}, time::{Instant, Duration}};
-use std::io::IsTerminal;
 use anyhow::Result;
-use tokio::io::AsyncReadExt;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{
+    layout::Rect,
+    style::{Color, Style, Stylize},
+    widgets::{Block, ListState, Paragraph, TableState},
+};
+use ratatui_image::picker::{Picker, ProtocolType};
+use std::io::IsTerminal;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
-use ratatui_image::picker::{Picker, ProtocolType};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::core::ssh::{self, SshBackend, SshCliOptions, SshConnectionSpec, SshDestination};
 use crate::core::{
-    StorageBackend, local::LocalBackend, FileMetadata,
-    DuplicateDetector, SearchEngine, TaskData, ActionRunner,
-    BackendKind, BackendOperationKind, CopyOptions,
-    FileOperationArgs, MoveOptions, OperationContext, ProgressUpdate,
-    config::{Config, ActionConfig, ElevationMode, ImageScaleMode, ImageBackground, PreviewSettings},
-    terminal::TerminalSession
+    config::{
+        ActionConfig, Config, ElevationMode, ImageBackground, ImageScaleMode, PreviewSettings,
+    },
+    local::LocalBackend,
+    terminal::TerminalSession,
+    ActionRunner, BackendKind, BackendOperationKind, CopyOptions, DuplicateDetector, FileMetadata,
+    FileOperationArgs, MoveOptions, OperationContext, ProgressUpdate, SearchEngine, StorageBackend,
+    TaskData,
+};
+use crate::tui::handler::InputControl;
+use crate::tui::marquee::{MarqueeConfig, MarqueeState};
+use crate::tui::notifications::{NotificationCenter, NotificationLevel};
+use crate::tui::preview_service::{
+    build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey, PreviewImage,
+    PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
 };
 use crate::tui::tasks::{
     spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskFailure, TaskId, TaskKind,
-    TaskManager, TaskProgress, TaskStatus, TaskUpdate
+    TaskManager, TaskProgress, TaskStatus, TaskUpdate,
 };
-use crate::tui::preview_service::{
-    build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey,
-    PreviewImage, PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
-};
-use crate::tui::handler::InputControl;
-use crate::tui::notifications::{NotificationCenter, NotificationLevel};
-use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::ui::{rect_contains, KeySpec, UiLayout};
 
 pub struct PreviewLoading {
@@ -347,15 +356,18 @@ struct OpenedLocation {
 }
 
 fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocation> {
-    let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str.starts_with("od://") {
+    let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str
+        .starts_with("od://")
+    {
         let trimmed = path_str.trim_start_matches("od://").trim_start_matches('/');
         let relative_path = if trimmed.is_empty() {
             PathBuf::from("/")
         } else {
             PathBuf::from("/").join(trimmed)
         };
-        let token_path = crate::core::onedrive::default_token_path()
-            .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
+        let token_path = crate::core::onedrive::default_token_path().ok_or_else(|| {
+            anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)")
+        })?;
         let token_data = if token_path.exists() {
             crate::core::onedrive::load_token(&token_path)?
         } else {
@@ -371,12 +383,19 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
             config.storage.onedrive.configured_redirect_uri()
         )?;
         (
-            Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path))),
+            Arc::new(crate::core::onedrive::OneDriveBackend::new(
+                token_data,
+                auth_client,
+                Some(token_path),
+            )),
             relative_path,
             "OneDrive".to_string(),
         )
     } else if path_str.starts_with("rc://") {
-        let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();
+        let parts: Vec<&str> = path_str
+            .trim_start_matches("rc://")
+            .splitn(2, '/')
+            .collect();
         let remote = parts[0].to_string();
         let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
         (
@@ -487,10 +506,7 @@ struct CapturedCommand {
     stderr: String,
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: Option<R>,
-    cap: usize,
-) -> String {
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>, cap: usize) -> String {
     let Some(reader) = reader.as_mut() else {
         return String::new();
     };
@@ -539,7 +555,11 @@ async fn run_captured_command(
     };
     let stdout = out_handle.await.unwrap_or_default();
     let stderr = err_handle.await.unwrap_or_default();
-    Ok(CapturedCommand { status, stdout, stderr })
+    Ok(CapturedCommand {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn captured_output_detail(command: &str, captured: &CapturedCommand) -> Option<String> {
@@ -557,8 +577,20 @@ fn captured_output_detail(command: &str, captured: &CapturedCommand) -> Option<S
 
 impl App {
     #[allow(dead_code)]
-    pub async fn new(path: PathBuf, db_path: PathBuf, config_path: Option<PathBuf>, skip_confirm: bool) -> Result<Self> {
-        Self::new_with_options(path, Some(db_path), config_path, skip_confirm, SshCliOptions::default()).await
+    pub async fn new(
+        path: PathBuf,
+        db_path: PathBuf,
+        config_path: Option<PathBuf>,
+        skip_confirm: bool,
+    ) -> Result<Self> {
+        Self::new_with_options(
+            path,
+            Some(db_path),
+            config_path,
+            skip_confirm,
+            SshCliOptions::default(),
+        )
+        .await
     }
 
     pub async fn new_with_options(
@@ -590,7 +622,9 @@ impl App {
         let ssh_home = opened.ssh_home;
 
         let mut final_config = config;
-        if skip_confirm { final_config.confirm_quit = false; }
+        if skip_confirm {
+            final_config.confirm_quit = false;
+        }
         let term_env = std::env::var("TERM").ok();
         let term_program = std::env::var("TERM_PROGRAM")
             .ok()
@@ -671,8 +705,7 @@ impl App {
             picker
         };
         let protocol_challenge_done = forced_protocol.is_some() || env_wezterm;
-        let protocol_challenge_timeout_ms =
-            Self::challenge_timeout_ms(picker_query_elapsed_ms);
+        let protocol_challenge_timeout_ms = Self::challenge_timeout_ms(picker_query_elapsed_ms);
         let preview_protocol = Some(Self::protocol_label(picker.protocol_type()));
         let terminal_info = TerminalInfo {
             term: term_env,
@@ -686,8 +719,7 @@ impl App {
             backend: backend_label,
             app_version: env!("CARGO_PKG_VERSION"),
         };
-        let refresh_alt_key =
-            KeySpec::parse_refresh_alt(&final_config.input.refresh_alt_key);
+        let refresh_alt_key = KeySpec::parse_refresh_alt(&final_config.input.refresh_alt_key);
         log::debug!(
             "Preview picker: protocol={:?}, source={:?}, font_size={:?}, challenge_done={}, query_elapsed_ms={}, challenge_timeout_ms={}",
             picker.protocol_type(),
@@ -821,9 +853,17 @@ impl App {
     }
 
     pub fn request_quit(&mut self) -> bool {
-        if !self.config.confirm_quit { return true; }
-        let is_first_screen = self.view_mode == ViewMode::Explorer && self.current_dir == self.start_dir;
-        if is_first_screen { true } else { self.waiting_to_quit = true; false }
+        if !self.config.confirm_quit {
+            return true;
+        }
+        let is_first_screen =
+            self.view_mode == ViewMode::Explorer && self.current_dir == self.start_dir;
+        if is_first_screen {
+            true
+        } else {
+            self.waiting_to_quit = true;
+            false
+        }
     }
 
     pub async fn navigate_to(&mut self, path_str: &str) -> Result<()> {
@@ -958,7 +998,8 @@ impl App {
                         false,
                     ))
                 }
-            })();
+            })(
+            );
             let (new_backend, new_dir, label, switched) = match parsed {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -1033,8 +1074,7 @@ impl App {
     }
 
     pub(crate) fn is_ssh_session() -> bool {
-        std::env::var_os("SSH_CONNECTION").is_some()
-            || std::env::var_os("SSH_TTY").is_some()
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
     }
 
     pub(crate) fn protocol_needs_wezterm_challenge(
@@ -1166,11 +1206,7 @@ impl App {
         }
     }
 
-    pub fn apply_protocol_challenge_result(
-        &mut self,
-        version: Option<String>,
-        elapsed_ms: u64,
-    ) {
+    pub fn apply_protocol_challenge_result(&mut self, version: Option<String>, elapsed_ms: u64) {
         self.protocol_challenge_pending = false;
         if let Some(version) = &version {
             log::debug!(
@@ -1233,7 +1269,10 @@ impl App {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return None;
         }
-        if cancel.map(|flag| flag.load(Ordering::SeqCst)).unwrap_or(false) {
+        if cancel
+            .map(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
             return None;
         }
         {
@@ -1290,9 +1329,8 @@ impl App {
             }
             if pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
                 let mut chunk = [0u8; 256];
-                let read = unsafe {
-                    libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
-                };
+                let read =
+                    unsafe { libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
                 if read <= 0 {
                     break;
                 }
@@ -1316,9 +1354,8 @@ impl App {
                 break;
             }
             let mut chunk = [0u8; 256];
-            let read = unsafe {
-                libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
-            };
+            let read =
+                unsafe { libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
             if read <= 0 {
                 break;
             }
@@ -1428,13 +1465,22 @@ impl App {
             .unwrap_or_default();
         if raw.is_empty() || raw.starts_with("__action_") {
             let target_path = &path;
-            if let Some(task) = self.task_manager.tasks().iter().rev().find(|t| match &t.kind {
-                TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
-                    path == target_path
-                }
-                TaskKind::FileOperation { pty_path: Some(path), .. } => path == target_path,
-                _ => false,
-            }) {
+            if let Some(task) = self
+                .task_manager
+                .tasks()
+                .iter()
+                .rev()
+                .find(|t| match &t.kind {
+                    TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+                        path == target_path
+                    }
+                    TaskKind::FileOperation {
+                        pty_path: Some(path),
+                        ..
+                    } => path == target_path,
+                    _ => false,
+                })
+            {
                 if let TaskKind::Action { name, .. } = &task.kind {
                     return name.clone();
                 }
@@ -1581,7 +1627,9 @@ impl App {
 
     pub fn set_image_protocol(&mut self, protocol: ProtocolType) {
         self.protocol_challenge_done = true;
-        let Some(picker) = self.picker.as_mut() else { return; };
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
         if picker.protocol_type() == protocol
             && self.terminal_info.detected_protocol == Some(protocol)
         {
@@ -1618,8 +1666,7 @@ impl App {
     }
 
     pub fn cycle_image_protocol(&mut self, forward: bool) {
-        let current = self
-            .current_protocol_for_display();
+        let current = self.current_protocol_for_display();
         let order = [
             ProtocolType::Halfblocks,
             ProtocolType::Sixel,
@@ -1690,12 +1737,8 @@ impl App {
         }
         self.ensure_syntax_highlighter();
         if let (Some(syntax_set), Some(theme_set)) = (&self.syntax_set, &self.theme_set) {
-            self.preview_lines = Self::highlight_content(
-                syntax_set,
-                theme_set,
-                path,
-                &self.preview_content,
-            );
+            self.preview_lines =
+                Self::highlight_content(syntax_set, theme_set, path, &self.preview_content);
             self.preview_paragraph_cache = None;
         }
         self.preview_loading = None;
@@ -1717,8 +1760,7 @@ impl App {
             );
         }
         if let Some(paragraph) = self.preview_paragraph_cache.take() {
-            self.preview_paragraph_cache =
-                Some(paragraph.scroll((self.preview_scroll, 0)));
+            self.preview_paragraph_cache = Some(paragraph.scroll((self.preview_scroll, 0)));
         }
         self.preview_paragraph_cache.as_ref()
     }
@@ -1730,7 +1772,9 @@ impl App {
                 out.push_str(&format!("{:02x} ", byte));
             }
             if chunk.len() < 16 {
-                for _ in 0..(16 - chunk.len()) { out.push_str("   "); }
+                for _ in 0..(16 - chunk.len()) {
+                    out.push_str("   ");
+                }
             }
             out.push_str(" | ");
             for byte in chunk {
@@ -1776,7 +1820,11 @@ impl App {
             let interval = self.config.preview.loading_animation_ms.max(1);
             let frame_idx = (loading.started_at.elapsed().as_millis() as u64 / interval) as usize;
             const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
-            Some(format!("{} Loading {}", FRAMES[frame_idx % FRAMES.len()], path))
+            Some(format!(
+                "{} Loading {}",
+                FRAMES[frame_idx % FRAMES.len()],
+                path
+            ))
         } else {
             Some(format!("Loading {}", path))
         }
@@ -1785,7 +1833,12 @@ impl App {
     fn render_loading_placeholder(&self, f: &mut ratatui::Frame, inner: Rect) {
         if let Some(text) = self.loading_text() {
             let y = inner.y + inner.height / 2;
-            let rect = Rect::new(inner.x, y.min(inner.bottom().saturating_sub(1)), inner.width, 1);
+            let rect = Rect::new(
+                inner.x,
+                y.min(inner.bottom().saturating_sub(1)),
+                inner.width,
+                1,
+            );
             f.render_widget(
                 Paragraph::new(text)
                     .alignment(ratatui::layout::Alignment::Center)
@@ -2015,20 +2068,37 @@ impl App {
         }
     }
 
-    fn preview_cache_get(&mut self, key: &PreviewRenderKey) -> Option<Arc<ratatui_image::protocol::Protocol>> {
-        let pos = self.preview_encoded_cache.iter().position(|(k, _)| k == key)?;
+    fn preview_cache_get(
+        &mut self,
+        key: &PreviewRenderKey,
+    ) -> Option<Arc<ratatui_image::protocol::Protocol>> {
+        let pos = self
+            .preview_encoded_cache
+            .iter()
+            .position(|(k, _)| k == key)?;
         let entry = self.preview_encoded_cache.remove(pos)?;
         let protocol = entry.1.clone();
         self.preview_encoded_cache.push_back(entry);
         Some(protocol)
     }
 
-    fn preview_cache_insert(&mut self, key: PreviewRenderKey, protocol: Arc<ratatui_image::protocol::Protocol>) {
-        if let Some(pos) = self.preview_encoded_cache.iter().position(|(k, _)| *k == key) {
+    fn preview_cache_insert(
+        &mut self,
+        key: PreviewRenderKey,
+        protocol: Arc<ratatui_image::protocol::Protocol>,
+    ) {
+        if let Some(pos) = self
+            .preview_encoded_cache
+            .iter()
+            .position(|(k, _)| *k == key)
+        {
             self.preview_encoded_cache.remove(pos);
         }
         self.preview_encoded_cache.push_back((key, protocol));
-        let max_entries = self.effective_preview_settings().encode_cache_entries.max(1);
+        let max_entries = self
+            .effective_preview_settings()
+            .encode_cache_entries
+            .max(1);
         while self.preview_encoded_cache.len() > max_entries {
             self.preview_encoded_cache.pop_front();
         }
@@ -2036,9 +2106,11 @@ impl App {
 
     async fn refresh_entries(&mut self) -> Result<()> {
         log::debug!("Refreshing directory: {:?}", self.current_dir);
-        
+
         let old_selection = self.table_state.selected();
-        let selected_path = self.table_state.selected()
+        let selected_path = self
+            .table_state
+            .selected()
             .and_then(|i| self.entries.get(i))
             .map(|e| e.path.clone());
 
@@ -2051,27 +2123,31 @@ impl App {
         self.directory_entries = raw_entries;
         self.sort_directory_entries();
         let entries = self.prepare_directory_entries(&self.current_dir);
-        
+
         let mut default_idx = 0;
-        if self.config.show_dotdot && self.current_dir.parent().is_some() { default_idx += 1; }
-        if self.config.show_current { default_idx += 1; }
+        if self.config.show_dotdot && self.current_dir.parent().is_some() {
+            default_idx += 1;
+        }
+        if self.config.show_current {
+            default_idx += 1;
+        }
 
         self.entries = entries;
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
-        
+
         if let Some(path) = selected_path {
             if let Some(new_idx) = self.entries.iter().position(|e| e.path == path) {
                 self.table_state.select(Some(new_idx));
             } else {
                 let old_idx = old_selection.unwrap_or(default_idx);
-                self.table_state.select(Some(
-                    old_idx.min(self.entries.len().saturating_sub(1)),
-                ));
+                self.table_state
+                    .select(Some(old_idx.min(self.entries.len().saturating_sub(1))));
             }
         } else if self.table_state.selected().is_none() || self.view_mode != ViewMode::Explorer {
-            self.table_state.select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
+            self.table_state
+                .select(Some(default_idx.min(self.entries.len().saturating_sub(1))));
         }
-        
+
         Ok(())
     }
 
@@ -2243,14 +2319,8 @@ impl App {
         select_path: Option<PathBuf>,
     ) -> Result<()> {
         let previous_dir = self.current_dir.clone();
-        self.begin_directory_load_with_presentation(
-            target,
-            mode,
-            select_path,
-            previous_dir,
-            true,
-        )
-        .await
+        self.begin_directory_load_with_presentation(target, mode, select_path, previous_dir, true)
+            .await
     }
 
     pub async fn begin_directory_load_background(
@@ -2260,14 +2330,8 @@ impl App {
         select_path: Option<PathBuf>,
     ) -> Result<()> {
         let previous_dir = self.current_dir.clone();
-        self.begin_directory_load_with_presentation(
-            target,
-            mode,
-            select_path,
-            previous_dir,
-            false,
-        )
-        .await
+        self.begin_directory_load_with_presentation(target, mode, select_path, previous_dir, false)
+            .await
     }
 
     async fn begin_directory_load_with_presentation(
@@ -2293,8 +2357,16 @@ impl App {
                 opened: None,
             }
         };
-        self.begin_custom_directory_load(target, mode, select_path, previous_dir, modal, cancel, job)
-            .await
+        self.begin_custom_directory_load(
+            target,
+            mode,
+            select_path,
+            previous_dir,
+            modal,
+            cancel,
+            job,
+        )
+        .await
     }
 
     async fn begin_custom_directory_load<F>(
@@ -2312,7 +2384,9 @@ impl App {
     {
         if self.event_tx.is_none() {
             let outcome = job.await;
-            let entries = outcome.result.map_err(|error| anyhow::anyhow!("{}", error))?;
+            let entries = outcome
+                .result
+                .map_err(|error| anyhow::anyhow!("{}", error))?;
             if let Some(opened) = outcome.opened {
                 self.apply_opened_backend(opened);
             }
@@ -2492,9 +2566,7 @@ impl App {
             };
             self.restore_view_snapshot(snapshot);
             if let Some(mode) = mode {
-                let _ = self
-                    .begin_directory_load(target_dir, mode, None)
-                    .await;
+                let _ = self.begin_directory_load(target_dir, mode, None).await;
             } else {
                 let _ = self.update_preview().await;
             }
@@ -2624,17 +2696,29 @@ impl App {
                     .map(std::ffi::OsStr::new)
                     .unwrap_or_else(|| b.path.file_name().unwrap_or_default());
                 let primary = name_a.cmp(name_b);
-                let primary = if dir == SortDirection::Ascending { primary } else { primary.reverse() };
+                let primary = if dir == SortDirection::Ascending {
+                    primary
+                } else {
+                    primary.reverse()
+                };
                 primary.then_with(|| a.path.cmp(&b.path))
             }),
             SortBy::Size => to_sort.sort_by(|a, b| {
                 let primary = b.size.cmp(&a.size);
-                let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
+                let primary = if dir == SortDirection::Descending {
+                    primary
+                } else {
+                    primary.reverse()
+                };
                 primary.then_with(|| a.path.cmp(&b.path))
             }),
             SortBy::Date => to_sort.sort_by(|a, b| {
                 let primary = b.modified.cmp(&a.modified);
-                let primary = if dir == SortDirection::Descending { primary } else { primary.reverse() };
+                let primary = if dir == SortDirection::Descending {
+                    primary
+                } else {
+                    primary.reverse()
+                };
                 primary.then_with(|| a.path.cmp(&b.path))
             }),
         }
@@ -2650,10 +2734,16 @@ impl App {
     }
 
     pub fn sort_entries(&mut self) {
-        if self.entries.is_empty() { return; }
+        if self.entries.is_empty() {
+            return;
+        }
         let mut skip = 0;
-        if self.config.show_dotdot && self.current_dir.parent().is_some() { skip += 1; }
-        if self.config.show_current { skip += 1; }
+        if self.config.show_dotdot && self.current_dir.parent().is_some() {
+            skip += 1;
+        }
+        if self.config.show_current {
+            skip += 1;
+        }
         if self.entries.len() > skip {
             let mut entries = std::mem::take(&mut self.entries);
             self.sort_file_slice(&mut entries[skip..]);
@@ -2701,7 +2791,11 @@ impl App {
             TaskKind::Terminal { .. } => "Terminal",
             TaskKind::Action { .. } => "Action",
             TaskKind::BulkAction { .. } => "Bulk Action",
-            TaskKind::FileOperation { operation, privileged, .. } => {
+            TaskKind::FileOperation {
+                operation,
+                privileged,
+                ..
+            } => {
                 if *privileged {
                     match operation {
                         BackendOperationKind::Copy => "Copy (sudo)",
@@ -2821,8 +2915,7 @@ impl App {
             details.push_str("\n Progress\n");
             details.push_str(&format!("   {}\n", progress.message));
             if progress.total > 0 {
-                let pct = (progress.current.min(progress.total) as f64
-                    / progress.total as f64
+                let pct = (progress.current.min(progress.total) as f64 / progress.total as f64
                     * 100.0)
                     .round();
                 details.push_str(&format!(
@@ -2854,10 +2947,7 @@ impl App {
                         ));
                     }
                     if groups.len() > 5 {
-                        details.push_str(&format!(
-                            "   ... and {} more groups\n",
-                            groups.len() - 5
-                        ));
+                        details.push_str(&format!("   ... and {} more groups\n", groups.len() - 5));
                     }
                 }
                 TaskData::Search(matches) => {
@@ -2866,13 +2956,15 @@ impl App {
                         details.push_str(&format!("   - {}\n", p.display()));
                     }
                     if matches.len() > 10 {
-                        details.push_str(&format!(
-                            "   ... and {} more matches\n",
-                            matches.len() - 10
-                        ));
+                        details
+                            .push_str(&format!("   ... and {} more matches\n", matches.len() - 10));
                     }
                 }
-                TaskData::FileOperation { operation, completed, errors } => {
+                TaskData::FileOperation {
+                    operation,
+                    completed,
+                    errors,
+                } => {
                     details.push_str(&format!(
                         "   {}: {} completed, {} failed.\n",
                         operation.as_str(),
@@ -2892,10 +2984,8 @@ impl App {
                         details.push_str(&format!("   - failed: {}: {}\n", p.display(), error));
                     }
                     if errors.len() > 10 {
-                        details.push_str(&format!(
-                            "   ... and {} more failed\n",
-                            errors.len() - 10
-                        ));
+                        details
+                            .push_str(&format!("   ... and {} more failed\n", errors.len() - 10));
                     }
                 }
                 TaskData::Deleted { deleted, errors } => {
@@ -2908,19 +2998,15 @@ impl App {
                         details.push_str(&format!("   - deleted: {}\n", p.display()));
                     }
                     if deleted.len() > 10 {
-                        details.push_str(&format!(
-                            "   ... and {} more deleted\n",
-                            deleted.len() - 10
-                        ));
+                        details
+                            .push_str(&format!("   ... and {} more deleted\n", deleted.len() - 10));
                     }
                     for (p, error) in errors.iter().take(10) {
                         details.push_str(&format!("   - failed: {}: {}\n", p.display(), error));
                     }
                     if errors.len() > 10 {
-                        details.push_str(&format!(
-                            "   ... and {} more failed\n",
-                            errors.len() - 10
-                        ));
+                        details
+                            .push_str(&format!("   ... and {} more failed\n", errors.len() - 10));
                     }
                 }
                 TaskData::SmartMark { marks } => {
@@ -2929,10 +3015,7 @@ impl App {
                         details.push_str(&format!("   - {}\n", p.display()));
                     }
                     if marks.len() > 10 {
-                        details.push_str(&format!(
-                            "   ... and {} more marked\n",
-                            marks.len() - 10
-                        ));
+                        details.push_str(&format!("   ... and {} more marked\n", marks.len() - 10));
                     }
                 }
             }
@@ -2983,7 +3066,8 @@ impl App {
         if total == 0 {
             self.list_state.select(None);
             self.selected_task_id = None;
-            let changed = old_selected.is_some() || old_id.is_some() || self.task_details_scroll != 0;
+            let changed =
+                old_selected.is_some() || old_id.is_some() || self.task_details_scroll != 0;
             self.task_details_scroll = 0;
             return changed;
         }
@@ -3293,7 +3377,12 @@ impl App {
         self.preview_lines = lines;
         self.preview_paragraph_cache = None;
         self.preview_scroll = 0;
-        if self.preview_loading.as_ref().map(|l| l.path == path).unwrap_or(false) {
+        if self
+            .preview_loading
+            .as_ref()
+            .map(|l| l.path == path)
+            .unwrap_or(false)
+        {
             self.preview_loading = None;
         }
         true
@@ -3314,7 +3403,9 @@ impl App {
         if settings.prefetch_neighbors == 0 || self.original_image.is_none() {
             return;
         }
-        let Some(service) = self.preview_service.clone() else { return; };
+        let Some(service) = self.preview_service.clone() else {
+            return;
+        };
         if self.view_mode != ViewMode::Explorer {
             return;
         }
@@ -3342,8 +3433,12 @@ impl App {
         }
         let mut right_count = 0;
         for offset in 1..len {
-            let Some(idx) = selected.checked_add(offset) else { break; };
-            let Some(entry) = self.entries.get(idx) else { break; };
+            let Some(idx) = selected.checked_add(offset) else {
+                break;
+            };
+            let Some(entry) = self.entries.get(idx) else {
+                break;
+            };
             if !entry.is_dir
                 && self.is_image_file(&entry.path)
                 && entry.size <= PREFETCH_MAX_FILE_BYTES
@@ -3375,7 +3470,12 @@ impl App {
                 if token.is_cancelled() {
                     return;
                 }
-                let cache_key = ImageCacheKey::new_scoped(backend.scope_id_for_path(&path), path.clone(), size, modified);
+                let cache_key = ImageCacheKey::new_scoped(
+                    backend.scope_id_for_path(&path),
+                    path.clone(),
+                    size,
+                    modified,
+                );
                 if service.cached(&cache_key).is_some() {
                     continue;
                 }
@@ -3427,7 +3527,8 @@ impl App {
             Some(p) => p,
             None => {
                 self.preview_content = if self.view_mode == ViewMode::Search {
-                    "No matches.\n\nPress s in Explorer to start a search, or Esc to go back.".to_string()
+                    "No matches.\n\nPress s in Explorer to start a search, or Esc to go back."
+                        .to_string()
                 } else {
                     String::new()
                 };
@@ -3486,16 +3587,23 @@ impl App {
             None
         };
 
-        let is_parent = self.config.show_dotdot && self.current_dir.parent().map(|p| p == path).unwrap_or(false);
+        let is_parent = self.config.show_dotdot
+            && self
+                .current_dir
+                .parent()
+                .map(|p| p == path)
+                .unwrap_or(false);
         let is_current = self.config.show_current && path == self.current_dir;
 
         tokio::spawn(async move {
-            use crate::tui::events::{TuiEvent, BackendEvent, PreviewData};
+            use crate::tui::events::{BackendEvent, PreviewData, TuiEvent};
 
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            if token.is_cancelled() { return; }
+            if token.is_cancelled() {
+                return;
+            }
 
             let data = if is_parent {
                 PreviewData::Text(format!("Parent Directory: {}", path.display()))
@@ -3507,56 +3615,62 @@ impl App {
                     None => backend.get_metadata(&path).await,
                 };
                 match meta_result {
-                    Ok(meta) if meta.is_dir => {
-                        match backend.list_directory(&path).await {
-                            Ok(entries) => PreviewData::Directory(entries),
-                            Err(e) => PreviewData::Text(format!("Failed to list directory: {}", e)),
-                        }
-                    }
+                    Ok(meta) if meta.is_dir => match backend.list_directory(&path).await {
+                        Ok(entries) => PreviewData::Directory(entries),
+                        Err(e) => PreviewData::Text(format!("Failed to list directory: {}", e)),
+                    },
                     Ok(meta) => {
-                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_lowercase();
                         if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
-                            if let Some(limit) = ssh_max_download.filter(|limit| *limit > 0 && meta.size > *limit) {
+                            if let Some(limit) =
+                                ssh_max_download.filter(|limit| *limit > 0 && meta.size > *limit)
+                            {
                                 PreviewData::Text(format!(
                                     "File too large for remote preview ({} > {:.1}MB)",
                                     meta.size,
                                     limit as f64 / 1_048_576.0
                                 ))
                             } else {
-                            match backend.read_file(&path).await {
-                                Ok(raw_data) => {
-                                    if token.is_cancelled() {
-                                        return;
+                                match backend.read_file(&path).await {
+                                    Ok(raw_data) => {
+                                        if token.is_cancelled() {
+                                            return;
+                                        }
+                                        if let Some(service) = service {
+                                            let cache_key = ImageCacheKey::new_scoped(
+                                                scope.clone(),
+                                                path.clone(),
+                                                meta.size,
+                                                meta.modified,
+                                            );
+                                            let req = build_decode_request(
+                                                request_id,
+                                                DecodeKind::Active,
+                                                path,
+                                                cache_key,
+                                                raw_data,
+                                                &settings,
+                                            );
+                                            service.request_decode(req).await;
+                                            return;
+                                        }
+                                        match crate::tui::preview_service::decode_image_bytes(
+                                            &raw_data,
+                                            settings.max_pixels,
+                                            settings.max_dimension,
+                                        ) {
+                                            Ok(img) => PreviewData::Image(img),
+                                            Err(e) => PreviewData::Text(e),
+                                        }
                                     }
-                                    if let Some(service) = service {
-                                        let cache_key = ImageCacheKey::new_scoped(
-                                            scope.clone(),
-                                            path.clone(),
-                                            meta.size,
-                                            meta.modified,
-                                        );
-                                        let req = build_decode_request(
-                                            request_id,
-                                            DecodeKind::Active,
-                                            path,
-                                            cache_key,
-                                            raw_data,
-                                            &settings,
-                                        );
-                                        service.request_decode(req).await;
-                                        return;
-                                    }
-                                    match crate::tui::preview_service::decode_image_bytes(
-                                        &raw_data,
-                                        settings.max_pixels,
-                                        settings.max_dimension,
-                                    ) {
-                                        Ok(img) => PreviewData::Image(img),
-                                        Err(e) => PreviewData::Text(e),
+                                    Err(_) => {
+                                        PreviewData::Text("Failed to read image file".to_string())
                                     }
                                 }
-                                Err(_) => PreviewData::Text("Failed to read image file".to_string()),
-                            }
                             }
                         } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
                             match crate::core::archive::list_archive_contents_cancellable(
@@ -3568,7 +3682,9 @@ impl App {
                             .await
                             {
                                 Ok(content) => PreviewData::Text(content),
-                                Err(e) => PreviewData::Text(format!("Failed to preview archive: {}", e)),
+                                Err(e) => {
+                                    PreviewData::Text(format!("Failed to preview archive: {}", e))
+                                }
                             }
                         } else if meta.size < config.effective_preview_max_size() {
                             if let Ok(raw_data) = backend.read_file(&path).await {
@@ -3577,9 +3693,14 @@ impl App {
                                 } else {
                                     PreviewData::Binary(raw_data)
                                 }
-                            } else { PreviewData::Text("Failed to read file".to_string()) }
+                            } else {
+                                PreviewData::Text("Failed to read file".to_string())
+                            }
                         } else {
-                            PreviewData::Text(format!("File too large (>{:.1}MB)", config.effective_preview_max_size() as f64 / 1_048_576.0))
+                            PreviewData::Text(format!(
+                                "File too large (>{:.1}MB)",
+                                config.effective_preview_max_size() as f64 / 1_048_576.0
+                            ))
                         }
                     }
                     Err(e) => PreviewData::Text(format!("Failed to get metadata: {}", e)),
@@ -3601,11 +3722,20 @@ impl App {
     }
 
     pub fn move_selection(&mut self, mut delta: i32) -> bool {
-        if self.config.reverse_scroll { delta = -delta; }
-        if (self.focus == Focus::Preview || self.focus == Focus::Terminal) && self.original_image.is_none() {
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
+        if (self.focus == Focus::Preview || self.focus == Focus::Terminal)
+            && self.original_image.is_none()
+        {
             let old = self.preview_scroll;
-            if delta > 0 { self.preview_scroll = self.preview_scroll.saturating_add(delta as u16); }
-            else { self.preview_scroll = self.preview_scroll.saturating_sub(delta.unsigned_abs() as u16); }
+            if delta > 0 {
+                self.preview_scroll = self.preview_scroll.saturating_add(delta as u16);
+            } else {
+                self.preview_scroll = self
+                    .preview_scroll
+                    .saturating_sub(delta.unsigned_abs() as u16);
+            }
             return self.preview_scroll != old;
         }
         if self.focus == Focus::Preview && self.original_image.is_some() {
@@ -3621,41 +3751,80 @@ impl App {
     /// Move the list selection in the current view regardless of which pane
     /// currently has keyboard focus (used for hover-wheel scrolling).
     pub fn move_list_selection(&mut self, mut delta: i32) -> bool {
-        if self.config.reverse_scroll { delta = -delta; }
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
         self.move_list_selection_raw(delta)
     }
 
     fn move_list_selection_raw(&mut self, delta: i32) -> bool {
         let (current, max): (usize, usize) = match self.view_mode {
             ViewMode::Explorer => {
-                if self.action_menu_open { (self.action_menu_state.selected().unwrap_or(0), self.config.actions.len()) }
-                else if self.focus == Focus::Explorer { (self.table_state.selected().unwrap_or(0), self.entries.len()) }
-                else { (0, 0) }
-            },
+                if self.action_menu_open {
+                    (
+                        self.action_menu_state.selected().unwrap_or(0),
+                        self.config.actions.len(),
+                    )
+                } else if self.focus == Focus::Explorer {
+                    (self.table_state.selected().unwrap_or(0), self.entries.len())
+                } else {
+                    (0, 0)
+                }
+            }
             ViewMode::Duplicates => {
-                if self.focus == Focus::DuplicateGroups { (self.list_state.selected().unwrap_or(0), self.duplicates.len()) }
-                else if self.focus == Focus::DuplicatePaths {
+                if self.focus == Focus::DuplicateGroups {
+                    (
+                        self.list_state.selected().unwrap_or(0),
+                        self.duplicates.len(),
+                    )
+                } else if self.focus == Focus::DuplicatePaths {
                     let group_idx = self.list_state.selected().unwrap_or(0);
-                    let paths_len = self.duplicates.get(group_idx).map(|(_, p)| p.len()).unwrap_or(0);
+                    let paths_len = self
+                        .duplicates
+                        .get(group_idx)
+                        .map(|(_, p)| p.len())
+                        .unwrap_or(0);
                     (self.path_list_state.selected().unwrap_or(0), paths_len)
-                } else { (0, 0) }
-            },
-            ViewMode::Search => (self.list_state.selected().unwrap_or(0), self.search_results.len()),
-            ViewMode::Tasks => (self.list_state.selected().unwrap_or(0), self.task_manager.tasks().len()),
+                } else {
+                    (0, 0)
+                }
+            }
+            ViewMode::Search => (
+                self.list_state.selected().unwrap_or(0),
+                self.search_results.len(),
+            ),
+            ViewMode::Tasks => (
+                self.list_state.selected().unwrap_or(0),
+                self.task_manager.tasks().len(),
+            ),
         };
-        if max == 0 { return false; }
-        let next = if delta > 0 { (current + delta as usize).min(max.saturating_sub(1)) }
-                   else { current.saturating_sub(delta.unsigned_abs() as usize) };
-        if next == current { return false; }
+        if max == 0 {
+            return false;
+        }
+        let next = if delta > 0 {
+            (current + delta as usize).min(max.saturating_sub(1))
+        } else {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        if next == current {
+            return false;
+        }
         match self.view_mode {
             ViewMode::Explorer => {
-                if self.action_menu_open { self.action_menu_state.select(Some(next)); }
-                else if self.focus == Focus::Explorer { self.table_state.select(Some(next)); }
-            },
+                if self.action_menu_open {
+                    self.action_menu_state.select(Some(next));
+                } else if self.focus == Focus::Explorer {
+                    self.table_state.select(Some(next));
+                }
+            }
             ViewMode::Duplicates => {
-                if self.focus == Focus::DuplicateGroups { self.list_state.select(Some(next)); self.path_list_state.select(Some(0)); }
-                else if self.focus == Focus::DuplicatePaths { self.path_list_state.select(Some(next)); }
-            },
+                if self.focus == Focus::DuplicateGroups {
+                    self.list_state.select(Some(next));
+                    self.path_list_state.select(Some(0));
+                } else if self.focus == Focus::DuplicatePaths {
+                    self.path_list_state.select(Some(next));
+                }
+            }
             ViewMode::Search => self.list_state.select(Some(next)),
             ViewMode::Tasks => {
                 let old_id = self.selected_task_id;
@@ -3677,7 +3846,9 @@ impl App {
     }
 
     pub fn move_preview_horizontal(&mut self, mut delta: i32) {
-        if self.config.reverse_scroll { delta = -delta; }
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
         if self.focus == Focus::Preview && self.original_image.is_some() {
             let (step_x, _) = self.preview_pan_step();
             self.preview_pan.0 += delta * step_x;
@@ -3736,10 +3907,7 @@ impl App {
         let display_h = (base_h * zoom).max(1.0);
         let free_x = (display_w - inner_w).max(0.0);
         let free_y = (display_h - inner_h).max(0.0);
-        (
-            (free_x / 2.0).ceil() as i32,
-            (free_y / 2.0).ceil() as i32,
-        )
+        ((free_x / 2.0).ceil() as i32, (free_y / 2.0).ceil() as i32)
     }
 
     fn clamp_preview_pan(&mut self) {
@@ -3821,10 +3989,7 @@ impl App {
     }
 
     fn shell_unavailable_message(&self) -> String {
-        format!(
-            "Shell is not available on {}",
-            self.backend.kind().label()
-        )
+        format!("Shell is not available on {}", self.backend.kind().label())
     }
 
     fn preview_target_is_shell_openable(&self, path: &Path) -> bool {
@@ -3832,7 +3997,10 @@ impl App {
     }
 
     fn preview_target_is_regular_editable(&self, path: &Path) -> bool {
-        if matches!(path.file_name().and_then(|n| n.to_str()), Some(".") | Some("..")) {
+        if matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(".") | Some("..")
+        ) {
             return false;
         }
         if self.is_image_file(path) || self.is_archive_file(path) {
@@ -3902,7 +4070,8 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.view_mode == ViewMode::Explorer {
-                    for (idx, col_rect) in self.ui_layout.explorer_header_columns.iter().enumerate() {
+                    for (idx, col_rect) in self.ui_layout.explorer_header_columns.iter().enumerate()
+                    {
                         if rect_contains(*col_rect, x, y) {
                             self.set_sort_column(idx);
                             return Ok(());
@@ -3925,7 +4094,10 @@ impl App {
                     if self.select_at(y).await {
                         let now = std::time::Instant::now();
                         if let Some((last_time, last_x, last_y)) = self.last_click {
-                            if now.duration_since(last_time).as_millis() < 500 && x == last_x && y == last_y {
+                            if now.duration_since(last_time).as_millis() < 500
+                                && x == last_x
+                                && y == last_y
+                            {
                                 if self.view_mode == ViewMode::Explorer {
                                     let selected = self.table_state.selected().unwrap_or(0);
                                     if let Some(entry) = self.entries.get(selected).cloned() {
@@ -3973,7 +4145,11 @@ impl App {
                 };
                 let over_preview = rect_contains(preview_rect, x, y);
                 if self.focus == Focus::Preview || over_preview {
-                    let preview_delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
+                    let preview_delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                        -3
+                    } else {
+                        3
+                    };
                     self.scroll_preview_by(preview_delta);
                 } else {
                     let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
@@ -4006,7 +4182,9 @@ impl App {
                     Focus::Preview
                 }
             }
-            (ViewMode::Explorer, Focus::Preview) | (ViewMode::Explorer, Focus::Terminal) => Focus::Explorer,
+            (ViewMode::Explorer, Focus::Preview) | (ViewMode::Explorer, Focus::Terminal) => {
+                Focus::Explorer
+            }
             (ViewMode::Search | ViewMode::Tasks, Focus::Explorer) => Focus::Preview,
             (ViewMode::Search | ViewMode::Tasks, Focus::Preview) => Focus::Explorer,
             (ViewMode::Duplicates, Focus::DuplicateGroups) => Focus::DuplicatePaths,
@@ -4016,22 +4194,39 @@ impl App {
         };
     }
 
-    pub fn toggle_guide_overlay(&mut self) { self.show_guide_overlay = !self.show_guide_overlay; }
+    pub fn toggle_guide_overlay(&mut self) {
+        self.show_guide_overlay = !self.show_guide_overlay;
+    }
 
     pub fn is_image_file(&self, path: &Path) -> bool {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
     }
 
     pub fn is_archive_file(&self, path: &Path) -> bool {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         ["zip", "tar", "gz", "tgz"].contains(&ext.as_str())
     }
 
     pub async fn next_image(&mut self) -> Result<()> {
         if self.view_mode == ViewMode::Search {
-            if self.search_results.is_empty() { self.slideshow_active = false; return Ok(()); }
-            let current = self.list_state.selected().unwrap_or(0).min(self.search_results.len() - 1);
+            if self.search_results.is_empty() {
+                self.slideshow_active = false;
+                return Ok(());
+            }
+            let current = self
+                .list_state
+                .selected()
+                .unwrap_or(0)
+                .min(self.search_results.len() - 1);
             let len = self.search_results.len();
             for i in 1..len {
                 let idx = (current + i) % len;
@@ -4042,13 +4237,22 @@ impl App {
                     return Ok(());
                 }
             }
-            let is_current_image = self.search_results.get(current)
-                .map(|p| self.is_image_file(p)).unwrap_or(false);
-            if is_current_image { self.last_slideshow_tick = Instant::now(); }
-            else { self.slideshow_active = false; }
+            let is_current_image = self
+                .search_results
+                .get(current)
+                .map(|p| self.is_image_file(p))
+                .unwrap_or(false);
+            if is_current_image {
+                self.last_slideshow_tick = Instant::now();
+            } else {
+                self.slideshow_active = false;
+            }
             return Ok(());
         }
-        if self.entries.is_empty() { self.slideshow_active = false; return Ok(()); }
+        if self.entries.is_empty() {
+            self.slideshow_active = false;
+            return Ok(());
+        }
         let current = self.table_state.selected().unwrap_or(0);
         let len = self.entries.len();
 
@@ -4066,7 +4270,11 @@ impl App {
         // If we're here, no OTHER image was found.
         // If the current one is an image, just stay and update tick.
         // Otherwise, stop slideshow.
-        let is_current_image = self.entries.get(current).map(|e| !e.is_dir && self.is_image_file(&e.path)).unwrap_or(false);
+        let is_current_image = self
+            .entries
+            .get(current)
+            .map(|e| !e.is_dir && self.is_image_file(&e.path))
+            .unwrap_or(false);
         if is_current_image {
             self.last_slideshow_tick = Instant::now();
         } else {
@@ -4077,8 +4285,15 @@ impl App {
 
     pub async fn prev_image(&mut self) -> Result<()> {
         if self.view_mode == ViewMode::Search {
-            if self.search_results.is_empty() { self.slideshow_active = false; return Ok(()); }
-            let current = self.list_state.selected().unwrap_or(0).min(self.search_results.len() - 1);
+            if self.search_results.is_empty() {
+                self.slideshow_active = false;
+                return Ok(());
+            }
+            let current = self
+                .list_state
+                .selected()
+                .unwrap_or(0)
+                .min(self.search_results.len() - 1);
             let len = self.search_results.len();
             for i in 1..len {
                 let idx = (current + len - i) % len;
@@ -4089,13 +4304,22 @@ impl App {
                     return Ok(());
                 }
             }
-            let is_current_image = self.search_results.get(current)
-                .map(|p| self.is_image_file(p)).unwrap_or(false);
-            if is_current_image { self.last_slideshow_tick = Instant::now(); }
-            else { self.slideshow_active = false; }
+            let is_current_image = self
+                .search_results
+                .get(current)
+                .map(|p| self.is_image_file(p))
+                .unwrap_or(false);
+            if is_current_image {
+                self.last_slideshow_tick = Instant::now();
+            } else {
+                self.slideshow_active = false;
+            }
             return Ok(());
         }
-        if self.entries.is_empty() { self.slideshow_active = false; return Ok(()); }
+        if self.entries.is_empty() {
+            self.slideshow_active = false;
+            return Ok(());
+        }
         let current = self.table_state.selected().unwrap_or(0);
         let len = self.entries.len();
 
@@ -4110,7 +4334,11 @@ impl App {
                 }
             }
         }
-        let is_current_image = self.entries.get(current).map(|e| !e.is_dir && self.is_image_file(&e.path)).unwrap_or(false);
+        let is_current_image = self
+            .entries
+            .get(current)
+            .map(|e| !e.is_dir && self.is_image_file(&e.path))
+            .unwrap_or(false);
         if is_current_image {
             self.last_slideshow_tick = Instant::now();
         } else {
@@ -4149,15 +4377,21 @@ impl App {
             let path_idx = self.path_list_state.selected().unwrap_or(0);
             if let Some((_, paths)) = self.duplicates.get(group_idx) {
                 if let Some(path) = paths.get(path_idx) {
-                    if self.marked_paths.contains(path) { self.marked_paths.remove(path); }
-                    else { self.marked_paths.insert(path.clone()); }
+                    if self.marked_paths.contains(path) {
+                        self.marked_paths.remove(path);
+                    } else {
+                        self.marked_paths.insert(path.clone());
+                    }
                 }
             }
         } else if self.view_mode == ViewMode::Explorer {
             let idx = self.table_state.selected().unwrap_or(0);
             if let Some(entry) = self.entries.get(idx) {
-                if self.selected_paths.contains(&entry.path) { self.selected_paths.remove(&entry.path); }
-                else { self.selected_paths.insert(entry.path.clone()); }
+                if self.selected_paths.contains(&entry.path) {
+                    self.selected_paths.remove(&entry.path);
+                } else {
+                    self.selected_paths.insert(entry.path.clone());
+                }
             }
         }
     }
@@ -4167,7 +4401,9 @@ impl App {
         if self.view_mode == ViewMode::Duplicates {
             let idx = self.list_state.selected().unwrap_or(0);
             if let Some((_, paths)) = self.duplicates.get(idx) {
-                for p in paths { self.marked_paths.insert(p.clone()); }
+                for p in paths {
+                    self.marked_paths.insert(p.clone());
+                }
             }
         }
     }
@@ -4178,8 +4414,11 @@ impl App {
             let idx = self.list_state.selected().unwrap_or(0);
             if let Some((_, paths)) = self.duplicates.get(idx) {
                 for p in paths {
-                    if self.marked_paths.contains(p) { self.marked_paths.remove(p); }
-                    else { self.marked_paths.insert(p.clone()); }
+                    if self.marked_paths.contains(p) {
+                        self.marked_paths.remove(p);
+                    } else {
+                        self.marked_paths.insert(p.clone());
+                    }
                 }
             }
         }
@@ -4221,7 +4460,11 @@ impl App {
         let description = format!(
             "Smart mark {} file(s) [{}]{}",
             paths.len(),
-            if leave_newest { "keep newest" } else { "keep oldest" },
+            if leave_newest {
+                "keep newest"
+            } else {
+                "keep oldest"
+            },
             host
         );
         self.submit_scan_task(kind, description)
@@ -4292,7 +4535,9 @@ impl App {
     }
 
     pub fn cancel_task_by_id(&mut self, id: TaskId) {
-        let Some(task) = self.task_manager.get(id) else { return; };
+        let Some(task) = self.task_manager.get(id) else {
+            return;
+        };
         let status = task.status.clone();
         let kind = task.kind.clone();
         let description = task.description.clone();
@@ -4301,7 +4546,10 @@ impl App {
                 self.task_manager.scan_queue.retain(|qid| *qid != id);
                 self.task_manager.terminal_queue.retain(|job| job.id != id);
                 self.task_manager.mark_cancelled(id);
-                self.notify(NotificationLevel::Info, format!("Task '{}' cancelled", description));
+                self.notify(
+                    NotificationLevel::Info,
+                    format!("Task '{}' cancelled", description),
+                );
                 self.pump_tasks();
             }
             TaskStatus::Running => match kind {
@@ -4310,13 +4558,22 @@ impl App {
                 | TaskKind::DeleteFiles { .. }
                 | TaskKind::SmartMark { .. }
                 | TaskKind::BulkAction { .. }
-                | TaskKind::FileOperation { privileged: false, .. } => {
+                | TaskKind::FileOperation {
+                    privileged: false, ..
+                } => {
                     self.task_manager.mark_cancelling(id);
-                    self.notify(NotificationLevel::Info, format!("Cancelling task '{}'", description));
+                    self.notify(
+                        NotificationLevel::Info,
+                        format!("Cancelling task '{}'", description),
+                    );
                 }
                 TaskKind::Terminal { path, .. }
                 | TaskKind::Action { path, .. }
-                | TaskKind::FileOperation { privileged: true, pty_path: Some(path), .. } => {
+                | TaskKind::FileOperation {
+                    privileged: true,
+                    pty_path: Some(path),
+                    ..
+                } => {
                     if let Some(mut session) = self.terminals.remove(&path) {
                         let _ = session.kill();
                     }
@@ -4327,7 +4584,10 @@ impl App {
                         }
                     }
                     self.task_manager.mark_cancelled(id);
-                    self.notify(NotificationLevel::Info, format!("Task '{}' cancelled", description));
+                    self.notify(
+                        NotificationLevel::Info,
+                        format!("Task '{}' cancelled", description),
+                    );
                     self.pump_tasks();
                 }
                 TaskKind::FileOperation { .. } => {}
@@ -4337,7 +4597,13 @@ impl App {
     }
 
     pub fn cancel_task_at(&mut self, index: usize) {
-        let id = self.task_manager.tasks().iter().rev().nth(index).map(|t| t.id);
+        let id = self
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .nth(index)
+            .map(|t| t.id);
         if let Some(id) = id {
             self.cancel_task_by_id(id);
         }
@@ -4365,8 +4631,7 @@ impl App {
     fn start_queued_scans(&mut self) -> bool {
         let mut started = false;
         loop {
-            if self.task_manager.active_count(TaskClass::Scan)
-                >= self.task_manager.max_concurrent()
+            if self.task_manager.active_count(TaskClass::Scan) >= self.task_manager.max_concurrent()
             {
                 break;
             }
@@ -4413,10 +4678,14 @@ impl App {
     }
 
     fn launch_scan_task(&mut self, id: TaskId) {
-        let Some(task) = self.task_manager.get(id) else { return; };
+        let Some(task) = self.task_manager.get(id) else {
+            return;
+        };
         let kind = task.kind.clone();
         let cwd = task.cwd.clone();
-        let Some(token) = self.task_manager.cancel_token(id) else { return; };
+        let Some(token) = self.task_manager.cancel_token(id) else {
+            return;
+        };
         self.task_manager.mark_running(id);
         let event_tx = self.task_manager.sender();
         let backend = Arc::clone(&self.backend);
@@ -4431,8 +4700,10 @@ impl App {
                         let duplicates = detector
                             .find_duplicates(backend.as_ref(), &root, Some(progress_tx), work_token)
                             .await?;
-                        let mut groups: Vec<(String, Vec<PathBuf>)> = duplicates.into_iter().collect();
-                        groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+                        let mut groups: Vec<(String, Vec<PathBuf>)> =
+                            duplicates.into_iter().collect();
+                        groups
+                            .sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
                         Ok(TaskData::Duplicates(groups))
                     },
                 );
@@ -4492,8 +4763,9 @@ impl App {
                         let mut completed = Vec::new();
                         let mut errors: Vec<(PathBuf, String)> = Vec::new();
                         if operation == BackendOperationKind::Mkdir {
-                            let dest = destination
-                                .ok_or_else(|| anyhow::anyhow!("mkdir requires a directory path"))?;
+                            let dest = destination.ok_or_else(|| {
+                                anyhow::anyhow!("mkdir requires a directory path")
+                            })?;
                             match backend.create_dir(&dest, args.recursive).await {
                                 Ok(()) => completed.push(dest),
                                 Err(error) => errors.push((dest, format!("{:#}", error))),
@@ -4505,9 +4777,9 @@ impl App {
                                 BackendOperationKind::Copy | BackendOperationKind::Move
                             ) && sources.len() > 1;
                             if multi_copy {
-                                let dest = dest
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow::anyhow!("operation requires a destination"))?;
+                                let dest = dest.as_ref().ok_or_else(|| {
+                                    anyhow::anyhow!("operation requires a destination")
+                                })?;
                                 let meta = backend.get_metadata(dest).await.map_err(|error| {
                                     anyhow::anyhow!(
                                         "Destination must be an existing directory for multiple items ({}): {:#}",
@@ -4527,86 +4799,94 @@ impl App {
                                     anyhow::bail!("Operation cancelled");
                                 }
                                 let result: Result<()> = match operation {
-                                    BackendOperationKind::Copy => async {
-                                        let dest = dest
-                                            .as_ref()
-                                            .ok_or_else(|| anyhow::anyhow!("copy requires a destination"))?;
-                                        let target = if sources.len() > 1
-                                            || backend
-                                                .get_metadata(dest)
+                                    BackendOperationKind::Copy => {
+                                        async {
+                                            let dest = dest.as_ref().ok_or_else(|| {
+                                                anyhow::anyhow!("copy requires a destination")
+                                            })?;
+                                            let target = if sources.len() > 1
+                                                || backend
+                                                    .get_metadata(dest)
+                                                    .await
+                                                    .map(|m| m.is_dir)
+                                                    .unwrap_or(false)
+                                            {
+                                                let name = src.file_name().ok_or_else(|| {
+                                                    anyhow::anyhow!(
+                                                        "Source has no file name: {}",
+                                                        src.display()
+                                                    )
+                                                })?;
+                                                dest.join(name)
+                                            } else {
+                                                dest.clone()
+                                            };
+                                            backend
+                                                .copy_entry(
+                                                    src,
+                                                    &target,
+                                                    &CopyOptions {
+                                                        overwrite: args.overwrite,
+                                                        recursive: args.recursive,
+                                                    },
+                                                    &ctx,
+                                                )
                                                 .await
-                                                .map(|m| m.is_dir)
-                                                .unwrap_or(false)
-                                        {
-                                            let name = src
-                                                .file_name()
-                                                .ok_or_else(|| anyhow::anyhow!("Source has no file name: {}", src.display()))?;
-                                            dest.join(name)
-                                        } else {
-                                            dest.clone()
-                                        };
-                                        backend
-                                            .copy_entry(
-                                                src,
-                                                &target,
-                                                &CopyOptions {
-                                                    overwrite: args.overwrite,
-                                                    recursive: args.recursive,
-                                                },
-                                                &ctx,
-                                            )
-                                            .await
+                                        }
+                                        .await
                                     }
-                                    .await,
-                                    BackendOperationKind::Move => async {
-                                        let dest = dest
-                                            .as_ref()
-                                            .ok_or_else(|| anyhow::anyhow!("move requires a destination"))?;
-                                        let target = if sources.len() > 1
-                                            || backend
-                                                .get_metadata(dest)
+                                    BackendOperationKind::Move => {
+                                        async {
+                                            let dest = dest.as_ref().ok_or_else(|| {
+                                                anyhow::anyhow!("move requires a destination")
+                                            })?;
+                                            let target = if sources.len() > 1
+                                                || backend
+                                                    .get_metadata(dest)
+                                                    .await
+                                                    .map(|m| m.is_dir)
+                                                    .unwrap_or(false)
+                                            {
+                                                let name = src.file_name().ok_or_else(|| {
+                                                    anyhow::anyhow!(
+                                                        "Source has no file name: {}",
+                                                        src.display()
+                                                    )
+                                                })?;
+                                                dest.join(name)
+                                            } else {
+                                                dest.clone()
+                                            };
+                                            backend
+                                                .move_entry(
+                                                    src,
+                                                    &target,
+                                                    &MoveOptions {
+                                                        overwrite: args.overwrite,
+                                                    },
+                                                    &ctx,
+                                                )
                                                 .await
-                                                .map(|m| m.is_dir)
-                                                .unwrap_or(false)
-                                        {
-                                            let name = src
-                                                .file_name()
-                                                .ok_or_else(|| anyhow::anyhow!("Source has no file name: {}", src.display()))?;
-                                            dest.join(name)
-                                        } else {
-                                            dest.clone()
-                                        };
-                                        backend
-                                            .move_entry(
-                                                src,
-                                                &target,
-                                                &MoveOptions { overwrite: args.overwrite },
-                                                &ctx,
-                                            )
-                                            .await
+                                        }
+                                        .await
                                     }
-                                    .await,
-                                    BackendOperationKind::Rename => async {
-                                        let dest = dest
-                                            .as_ref()
-                                            .ok_or_else(|| anyhow::anyhow!("rename requires a destination"))?;
-                                        backend
-                                            .rename_entry(src, dest, args.overwrite)
-                                            .await
+                                    BackendOperationKind::Rename => {
+                                        async {
+                                            let dest = dest.as_ref().ok_or_else(|| {
+                                                anyhow::anyhow!("rename requires a destination")
+                                            })?;
+                                            backend.rename_entry(src, dest, args.overwrite).await
+                                        }
+                                        .await
                                     }
-                                    .await,
                                     BackendOperationKind::Delete => {
-                                        backend
-                                            .delete_entry(src, args.recursive, &ctx)
-                                            .await
+                                        backend.delete_entry(src, args.recursive, &ctx).await
                                     }
                                     BackendOperationKind::Chmod => {
-                                        let mode = args
-                                            .mode
-                                            .ok_or_else(|| anyhow::anyhow!("chmod requires a mode"))?;
-                                        backend
-                                            .set_mode(src, mode, args.recursive, &ctx)
-                                            .await
+                                        let mode = args.mode.ok_or_else(|| {
+                                            anyhow::anyhow!("chmod requires a mode")
+                                        })?;
+                                        backend.set_mode(src, mode, args.recursive, &ctx).await
                                     }
                                     BackendOperationKind::Chown => {
                                         backend
@@ -4623,7 +4903,9 @@ impl App {
                                 };
                                 match result {
                                     Ok(()) => completed.push(src.clone()),
-                                    Err(error) => errors.push((src.clone(), format!("{:#}", error))),
+                                    Err(error) => {
+                                        errors.push((src.clone(), format!("{:#}", error)))
+                                    }
                                 }
                             }
                         }
@@ -4711,10 +4993,16 @@ impl App {
                             _ => unreachable!(),
                         }
                     };
-                    let _ = event_tx.send(TaskEvent { task_id: id, update });
+                    let _ = event_tx.send(TaskEvent {
+                        task_id: id,
+                        update,
+                    });
                 });
             }
-            TaskKind::SmartMark { paths, leave_newest } => {
+            TaskKind::SmartMark {
+                paths,
+                leave_newest,
+            } => {
                 let work_token = token.clone();
                 tokio::spawn(async move {
                     let total = paths.len();
@@ -4790,7 +5078,10 @@ impl App {
                             data: Some(TaskData::SmartMark { marks }),
                         }
                     };
-                    let _ = event_tx.send(TaskEvent { task_id: id, update });
+                    let _ = event_tx.send(TaskEvent {
+                        task_id: id,
+                        update,
+                    });
                 });
             }
             TaskKind::BulkAction { commands, .. } => {
@@ -4872,7 +5163,10 @@ impl App {
 
     fn submit_scan_task(&mut self, kind: TaskKind, description: String) -> Result<()> {
         if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
-            self.notify(NotificationLevel::Error, format!("Task already running (id {})", existing));
+            self.notify(
+                NotificationLevel::Error,
+                format!("Task already running (id {})", existing),
+            );
             return Ok(());
         }
         let cwd = self.current_dir.clone();
@@ -4960,7 +5254,11 @@ impl App {
             }
             TaskKind::Terminal { path, .. }
             | TaskKind::Action { path, .. }
-            | TaskKind::FileOperation { privileged: true, pty_path: Some(path), .. } => {
+            | TaskKind::FileOperation {
+                privileged: true,
+                pty_path: Some(path),
+                ..
+            } => {
                 if self.terminals.contains_key(&path) {
                     if self.view_mode == ViewMode::Tasks {
                         self.terminal_origin = Some(self.make_view_snapshot());
@@ -5064,15 +5362,16 @@ impl App {
             rows,
             cols,
         };
-        if self.task_manager.active_count(TaskClass::Terminal)
-            < self.task_manager.max_terminals()
-        {
+        if self.task_manager.active_count(TaskClass::Terminal) < self.task_manager.max_terminals() {
             self.launch_terminal_job(job, focus_on_start);
         } else {
             self.task_manager.terminal_queue.push_back(job);
             self.notify(
                 NotificationLevel::Info,
-                format!("Terminal queued (max {})", self.task_manager.max_terminals()),
+                format!(
+                    "Terminal queued (max {})",
+                    self.task_manager.max_terminals()
+                ),
             );
         }
         Ok(id)
@@ -5100,7 +5399,10 @@ impl App {
                 );
                 self.apply_task_event(TaskEvent {
                     task_id: job.id,
-                    update: TaskUpdate::Failed { failure, data: None },
+                    update: TaskUpdate::Failed {
+                        failure,
+                        data: None,
+                    },
                 });
             }
         }
@@ -5175,16 +5477,15 @@ impl App {
             .iter()
             .find(|entry| entry.path == target_path)
             .cloned();
-        let is_dir = entry
-            .as_ref()
-            .map(|e| e.is_dir)
-            .unwrap_or_else(|| {
-                if self.ssh_connection.is_some() {
-                    target_path == self.current_dir.as_path()
-                } else {
-                    std::fs::metadata(target_path).map(|m| m.is_dir()).unwrap_or(false)
-                }
-            });
+        let is_dir = entry.as_ref().map(|e| e.is_dir).unwrap_or_else(|| {
+            if self.ssh_connection.is_some() {
+                target_path == self.current_dir.as_path()
+            } else {
+                std::fs::metadata(target_path)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            }
+        });
         self.open_editor_target(target_path.to_path_buf(), false, is_dir)
     }
 
@@ -5205,62 +5506,72 @@ impl App {
             self.focus = Focus::Terminal;
             return Ok(());
         }
-        let (remote_command, pty_command, description) = if let Some(spec) = self.ssh_connection.clone() {
-            let remote = if is_current {
-                ssh::remote_shell_command(
-                    &self.current_dir,
-                    self.config.storage.ssh.shell_command.as_deref(),
-                )
-            } else if !is_dir {
-                ssh::remote_editor_command(
-                    &self.current_dir,
-                    self.config.storage.ssh.editor_command.as_deref(),
-                    &target_path,
-                )
+        let (remote_command, pty_command, description) =
+            if let Some(spec) = self.ssh_connection.clone() {
+                let remote = if is_current {
+                    ssh::remote_shell_command(
+                        &self.current_dir,
+                        self.config.storage.ssh.shell_command.as_deref(),
+                    )
+                } else if !is_dir {
+                    ssh::remote_editor_command(
+                        &self.current_dir,
+                        self.config.storage.ssh.editor_command.as_deref(),
+                        &target_path,
+                    )
+                } else {
+                    return Ok(());
+                };
+                let pty = spec.local_pty_command(&remote);
+                let desc = if is_current {
+                    format!(
+                        "Shell [SSH {}]: {}",
+                        spec.display_destination(),
+                        self.current_dir.display()
+                    )
+                } else {
+                    format!("Terminal [SSH {}]: {}", spec.display_destination(), remote)
+                };
+                (remote, pty, desc)
             } else {
-                return Ok(());
+                let command = if is_current {
+                    std::env::var("SHELL")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| "/bin/bash".to_string())
+                } else if !is_dir {
+                    let editor = self
+                        .config
+                        .editor_command
+                        .clone()
+                        .or_else(|| std::env::var("EDITOR").ok())
+                        .unwrap_or_else(|| "vim".to_string());
+                    format!("{} \"{}\"", editor, target_path.to_string_lossy())
+                } else {
+                    return Ok(());
+                };
+                let desc = if is_current {
+                    format!("Shell: {}", self.current_dir.display())
+                } else {
+                    format!("Terminal: {}", command)
+                };
+                (command.clone(), command, desc)
             };
-            let pty = spec.local_pty_command(&remote);
-            let desc = if is_current {
-                format!(
-                    "Shell [SSH {}]: {}",
-                    spec.display_destination(),
-                    self.current_dir.display()
-                )
-            } else {
-                format!("Terminal [SSH {}]: {}", spec.display_destination(), remote)
-            };
-            (remote, pty, desc)
-        } else {
-            let command = if is_current {
-                std::env::var("SHELL")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "/bin/bash".to_string())
-            } else if !is_dir {
-                let editor = self
-                    .config
-                    .editor_command
-                    .clone()
-                    .or_else(|| std::env::var("EDITOR").ok())
-                    .unwrap_or_else(|| "vim".to_string());
-                format!("{} \"{}\"", editor, target_path.to_string_lossy())
-            } else {
-                return Ok(());
-            };
-            let desc = if is_current {
-                format!("Shell: {}", self.current_dir.display())
-            } else {
-                format!("Terminal: {}", command)
-            };
-            (command.clone(), command, desc)
-        };
         let kind = TaskKind::Terminal {
             path: target_path.clone(),
             command: remote_command,
         };
         let cwd = self.current_dir.clone();
-        self.start_terminal_task(kind, description, target_path, pty_command, cwd, rows, cols, true)?;
+        self.start_terminal_task(
+            kind,
+            description,
+            target_path,
+            pty_command,
+            cwd,
+            rows,
+            cols,
+            true,
+        )?;
         Ok(())
     }
 
@@ -5270,19 +5581,38 @@ impl App {
         }
         if self.completions.is_empty() {
             let path = PathBuf::from(&self.input_value);
-            let (parent, partial) = if self.input_value.ends_with('/') { (path.clone(), "") } 
-                                   else { (path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf(), path.file_name().and_then(|n| n.to_str()).unwrap_or("")) };
+            let (parent, partial) = if self.input_value.ends_with('/') {
+                (path.clone(), "")
+            } else {
+                (
+                    path.parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .to_path_buf(),
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                )
+            };
             if let Ok(entries) = std::fs::read_dir(parent) {
-                let mut matches: Vec<String> = entries.filter_map(|e| e.ok()).filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with(partial) {
-                        let mut full = e.path().to_string_lossy().to_string();
-                        if e.path().is_dir() { full.push('/'); }
-                        Some(full)
-                    } else { None }
-                }).collect();
+                let mut matches: Vec<String> = entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with(partial) {
+                            let mut full = e.path().to_string_lossy().to_string();
+                            if e.path().is_dir() {
+                                full.push('/');
+                            }
+                            Some(full)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 matches.sort();
-                if !matches.is_empty() { self.completions = matches; self.completion_index = Some(0); self.input_value = self.completions[0].clone(); }
+                if !matches.is_empty() {
+                    self.completions = matches;
+                    self.completion_index = Some(0);
+                    self.input_value = self.completions[0].clone();
+                }
             }
         } else {
             let idx = (self.completion_index.unwrap_or(0) + 1) % self.completions.len();
@@ -5393,10 +5723,7 @@ impl App {
                 ));
             }
             if action.elevation == ElevationMode::Sudo && !caps.elevation {
-                return Some(format!(
-                    "Elevation is not supported on {}",
-                    kind.label()
-                ));
+                return Some(format!("Elevation is not supported on {}", kind.label()));
             }
             let count = self.selected_action_paths().len();
             match operation {
@@ -5412,10 +5739,7 @@ impl App {
             None
         } else {
             if !caps.shell || !matches!(kind, BackendKind::Local | BackendKind::Ssh) {
-                return Some(format!(
-                    "Shell action is not available on {}",
-                    kind.label()
-                ));
+                return Some(format!("Shell action is not available on {}", kind.label()));
             }
             if !action.backends_allowed(kind) {
                 return Some(format!(
@@ -5425,10 +5749,7 @@ impl App {
                 ));
             }
             if action.elevation == ElevationMode::Sudo && !caps.elevation {
-                return Some(format!(
-                    "Elevation is not supported on {}",
-                    kind.label()
-                ));
+                return Some(format!("Elevation is not supported on {}", kind.label()));
             }
             if self.selected_action_paths().is_empty() {
                 return Some("No selection".to_string());
@@ -5496,10 +5817,7 @@ impl App {
                 )
             }
         };
-        summary.push_str(&format!(
-            "\nBackend: {}",
-            self.backend.kind().label()
-        ));
+        summary.push_str(&format!("\nBackend: {}", self.backend.kind().label()));
         if elevated {
             summary.push_str("\nExecution: sudo (PTY)");
         }
@@ -5535,14 +5853,25 @@ impl App {
         &self,
         action: &ActionConfig,
         inputs: &[String],
-    ) -> Result<(BackendOperationKind, Vec<PathBuf>, Option<PathBuf>, FileOperationArgs)> {
+    ) -> Result<(
+        BackendOperationKind,
+        Vec<PathBuf>,
+        Option<PathBuf>,
+        FileOperationArgs,
+    )> {
         let operation = action
             .operation_kind()
             .map_err(|e| anyhow::anyhow!(e))?
             .ok_or_else(|| anyhow::anyhow!("Action is not a backend operation"))?;
         let sources = self.selected_action_paths();
-        let first = inputs.first().map(|s| s.trim().to_string()).unwrap_or_default();
-        let second = inputs.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+        let first = inputs
+            .first()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let second = inputs
+            .get(1)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         let mut args = FileOperationArgs {
             mode: None,
             owner: None,
@@ -5632,23 +5961,27 @@ impl App {
             .join(" ");
         let command = match operation {
             BackendOperationKind::Copy => {
-                let dest = destination.ok_or_else(|| anyhow::anyhow!("copy requires a destination"))?;
+                let dest =
+                    destination.ok_or_else(|| anyhow::anyhow!("copy requires a destination"))?;
                 let flags = if args.overwrite { "-a" } else { "-a -n" };
                 format!("cp {} -- {} {}", flags, quoted_sources, quote(dest))
             }
             BackendOperationKind::Move => {
-                let dest = destination.ok_or_else(|| anyhow::anyhow!("move requires a destination"))?;
+                let dest =
+                    destination.ok_or_else(|| anyhow::anyhow!("move requires a destination"))?;
                 format!("mv -- {} {}", quoted_sources, quote(dest))
             }
             BackendOperationKind::Rename => {
-                let dest = destination.ok_or_else(|| anyhow::anyhow!("rename requires a destination"))?;
+                let dest =
+                    destination.ok_or_else(|| anyhow::anyhow!("rename requires a destination"))?;
                 let src = sources
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("rename requires a source"))?;
                 format!("mv -- {} {}", quote(src), quote(dest))
             }
             BackendOperationKind::Mkdir => {
-                let dest = destination.ok_or_else(|| anyhow::anyhow!("mkdir requires a destination"))?;
+                let dest =
+                    destination.ok_or_else(|| anyhow::anyhow!("mkdir requires a destination"))?;
                 format!("mkdir -p -- {}", quote(dest))
             }
             BackendOperationKind::Delete => {
@@ -5656,7 +5989,9 @@ impl App {
                 format!("rm {} -- {}", flags, quoted_sources)
             }
             BackendOperationKind::Chmod => {
-                let mode = args.mode.ok_or_else(|| anyhow::anyhow!("chmod requires a mode"))?;
+                let mode = args
+                    .mode
+                    .ok_or_else(|| anyhow::anyhow!("chmod requires a mode"))?;
                 let recursive = if args.recursive { "-R " } else { "" };
                 format!("chmod {}{:04o} -- {}", recursive, mode, quoted_sources)
             }
@@ -5720,10 +6055,7 @@ impl App {
                     ),
                 )
             } else {
-                (
-                    effective.clone(),
-                    format!("Action [sudo]: {}", action.name),
-                )
+                (effective.clone(), format!("Action [sudo]: {}", action.name))
             };
             let kind = TaskKind::FileOperation {
                 operation,
@@ -5774,7 +6106,12 @@ impl App {
         }
     }
 
-    fn action_desc_with_flags(&self, _action: &ActionConfig, elevated: bool, interactive: bool) -> String {
+    fn action_desc_with_flags(
+        &self,
+        _action: &ActionConfig,
+        elevated: bool,
+        interactive: bool,
+    ) -> String {
         let mut flags = Vec::new();
         if elevated {
             flags.push("sudo");
@@ -5799,12 +6136,23 @@ impl App {
             return self.execute_backend_operation(action, args, elevated);
         }
         let selected = self.selected_action_paths();
-        let commands = ActionRunner::format_command(&action.command, &selected, args, action.bulk, &action.separator)?;
-        if commands.is_empty() { return Ok(()); }
+        let commands = ActionRunner::format_command(
+            &action.command,
+            &selected,
+            args,
+            action.bulk,
+            &action.separator,
+        )?;
+        if commands.is_empty() {
+            return Ok(());
+        }
 
         let needs_pty = commands.len() == 1 || action.interactive || elevated;
         if needs_pty {
-            let target = self.current_dir.join(format!("__action_{}", chrono::Local::now().timestamp_micros()));
+            let target = self.current_dir.join(format!(
+                "__action_{}",
+                chrono::Local::now().timestamp_micros()
+            ));
             let cwd = self.current_dir.clone();
             let (rows, cols) = self.terminal_dimensions();
             let interactive_pty = commands.len() > 1 || action.interactive;
@@ -5830,17 +6178,23 @@ impl App {
             } else {
                 raw_command
             };
-            let (remote_command, pty_command, description) = if let Some(spec) = self.ssh_connection.clone() {
-                let remote = ssh::remote_command_in_dir(&cwd, &effective_command);
-                let pty = spec.local_pty_command(&remote);
-                let flags = self.action_desc_with_flags(action, elevated, interactive_pty);
-                let desc = format!("Action{} [SSH {}]: {}", flags, spec.display_destination(), action.name);
-                (remote, pty, desc)
-            } else {
-                let flags = self.action_desc_with_flags(action, elevated, interactive_pty);
-                let desc = format!("Action{}: {}", flags, action.name);
-                (effective_command.clone(), effective_command.clone(), desc)
-            };
+            let (remote_command, pty_command, description) =
+                if let Some(spec) = self.ssh_connection.clone() {
+                    let remote = ssh::remote_command_in_dir(&cwd, &effective_command);
+                    let pty = spec.local_pty_command(&remote);
+                    let flags = self.action_desc_with_flags(action, elevated, interactive_pty);
+                    let desc = format!(
+                        "Action{} [SSH {}]: {}",
+                        flags,
+                        spec.display_destination(),
+                        action.name
+                    );
+                    (remote, pty, desc)
+                } else {
+                    let flags = self.action_desc_with_flags(action, elevated, interactive_pty);
+                    let desc = format!("Action{}: {}", flags, action.name);
+                    (effective_command.clone(), effective_command.clone(), desc)
+                };
             let kind = TaskKind::Action {
                 path: target.clone(),
                 name: action.name.clone(),
@@ -5861,7 +6215,10 @@ impl App {
             let description = format!("Bulk Action: {} ({} cmds)", action.name, count);
             let cwd = self.current_dir.clone();
             if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
-                self.notify(NotificationLevel::Error, format!("Task already running (id {})", existing));
+                self.notify(
+                    NotificationLevel::Error,
+                    format!("Task already running (id {})", existing),
+                );
                 return Ok(());
             }
             let (id, _) = self.task_manager.add_task(kind, description, cwd);
@@ -6144,7 +6501,10 @@ impl App {
                     data: None,
                 }
             };
-            self.apply_task_event(TaskEvent { task_id: id, update });
+            self.apply_task_event(TaskEvent {
+                task_id: id,
+                update,
+            });
             if was_active {
                 let _ = self.refresh().await;
             }
@@ -6189,5 +6549,4 @@ impl App {
         }
         changed
     }
-
 }

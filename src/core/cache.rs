@@ -51,7 +51,10 @@ impl Cache {
     }
 
     pub fn new_with_limits(db_path: &Path, limits: CacheLimits) -> Result<Self> {
-        if let Some(parent) = db_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
@@ -167,13 +170,7 @@ impl Cache {
         }
     }
 
-    pub fn update_hash(
-        &self,
-        path: &Path,
-        size: u64,
-        modified: Option<DateTime<Utc>>,
-        hash: &str,
-    ) {
+    pub fn update_hash(&self, path: &Path, size: u64, modified: Option<DateTime<Utc>>, hash: &str) {
         self.update_hash_scoped("", path, size, modified, hash);
     }
 
@@ -410,7 +407,11 @@ mod tests {
         )?;
         let now = Utc::now().timestamp();
         let modified = Utc::now();
-        for (name, last_used) in [("expired", now - 20 * 86_400), ("old", now - 300), ("new", now - 100)] {
+        for (name, last_used) in [
+            ("expired", now - 20 * 86_400),
+            ("old", now - 300),
+            ("new", now - 100),
+        ] {
             let path = dir.path().join(name);
             cache.update_hash(&path, 1, Some(modified), name);
             let key = Cache::cache_key("", &path);
@@ -433,22 +434,33 @@ mod tests {
         )?;
         assert_eq!(stats.expired, 0);
         assert_eq!(stats.evicted, 1);
-        assert!(cache.get_hash(&dir.path().join("expired"), 1, Some(modified)).is_none());
-        assert!(cache.get_hash(&dir.path().join("old"), 1, Some(modified)).is_some());
-        assert!(cache.get_hash(&dir.path().join("new"), 1, Some(modified)).is_some());
+        assert!(cache
+            .get_hash(&dir.path().join("expired"), 1, Some(modified))
+            .is_none());
+        assert!(cache
+            .get_hash(&dir.path().join("old"), 1, Some(modified))
+            .is_some());
+        assert!(cache
+            .get_hash(&dir.path().join("new"), 1, Some(modified))
+            .is_some());
 
         // Expiry removes entries older than max_age_days.
         {
             let conn = cache.conn.as_ref().unwrap().lock().unwrap();
             conn.execute(
                 "UPDATE file_metadata SET last_used = ?1 WHERE path = ?2",
-                params![now - 20 * 86_400, Cache::cache_key("", &dir.path().join("old"))],
+                params![
+                    now - 20 * 86_400,
+                    Cache::cache_key("", &dir.path().join("old"))
+                ],
             )?;
         }
         let stats = cache.prune_at(now, false)?;
         assert_eq!(stats.expired, 1);
         assert_eq!(stats.evicted, 0);
-        assert!(cache.get_hash(&dir.path().join("old"), 1, Some(modified)).is_none());
+        assert!(cache
+            .get_hash(&dir.path().join("old"), 1, Some(modified))
+            .is_none());
         Ok(())
     }
 
@@ -467,7 +479,10 @@ mod tests {
                 params![key],
             )?;
         }
-        assert_eq!(cache.get_hash(&path, 1, Some(modified)).as_deref(), Some("abc"));
+        assert_eq!(
+            cache.get_hash(&path, 1, Some(modified)).as_deref(),
+            Some("abc")
+        );
         let conn = cache.conn.as_ref().unwrap().lock().unwrap();
         let last_used: i64 = conn.query_row(
             "SELECT last_used FROM file_metadata WHERE path = ?1",

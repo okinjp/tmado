@@ -1,3 +1,5 @@
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -5,8 +7,6 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use anyhow::Result;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -15,8 +15,7 @@ use crate::tui::components::{Component, Message};
 use crate::tui::task_display::{compact_progress, compact_task_title};
 use crate::tui::tasks::TaskStatus;
 use crate::tui::ui::{
-    list_row_at, rect_contains, truncate_end_width, wrapped_line_count,
-    LIST_WHEEL_STEP,
+    list_row_at, rect_contains, truncate_end_width, wrapped_line_count, LIST_WHEEL_STEP,
 };
 
 pub struct TaskComponent {
@@ -49,19 +48,31 @@ impl TaskComponent {
         if app.config.reverse_scroll {
             delta = -delta;
         }
-        let next = (app.task_details_scroll as i32 + delta)
-            .clamp(0, self.last_max_scroll as i32) as u16;
+        let next =
+            (app.task_details_scroll as i32 + delta).clamp(0, self.last_max_scroll as i32) as u16;
         app.task_details_scroll = next;
     }
 
-    async fn handle_list_key(&mut self, key: &crossterm::event::KeyEvent, app: &mut App) -> Result<Message> {
+    async fn handle_list_key(
+        &mut self,
+        key: &crossterm::event::KeyEvent,
+        app: &mut App,
+    ) -> Result<Message> {
         match key.code {
             KeyCode::Up => {
-                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) { -10 } else { -1 };
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -10
+                } else {
+                    -1
+                };
                 app.move_selection(delta);
             }
             KeyCode::Down => {
-                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) { 10 } else { 1 };
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    10
+                } else {
+                    1
+                };
                 app.move_selection(delta);
             }
             KeyCode::PageUp => {
@@ -188,8 +199,7 @@ impl Component for TaskComponent {
                             format!(" {}", progress)
                         }
                     };
-                    let desc_budget = available
-                        .saturating_sub(prefix.width() + suffix.width() + 1);
+                    let desc_budget = available.saturating_sub(prefix.width() + suffix.width() + 1);
                     let desc = truncate_end_width(&compact_task_title(task), desc_budget);
                     let status_style = Style::default()
                         .fg(Self::status_color(&task.status))
@@ -221,8 +231,8 @@ impl Component for TaskComponent {
             });
         let inner = detail_block.inner(main_chunks[1]);
         let text = app.task_details_text();
-        let max_scroll = wrapped_line_count(&text, inner.width)
-            .saturating_sub(inner.height as usize) as u16;
+        let max_scroll =
+            wrapped_line_count(&text, inner.width).saturating_sub(inner.height as usize) as u16;
         self.last_max_scroll = max_scroll;
         self.last_page = inner.height.saturating_sub(1).max(1);
         app.task_details_scroll = app.task_details_scroll.min(max_scroll);
@@ -254,13 +264,9 @@ impl Component for TaskComponent {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if rect_contains(list_rect, x, y) {
-                            if let Some(row) = list_row_at(
-                                list_rect,
-                                app.list_state.offset(),
-                                total,
-                                false,
-                                y,
-                            ) {
+                            if let Some(row) =
+                                list_row_at(list_rect, app.list_state.offset(), total, false, y)
+                            {
                                 app.focus = Focus::Explorer;
                                 app.select_task_row(row);
                                 let now = Instant::now();
@@ -289,7 +295,11 @@ impl Component for TaskComponent {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                         if rect_contains(list_rect, x, y) {
-                            let delta = if up { -LIST_WHEEL_STEP } else { LIST_WHEEL_STEP };
+                            let delta = if up {
+                                -LIST_WHEEL_STEP
+                            } else {
+                                LIST_WHEEL_STEP
+                            };
                             app.move_list_selection(delta);
                         } else if rect_contains(detail_rect, x, y) {
                             self.scroll_details(app, if up { -3 } else { 3 });

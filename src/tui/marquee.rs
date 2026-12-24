@@ -170,9 +170,7 @@ impl MarqueeState {
                     changed = true;
                     if cycles > 0 {
                         self.completed_cycles = self.completed_cycles.saturating_add(cycles as u32);
-                        if self.max_cycles > 0
-                            && self.completed_cycles >= self.max_cycles
-                        {
+                        if self.max_cycles > 0 && self.completed_cycles >= self.max_cycles {
                             self.offset = 0;
                             self.phase = MarqueePhase::Stopped;
                             break;
@@ -203,26 +201,23 @@ impl MarqueeState {
         }
         let duration = match self.phase {
             MarqueePhase::StartDelay => Duration::from_millis(config.start_delay_ms),
-            MarqueePhase::Scrolling => {
-                Duration::from_millis(config.step_interval_ms.max(1))
-            }
+            MarqueePhase::Scrolling => Duration::from_millis(config.step_interval_ms.max(1)),
             MarqueePhase::EndPause => Duration::from_millis(config.end_pause_ms),
             MarqueePhase::Stopped => return None,
         };
         let elapsed = now.saturating_duration_since(self.phase_started);
-        Some(duration.saturating_sub(elapsed).max(Duration::from_millis(1)))
+        Some(
+            duration
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1)),
+        )
     }
 
     pub fn visible(&self, text: &str) -> String {
         if self.text_width <= self.viewport_width {
             return text.to_string();
         }
-        visible_marquee_slice(
-            text,
-            self.viewport_width,
-            self.offset,
-            self.gap_columns,
-        )
+        visible_marquee_slice(text, self.viewport_width, self.offset, self.gap_columns)
     }
 }
 
@@ -350,16 +345,10 @@ mod tests {
         assert_eq!(state.completed_cycles(), 1);
         // End pause completes and the second cycle runs to the end.
         let cycle_end = start + Duration::from_millis(200 * 14);
-        assert!(state.advance(
-            cycle_end + Duration::from_millis(1500),
-            &cfg
-        ));
+        assert!(state.advance(cycle_end + Duration::from_millis(1500), &cfg));
         assert_eq!(state.phase(), MarqueePhase::Scrolling);
         let second_start = cycle_end + Duration::from_millis(1500);
-        assert!(state.advance(
-            second_start + Duration::from_millis(200 * 14),
-            &cfg
-        ));
+        assert!(state.advance(second_start + Duration::from_millis(200 * 14), &cfg));
         assert_eq!(state.phase(), MarqueePhase::Stopped);
         assert_eq!(state.offset(), 0);
         assert_eq!(state.completed_cycles(), 2);

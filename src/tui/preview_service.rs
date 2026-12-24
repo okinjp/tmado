@@ -77,7 +77,9 @@ impl PreviewImage {
             // debug builds; pre-decimate cheaply, then box-average a small buffer.
             let pre_w = target_w.saturating_mul(2).min(base_w);
             let pre_h = target_h.saturating_mul(2).min(base_h);
-            let pre = self.base.resize_exact(pre_w, pre_h, image::imageops::FilterType::Nearest);
+            let pre = self
+                .base
+                .resize_exact(pre_w, pre_h, image::imageops::FilterType::Nearest);
             Arc::new(pre.thumbnail_exact(target_w, target_h))
         } else {
             Arc::new(self.base.thumbnail_exact(target_w, target_h))
@@ -108,7 +110,12 @@ impl ImageCacheKey {
         Self::new_scoped(String::new(), path, size, modified)
     }
 
-    pub fn new_scoped(scope: String, path: PathBuf, size: u64, modified: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+    pub fn new_scoped(
+        scope: String,
+        path: PathBuf,
+        size: u64,
+        modified: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
         let modified_ns = modified
             .and_then(|m| m.timestamp_nanos_opt())
             .unwrap_or_else(|| {
@@ -116,7 +123,12 @@ impl ImageCacheKey {
                     .map(|m| m.timestamp_millis().saturating_mul(1_000_000))
                     .unwrap_or(0)
             });
-        Self { scope, path, size, modified_ns }
+        Self {
+            scope,
+            path,
+            size,
+            modified_ns,
+        }
     }
 }
 
@@ -220,11 +232,7 @@ impl ImageCache {
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.push_back(CacheEntry {
-            key,
-            image,
-            bytes,
-        });
+        self.entries.push_back(CacheEntry { key, image, bytes });
     }
 
     fn invalidate_path(&mut self, path: &Path) {
@@ -330,7 +338,9 @@ impl PreviewService {
     /// Start a new selection: stale active/prefetch work is dropped and later
     /// results from older request ids are discarded.
     pub fn begin_selection(&self, request_id: u64) {
-        self.inner.latest_active_id.store(request_id, Ordering::SeqCst);
+        self.inner
+            .latest_active_id
+            .store(request_id, Ordering::SeqCst);
         let mut decode = self.inner.decode_state.lock().unwrap();
         decode.active = None;
         decode.prefetch.clear();
@@ -453,10 +463,7 @@ async fn run_decode_worker(inner: Arc<Inner>) {
             let notified = inner.decode_notify.notified();
             let next = {
                 let mut state = inner.decode_state.lock().unwrap();
-                state
-                    .active
-                    .take()
-                    .or_else(|| state.prefetch.pop_front())
+                state.active.take().or_else(|| state.prefetch.pop_front())
             };
             if let Some(req) = next {
                 break req;
@@ -540,8 +547,7 @@ async fn run_encode_worker(inner: Arc<Inner>) {
                 }
                 continue;
             }
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
                     if let Some(req) = inner.encode_state.lock().unwrap().pending.take() {
@@ -578,7 +584,10 @@ async fn run_encode_worker(inner: Arc<Inner>) {
         let result = result.map(Arc::new);
         let _ = inner
             .tx
-            .send(TuiEvent::Backend(BackendEvent::PreviewEncoded { key, result }))
+            .send(TuiEvent::Backend(BackendEvent::PreviewEncoded {
+                key,
+                result,
+            }))
             .await;
     }
 }
@@ -831,12 +840,7 @@ fn fit_area_proportionally(width: u32, height: u32, nwidth: u32, nheight: u32) -
     (nw as u32, nh as u32)
 }
 
-fn protocol_cell_area(
-    crop_w: u32,
-    crop_h: u32,
-    area: Rect,
-    font: (u16, u16),
-) -> Rect {
+fn protocol_cell_area(crop_w: u32, crop_h: u32, area: Rect, font: (u16, u16)) -> Rect {
     let max_w = area.width as u32 * font.0 as u32;
     let max_h = area.height as u32 * font.1 as u32;
     let (pw, ph) = fit_area_proportionally(crop_w, crop_h, max_w, max_h);
@@ -864,7 +868,9 @@ pub(crate) fn highlight_content(
     let mut highlighter = HighlightLines::new(syntax, theme);
     let mut lines = Vec::new();
     for line in LinesWithEndings::from(content) {
-        let ranges = highlighter.highlight_line(line, syntax_set).unwrap_or_default();
+        let ranges = highlighter
+            .highlight_line(line, syntax_set)
+            .unwrap_or_default();
         let mut spans = Vec::new();
         for (style, text) in ranges {
             let text = text.trim_end_matches(['\r', '\n']);
@@ -902,7 +908,10 @@ fn default_syntax_sets() -> &'static (SyntaxSet, ThemeSet) {
     })
 }
 
-pub fn highlight_with_default_sets(path: &Path, content: &str) -> Vec<ratatui::text::Line<'static>> {
+pub fn highlight_with_default_sets(
+    path: &Path,
+    content: &str,
+) -> Vec<ratatui::text::Line<'static>> {
     let (syntax_set, theme_set) = default_syntax_sets();
     highlight_content(syntax_set, theme_set, path, content)
 }

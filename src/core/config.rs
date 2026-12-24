@@ -1,6 +1,6 @@
+use super::{BackendKind, BackendOperationKind, PreviewPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use super::{BackendKind, BackendOperationKind, PreviewPolicy};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 pub enum ImageScaleMode {
@@ -84,8 +84,12 @@ impl Default for CacheConfig {
     }
 }
 
-fn default_cache_max_entries() -> usize { 100_000 }
-fn default_cache_max_age_days() -> u64 { 90 }
+fn default_cache_max_entries() -> usize {
+    100_000
+}
+fn default_cache_max_age_days() -> u64 {
+    90
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PreviewConfig {
@@ -167,12 +171,24 @@ impl Default for UiConfig {
     }
 }
 
-fn default_marquee_enabled() -> bool { true }
-fn default_marquee_start_delay_ms() -> u64 { 1500 }
-fn default_marquee_step_interval_ms() -> u64 { 200 }
-fn default_marquee_end_pause_ms() -> u64 { 1500 }
-fn default_marquee_gap_columns() -> usize { 4 }
-fn default_marquee_max_cycles() -> u32 { 2 }
+fn default_marquee_enabled() -> bool {
+    true
+}
+fn default_marquee_start_delay_ms() -> u64 {
+    1500
+}
+fn default_marquee_step_interval_ms() -> u64 {
+    200
+}
+fn default_marquee_end_pause_ms() -> u64 {
+    1500
+}
+fn default_marquee_gap_columns() -> usize {
+    4
+}
+fn default_marquee_max_cycles() -> u32 {
+    2
+}
 
 impl Default for PreviewConfig {
     fn default() -> Self {
@@ -279,11 +295,15 @@ pub struct LocalConfig {
 
 impl Default for LocalConfig {
     fn default() -> Self {
-        Self { default_path: default_local_path() }
+        Self {
+            default_path: default_local_path(),
+        }
     }
 }
 
-fn default_local_path() -> PathBuf { PathBuf::from(".") }
+fn default_local_path() -> PathBuf {
+    PathBuf::from(".")
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -326,8 +346,12 @@ impl Default for OneDriveConfig {
     }
 }
 
-fn default_onedrive_client_id() -> String { String::new() }
-fn default_onedrive_tenant_id() -> String { "common".to_string() }
+fn default_onedrive_client_id() -> String {
+    String::new()
+}
+fn default_onedrive_tenant_id() -> String {
+    "common".to_string()
+}
 
 impl OneDriveConfig {
     /// Returns a configured Azure AD application (client) ID, rejecting empty
@@ -402,15 +426,33 @@ impl Default for SshConfig {
     }
 }
 
-fn default_ssh_path() -> String { ".".to_string() }
-fn default_ssh_connect_timeout_ms() -> u64 { 10_000 }
-fn default_ssh_keepalive_interval_sec() -> u64 { 15 }
-fn default_ssh_keepalive_count_max() -> u32 { 3 }
-fn default_ssh_pool_size() -> usize { 2 }
-fn default_ssh_max_preview_download_bytes() -> u64 { 32 * 1024 * 1024 }
-fn default_ssh_search_max_file_bytes() -> u64 { 1024 * 1024 }
-fn default_ssh_watch_mode() -> String { "off".to_string() }
-fn default_ssh_watch_interval_ms() -> u64 { 1000 }
+fn default_ssh_path() -> String {
+    ".".to_string()
+}
+fn default_ssh_connect_timeout_ms() -> u64 {
+    10_000
+}
+fn default_ssh_keepalive_interval_sec() -> u64 {
+    15
+}
+fn default_ssh_keepalive_count_max() -> u32 {
+    3
+}
+fn default_ssh_pool_size() -> usize {
+    2
+}
+fn default_ssh_max_preview_download_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+fn default_ssh_search_max_file_bytes() -> u64 {
+    1024 * 1024
+}
+fn default_ssh_watch_mode() -> String {
+    "off".to_string()
+}
+fn default_ssh_watch_interval_ms() -> u64 {
+    1000
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ElevationMode {
@@ -435,10 +477,7 @@ impl ElevationMode {
             "optional" => ElevationMode::Optional,
             "none" | "" => ElevationMode::None,
             other => {
-                log::warn!(
-                    "Unknown action elevation '{}'; using none",
-                    other
-                );
+                log::warn!("Unknown action elevation '{}'; using none", other);
                 ElevationMode::None
             }
         }
@@ -502,7 +541,12 @@ impl ActionConfig {
     }
 
     pub fn operation_kind(&self) -> std::result::Result<Option<BackendOperationKind>, String> {
-        let Some(raw) = self.operation.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(raw) = self
+            .operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(None);
         };
         BackendOperationKind::parse(raw)
@@ -554,7 +598,9 @@ impl ActionConfig {
             None
         } else if self.command.trim().is_empty() {
             Some("Shell action has an empty command".to_string())
-        } else if let Err(error) = crate::core::ActionRunner::validate_template(&self.command, self.bulk) {
+        } else if let Err(error) =
+            crate::core::ActionRunner::validate_template(&self.command, self.bulk)
+        {
             Some(error.to_string())
         } else {
             None
@@ -562,41 +608,109 @@ impl ActionConfig {
     }
 }
 
-fn default_action_confirm() -> bool { false }
-fn default_bulk_support() -> bool { true }
-fn default_separator() -> String { " ".to_string() }
+fn default_action_confirm() -> bool {
+    false
+}
+fn default_bulk_support() -> bool {
+    true
+}
+fn default_separator() -> String {
+    " ".to_string()
+}
 
-fn default_confirm_quit() -> bool { true }
-fn default_reverse_scroll() -> bool { false }
-fn default_preview_max_size() -> u64 { 1_048_576 } // 1MB
-fn default_preview_protocol() -> String { "auto".to_string() }
-fn default_preview_delay_ms() -> u64 { 100 }
-fn default_loading_animation() -> bool { true }
-fn default_loading_animation_ms() -> u64 { 120 }
-fn default_prefetch_neighbors() -> usize { 1 }
-fn default_prefetch_idle_delay_ms() -> u64 { 100 }
-fn default_max_pixels() -> u64 { 67_108_864 } // 64MP (covers 48MP photos/8K)
-fn default_max_dimension() -> u32 { 4096 }
-fn default_cache_bytes() -> u64 { 64 * 1024 * 1024 }
-fn default_encode_cache_entries() -> usize { 4 }
-fn default_encode_delay_ms() -> u64 { 20 }
-fn default_double_click_to_edit() -> bool { true }
-fn default_refresh_alt_key() -> String { "F5".to_string() }
-fn default_remote_delay_ms() -> u64 { 350 }
-fn default_remote_prefetch_neighbors() -> usize { 0 }
-fn default_remote_max_pixels() -> u64 { 16_777_216 } // 16MP
-fn default_remote_max_dimension() -> u32 { 2560 }
-fn default_remote_cache_bytes() -> u64 { 32 * 1024 * 1024 }
-fn default_remote_encode_cache_entries() -> usize { 2 }
-fn default_theme_color() -> String { "Yellow".to_string() }
-fn default_show_hidden() -> bool { false }
-fn default_show_dotdot() -> bool { true }
-fn default_show_current() -> bool { true }
-fn default_duplicate_preview() -> bool { true }
-fn default_max_concurrent() -> usize { 2 }
-fn default_max_terminals() -> usize { 4 }
-fn default_history_limit() -> usize { 100 }
-fn default_deduplicate() -> bool { true }
+fn default_confirm_quit() -> bool {
+    true
+}
+fn default_reverse_scroll() -> bool {
+    false
+}
+fn default_preview_max_size() -> u64 {
+    1_048_576
+} // 1MB
+fn default_preview_protocol() -> String {
+    "auto".to_string()
+}
+fn default_preview_delay_ms() -> u64 {
+    100
+}
+fn default_loading_animation() -> bool {
+    true
+}
+fn default_loading_animation_ms() -> u64 {
+    120
+}
+fn default_prefetch_neighbors() -> usize {
+    1
+}
+fn default_prefetch_idle_delay_ms() -> u64 {
+    100
+}
+fn default_max_pixels() -> u64 {
+    67_108_864
+} // 64MP (covers 48MP photos/8K)
+fn default_max_dimension() -> u32 {
+    4096
+}
+fn default_cache_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+fn default_encode_cache_entries() -> usize {
+    4
+}
+fn default_encode_delay_ms() -> u64 {
+    20
+}
+fn default_double_click_to_edit() -> bool {
+    true
+}
+fn default_refresh_alt_key() -> String {
+    "F5".to_string()
+}
+fn default_remote_delay_ms() -> u64 {
+    350
+}
+fn default_remote_prefetch_neighbors() -> usize {
+    0
+}
+fn default_remote_max_pixels() -> u64 {
+    16_777_216
+} // 16MP
+fn default_remote_max_dimension() -> u32 {
+    2560
+}
+fn default_remote_cache_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+fn default_remote_encode_cache_entries() -> usize {
+    2
+}
+fn default_theme_color() -> String {
+    "Yellow".to_string()
+}
+fn default_show_hidden() -> bool {
+    false
+}
+fn default_show_dotdot() -> bool {
+    true
+}
+fn default_show_current() -> bool {
+    true
+}
+fn default_duplicate_preview() -> bool {
+    true
+}
+fn default_max_concurrent() -> usize {
+    2
+}
+fn default_max_terminals() -> usize {
+    4
+}
+fn default_history_limit() -> usize {
+    100
+}
+fn default_deduplicate() -> bool {
+    true
+}
 
 fn default_actions() -> Vec<ActionConfig> {
     let shell = |name: &str, command: &str| ActionConfig {
@@ -613,20 +727,23 @@ fn default_actions() -> Vec<ActionConfig> {
         recursive: false,
         backends: vec!["local".to_string(), "ssh".to_string()],
     };
-    let operation = |name: &str, operation: &str, shortcut: Option<char>, overwrite: bool, recursive: bool| ActionConfig {
-        name: name.to_string(),
-        command: String::new(),
-        shortcut,
-        confirm: true,
-        bulk: false,
-        separator: " ".to_string(),
-        elevation: ElevationMode::None,
-        interactive: false,
-        operation: Some(operation.to_string()),
-        overwrite,
-        recursive,
-        backends: Vec::new(),
-    };
+    let operation =
+        |name: &str, operation: &str, shortcut: Option<char>, overwrite: bool, recursive: bool| {
+            ActionConfig {
+                name: name.to_string(),
+                command: String::new(),
+                shortcut,
+                confirm: true,
+                bulk: false,
+                separator: " ".to_string(),
+                elevation: ElevationMode::None,
+                interactive: false,
+                operation: Some(operation.to_string()),
+                overwrite,
+                recursive,
+                backends: Vec::new(),
+            }
+        };
     let mut actions = vec![
         operation("Copy", "copy", Some('c'), false, true),
         operation("Move", "move", Some('m'), false, true),
@@ -748,10 +865,7 @@ impl Config {
         }
 
         // Project-local configuration overrides the user-wide configuration.
-        let candidates = [
-            Some(PathBuf::from("tmado.toml")),
-            user_path,
-        ];
+        let candidates = [Some(PathBuf::from("tmado.toml")), user_path];
         for candidate in candidates.into_iter().flatten() {
             if candidate.as_os_str().is_empty() {
                 continue;
@@ -771,7 +885,9 @@ impl Config {
         };
         match toml::from_str::<Config>(&content) {
             Ok(mut config) => {
-                config.actions.extend(std::mem::take(&mut config.extra_actions));
+                config
+                    .actions
+                    .extend(std::mem::take(&mut config.extra_actions));
                 Some(config)
             }
             Err(error) => {
@@ -896,7 +1012,10 @@ mod tests {
         let path = Config::user_config_path_from(Some("/tmp/xdg"), Some("/home/user"));
         assert_eq!(path, Some(PathBuf::from("/tmp/xdg/tmado/config.toml")));
         let path = Config::user_config_path_from(None, Some("/home/user"));
-        assert_eq!(path, Some(PathBuf::from("/home/user/.config/tmado/config.toml")));
+        assert_eq!(
+            path,
+            Some(PathBuf::from("/home/user/.config/tmado/config.toml"))
+        );
         assert_eq!(Config::user_config_path_from(Some(""), Some("")), None);
     }
 
@@ -981,7 +1100,10 @@ mod tests {
     #[test]
     fn test_onedrive_auth_config_defaults_and_override() {
         let config = Config::default();
-        assert_eq!(config.storage.onedrive.auth_method, OneDriveAuthMethod::DeviceFlow);
+        assert_eq!(
+            config.storage.onedrive.auth_method,
+            OneDriveAuthMethod::DeviceFlow
+        );
         assert_eq!(config.storage.onedrive.auth_method.as_str(), "device_flow");
         assert!(config.storage.onedrive.redirect_uri.is_none());
         assert_eq!(config.storage.onedrive.configured_redirect_uri(), None);
@@ -996,7 +1118,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(parsed.storage.onedrive.auth_method, OneDriveAuthMethod::DeviceFlow);
+        assert_eq!(
+            parsed.storage.onedrive.auth_method,
+            OneDriveAuthMethod::DeviceFlow
+        );
         assert_eq!(
             parsed.storage.onedrive.configured_redirect_uri(),
             Some("http://localhost:8080")
@@ -1009,7 +1134,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(alias.storage.onedrive.auth_method, OneDriveAuthMethod::DeviceFlow);
+        assert_eq!(
+            alias.storage.onedrive.auth_method,
+            OneDriveAuthMethod::DeviceFlow
+        );
 
         let empty_redirect: Config = toml::from_str(
             r#"
@@ -1018,7 +1146,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(empty_redirect.storage.onedrive.configured_redirect_uri(), None);
+        assert_eq!(
+            empty_redirect.storage.onedrive.configured_redirect_uri(),
+            None
+        );
 
         assert!(toml::from_str::<Config>(
             r#"
@@ -1040,7 +1171,11 @@ mod tests {
             "your-microsoft-client-id",
         ] {
             config.client_id = placeholder.to_string();
-            assert_eq!(config.configured_client_id(), None, "placeholder: {placeholder}");
+            assert_eq!(
+                config.configured_client_id(),
+                None,
+                "placeholder: {placeholder}"
+            );
         }
         config.client_id = " 12345678-1234-1234-1234-123456789abc ".to_string();
         assert_eq!(
@@ -1170,14 +1305,24 @@ mod tests {
             assert!(action.is_backend_operation());
             assert!(action.operation_kind().unwrap().is_some());
         }
-        let archive = actions.iter().find(|a| a.name == "Archive (tar.gz)").unwrap();
+        let archive = actions
+            .iter()
+            .find(|a| a.name == "Archive (tar.gz)")
+            .unwrap();
         assert!(!archive.is_backend_operation());
         assert_eq!(archive.command, "tar -czf {0}.tar.gz -- {0}");
         assert_eq!(archive.backends, vec!["local", "ssh"]);
         assert!(archive.confirm);
         let symlink = actions.iter().find(|a| a.name == "Create symlink").unwrap();
         assert_eq!(symlink.command, "ln -s {0} {1:link path}");
-        assert_eq!(symlink.placeholders().iter().map(|p| p.0).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            symlink
+                .placeholders()
+                .iter()
+                .map(|p| p.0)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]
@@ -1197,7 +1342,10 @@ mod tests {
         assert_eq!(parsed.actions.len(), 1);
         let action = &parsed.actions[0];
         assert!(action.is_backend_operation());
-        assert_eq!(action.operation_kind().unwrap(), Some(BackendOperationKind::Copy));
+        assert_eq!(
+            action.operation_kind().unwrap(),
+            Some(BackendOperationKind::Copy)
+        );
         assert!(action.overwrite);
         assert!(!action.recursive);
         assert!(action.backends_allowed(BackendKind::Local));
@@ -1215,7 +1363,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(parsed.actions[0].validation_error().unwrap().contains("Unknown"));
+        assert!(parsed.actions[0]
+            .validation_error()
+            .unwrap()
+            .contains("Unknown"));
 
         let parsed: Config = toml::from_str(
             r#"
@@ -1275,14 +1426,29 @@ mod tests {
         std::fs::write(&target, "theme_color = \"Blue\"\n").unwrap();
         let second = ensure_user_config_sample_with(false, false, Some(&target), false).unwrap();
         assert_eq!(second, None);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theme_color = \"Blue\"\n");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "theme_color = \"Blue\"\n"
+        );
 
         // Explicit config, project config, opt-out, and missing path do nothing.
         let other = dir.path().join("other.toml");
-        assert_eq!(ensure_user_config_sample_with(true, false, Some(&other), false).unwrap(), None);
-        assert_eq!(ensure_user_config_sample_with(false, true, Some(&other), false).unwrap(), None);
-        assert_eq!(ensure_user_config_sample_with(false, false, Some(&other), true).unwrap(), None);
-        assert_eq!(ensure_user_config_sample_with(false, false, None, false).unwrap(), None);
+        assert_eq!(
+            ensure_user_config_sample_with(true, false, Some(&other), false).unwrap(),
+            None
+        );
+        assert_eq!(
+            ensure_user_config_sample_with(false, true, Some(&other), false).unwrap(),
+            None
+        );
+        assert_eq!(
+            ensure_user_config_sample_with(false, false, Some(&other), true).unwrap(),
+            None
+        );
+        assert_eq!(
+            ensure_user_config_sample_with(false, false, None, false).unwrap(),
+            None
+        );
         assert!(!other.exists());
     }
 
@@ -1314,5 +1480,4 @@ mod tests {
         assert_eq!(ElevationMode::parse("sudo"), ElevationMode::Sudo);
         assert_eq!(ElevationMode::parse("optional"), ElevationMode::Optional);
     }
-
 }

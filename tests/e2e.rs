@@ -192,7 +192,9 @@ fn e2e_startup_navigation_and_text_preview() -> Result<()> {
         s.contains("Files") && s.contains("a_first.txt") && s.contains("first preview content")
     })?;
     session.send(b"\x1b[B")?;
-    session.wait_for(Duration::from_secs(5), |s| s.contains("second preview content"))?;
+    session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("second preview content")
+    })?;
     session.send(b"q")?;
     session.wait_exit(Duration::from_secs(3))?;
     Ok(())
@@ -212,7 +214,11 @@ fn e2e_syntax_highlighting_emits_colors() -> Result<()> {
     let text = session.wait_for(Duration::from_secs(5), |s| {
         s.contains("fn main") && s.contains("hello")
     })?;
-    assert!(text.contains("Preview: a_code.rs"), "title missing: {}", text);
+    assert!(
+        text.contains("Preview: a_code.rs"),
+        "title missing: {}",
+        text
+    );
     session.wait_for_raw(Duration::from_secs(5), |raw| {
         raw.windows(5).any(|window| window == b"38;2;")
     })?;
@@ -255,9 +261,8 @@ fn e2e_image_preview_protocols_and_zoom_guide() -> Result<()> {
             }
             "iterm2" => {
                 session.wait_for_raw(Duration::from_secs(5), |raw| {
-                    raw.windows(19).any(|window| {
-                        window == b"\x1b]1337;File=inline="
-                    })
+                    raw.windows(19)
+                        .any(|window| window == b"\x1b]1337;File=inline=")
                 })?;
             }
             _ => {}
@@ -344,7 +349,10 @@ fn e2e_search_task_flow() -> Result<()> {
         }
         session.send(b"r")?;
         if start.elapsed() > Duration::from_secs(5) {
-            anyhow::bail!("timed out waiting for search result view. Screen:\n{}", session.screen_text());
+            anyhow::bail!(
+                "timed out waiting for search result view. Screen:\n{}",
+                session.screen_text()
+            );
         }
         thread::sleep(Duration::from_millis(50));
     }

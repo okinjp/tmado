@@ -1,21 +1,20 @@
-use ratatui::{
-    widgets::{Block, Borders, List, ListItem, Clear},
-    layout::Rect,
-    style::{Color, Style, Modifier},
-    text::{Line, Span},
-    Frame,
-};
-use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
-use anyhow::Result;
-use unicode_width::UnicodeWidthStr;
 use crate::core::config::ElevationMode;
 use crate::tui::app::{App, Focus, InputMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{
-    centered_rect_in, clamp_popup_rect, page_step, popup_bounds, popup_title_budget,
-    rect_contains, render_popup_close_button, render_scroll_indicator, truncate_end_width,
-    ScrollWindow,
+    centered_rect_in, clamp_popup_rect, page_step, popup_bounds, popup_title_budget, rect_contains,
+    render_popup_close_button, render_scroll_indicator, truncate_end_width, ScrollWindow,
 };
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
+use ratatui::{
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem},
+    Frame,
+};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
@@ -106,7 +105,10 @@ impl ActionMenuComponent {
                 .unwrap_or(false);
         let shell_openable = app.shell_open_available();
         let is_image = path.as_ref().map(|p| app.is_image_file(p)).unwrap_or(false);
-        let is_archive = path.as_ref().map(|p| app.is_archive_file(p)).unwrap_or(false);
+        let is_archive = path
+            .as_ref()
+            .map(|p| app.is_archive_file(p))
+            .unwrap_or(false);
         let image_guard = app.is_image_preview_active();
         let marked = path
             .as_ref()
@@ -134,7 +136,10 @@ impl ActionMenuComponent {
             if shell_openable {
                 None
             } else {
-                Some(format!("Shell is not available on {}", app.backend.kind().label()))
+                Some(format!(
+                    "Shell is not available on {}",
+                    app.backend.kind().label()
+                ))
             }
         } else if is_dir {
             Some("Directory cannot be edited".to_string())
@@ -153,7 +158,11 @@ impl ActionMenuComponent {
                 label: "Open".to_string(),
                 shortcut: Some("Enter".to_string()),
                 enabled: exists,
-                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                disabled_reason: if exists {
+                    None
+                } else {
+                    Some("No selection".to_string())
+                },
                 action: ContextMenuAction::Open,
             },
             ContextMenuItem {
@@ -169,7 +178,11 @@ impl ActionMenuComponent {
                 label: "Preview".to_string(),
                 shortcut: Some("Tab".to_string()),
                 enabled: exists,
-                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                disabled_reason: if exists {
+                    None
+                } else {
+                    Some("No selection".to_string())
+                },
                 action: ContextMenuAction::FocusPreview,
             },
             ContextMenuItem {
@@ -177,7 +190,11 @@ impl ActionMenuComponent {
                 label: "Info".to_string(),
                 shortcut: Some("i".to_string()),
                 enabled: exists,
-                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                disabled_reason: if exists {
+                    None
+                } else {
+                    Some("No selection".to_string())
+                },
                 action: ContextMenuAction::Info,
             },
             ContextMenuItem {
@@ -185,7 +202,11 @@ impl ActionMenuComponent {
                 label: if marked { "Unmark" } else { "Mark" }.to_string(),
                 shortcut: Some("Space".to_string()),
                 enabled: exists,
-                disabled_reason: if exists { None } else { Some("No selection".to_string()) },
+                disabled_reason: if exists {
+                    None
+                } else {
+                    Some("No selection".to_string())
+                },
                 action: ContextMenuAction::ToggleMark,
             },
             ContextMenuItem {
@@ -314,11 +335,9 @@ impl ActionMenuComponent {
             return Message::Error(reason);
         }
         let placeholders = action.placeholders();
-        let optional_elevation = action.elevation == ElevationMode::Optional
-            && app.backend.capabilities().elevation;
-        let needs_form = action.confirm
-            || !placeholders.is_empty()
-            || optional_elevation;
+        let optional_elevation =
+            action.elevation == ElevationMode::Optional && app.backend.capabilities().elevation;
+        let needs_form = action.confirm || !placeholders.is_empty() || optional_elevation;
         if !needs_form {
             if let Err(e) = app.execute_action_task(&action, &[]) {
                 return Message::Error(e.to_string());
@@ -444,15 +463,11 @@ impl Component for ActionMenuComponent {
         } else {
             max_label_width
         };
-        let width = (needed_content + 4)
-            .min(bounds.width as usize)
-            .max(1) as u16;
+        let width = (needed_content + 4).min(bounds.width as usize).max(1) as u16;
 
         let max_visible_rows = 12usize.min(bounds.height.saturating_sub(2).max(1) as usize);
         let desired_rows = self.last_rows.len().min(max_visible_rows).max(1);
-        let height = (desired_rows as u16 + 2)
-            .min(bounds.height.max(1))
-            .max(1);
+        let height = (desired_rows as u16 + 2).min(bounds.height.max(1)).max(1);
         let preferred = if let Some((x, y)) = app.menu_position {
             Rect::new(x, y, width, height)
         } else {
@@ -478,7 +493,10 @@ impl Component for ActionMenuComponent {
                 total: total_rows,
             }
         } else {
-            let mut offset = app.action_menu_state.offset().min(total_rows.saturating_sub(1));
+            let mut offset = app
+                .action_menu_state
+                .offset()
+                .min(total_rows.saturating_sub(1));
             if selected_row < offset {
                 offset = selected_row;
             } else if selected_row >= offset.saturating_add(visible) {
@@ -504,7 +522,9 @@ impl Component for ActionMenuComponent {
             .map(|row| match row {
                 MenuRow::Header(name) => ListItem::new(Line::from(vec![Span::styled(
                     format!("─ {} ", name),
-                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::DIM),
                 )])),
                 MenuRow::Item(idx) => {
                     let item = &self.items[*idx];
@@ -528,11 +548,16 @@ impl Component for ActionMenuComponent {
                                     Style::default().fg(Color::Gray),
                                 ),
                             ])
-                        } else if !shortcut.is_empty() && content_width > label.width() + shortcut.width() {
+                        } else if !shortcut.is_empty()
+                            && content_width > label.width() + shortcut.width()
+                        {
                             Line::from(vec![
                                 Span::styled(label.to_string(), style),
                                 Span::raw(" "),
-                                Span::styled(shortcut.to_string(), Style::default().fg(Color::Gray)),
+                                Span::styled(
+                                    shortcut.to_string(),
+                                    Style::default().fg(Color::Gray),
+                                ),
                             ])
                         } else {
                             Line::from(Span::styled(
@@ -563,11 +588,13 @@ impl Component for ActionMenuComponent {
         };
         f.render_widget(Clear, menu_area);
         let mut render_state = ratatui::widgets::ListState::default();
-        render_state.select(if window.visible > 0 && selected_row >= start && selected_row < end {
-            Some(selected_row - start)
-        } else {
-            None
-        });
+        render_state.select(
+            if window.visible > 0 && selected_row >= start && selected_row < end {
+                Some(selected_row - start)
+            } else {
+                None
+            },
+        );
         let title = truncate_end_width(&title, popup_title_budget(menu_area));
         f.render_stateful_widget(
             List::new(rows)
@@ -635,7 +662,9 @@ impl Component for ActionMenuComponent {
                                 let inner_y = area.y.saturating_add(1);
                                 if y >= inner_y {
                                     let row_idx = offset + y.saturating_sub(inner_y) as usize;
-                                    if let Some(MenuRow::Item(item_idx)) = self.last_rows.get(row_idx) {
+                                    if let Some(MenuRow::Item(item_idx)) =
+                                        self.last_rows.get(row_idx)
+                                    {
                                         let item = &self.items[*item_idx];
                                         if item.enabled {
                                             if let Some(selectable) = self

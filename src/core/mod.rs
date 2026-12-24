@@ -1,28 +1,28 @@
-pub mod local;
-pub mod cache;
-pub mod onedrive;
-pub mod rclone;
-pub mod ssh;
-pub mod config;
-pub mod terminal;
-pub mod duplicate;
-pub mod search;
 pub mod action;
 pub mod archive;
+pub mod cache;
+pub mod config;
+pub mod duplicate;
 pub mod file_info;
+pub mod local;
+pub mod onedrive;
 pub mod paths;
+pub mod rclone;
+pub mod search;
+pub mod ssh;
+pub mod terminal;
 
+use anyhow::Result;
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::sync::Arc;
-use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 // Re-exports for backward compatibility and ease of use
-pub use duplicate::DuplicateDetector;
-pub use search::SearchEngine;
 pub use action::ActionRunner;
+pub use duplicate::DuplicateDetector;
 pub use file_info::{FileInfo, FileKind};
+pub use search::SearchEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewPolicy {
@@ -131,11 +131,17 @@ pub struct OperationContext {
 
 impl OperationContext {
     pub fn new(cancel: CancellationToken) -> Self {
-        Self { cancel, progress: None }
+        Self {
+            cancel,
+            progress: None,
+        }
     }
 
     pub fn with_progress(cancel: CancellationToken, progress: ProgressCallback) -> Self {
-        Self { cancel, progress: Some(progress) }
+        Self {
+            cancel,
+            progress: Some(progress),
+        }
     }
 
     pub fn report(&self, current: u64, total: u64, message: impl Into<String>) {
@@ -193,7 +199,11 @@ pub enum TaskData {
 #[derive(Debug, Clone)]
 pub enum ProgressUpdate {
     Started(String),
-    Running { current: u64, total: u64, message: String },
+    Running {
+        current: u64,
+        total: u64,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -226,9 +236,7 @@ pub(crate) fn search_window_contains(tail: &[u8], chunk: &[u8], needle: &[u8]) -
         return true;
     }
     if tail.is_empty() {
-        return chunk
-            .windows(needle.len())
-            .any(|window| window == needle);
+        return chunk.windows(needle.len()).any(|window| window == needle);
     }
     let mut combined = Vec::with_capacity(tail.len().saturating_add(chunk.len()));
     combined.extend_from_slice(tail);
@@ -323,9 +331,7 @@ pub trait StorageBackend: Send + Sync {
             if cancel.is_cancelled() {
                 anyhow::bail!("Operation cancelled");
             }
-            let chunk = self
-                .read_range(path, offset, SEARCH_CHUNK_SIZE)
-                .await?;
+            let chunk = self.read_range(path, offset, SEARCH_CHUNK_SIZE).await?;
             if chunk.is_empty() {
                 return Ok(false);
             }
@@ -361,12 +367,7 @@ pub trait StorageBackend: Send + Sync {
         anyhow::bail!("create_dir is not supported by this backend")
     }
 
-    async fn rename_entry(
-        &self,
-        _from: &PathBuf,
-        _to: &PathBuf,
-        _overwrite: bool,
-    ) -> Result<()> {
+    async fn rename_entry(&self, _from: &PathBuf, _to: &PathBuf, _overwrite: bool) -> Result<()> {
         anyhow::bail!("rename is not supported by this backend")
     }
 
@@ -455,6 +456,9 @@ mod tests {
     fn test_backend_preview_policy() {
         use crate::core::rclone::RcloneBackend;
         assert_eq!(LocalBackend.preview_policy(), PreviewPolicy::Local);
-        assert_eq!(RcloneBackend::new("remote".to_string()).preview_policy(), PreviewPolicy::Remote);
+        assert_eq!(
+            RcloneBackend::new("remote".to_string()).preview_policy(),
+            PreviewPolicy::Remote
+        );
     }
 }

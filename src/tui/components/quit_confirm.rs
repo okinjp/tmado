@@ -1,14 +1,14 @@
-use ratatui::{
-    widgets::{Block, Borders, Paragraph, Clear},
-    layout::{Rect, Layout, Direction, Constraint, Alignment},
-    style::{Color, Style},
-    Frame,
-};
-use crossterm::event::{Event, KeyCode, MouseEventKind, MouseButton};
-use anyhow::Result;
 use crate::tui::app::App;
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{centered_rect_in, popup_bounds, rect_contains, truncate_end_width};
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Style},
+    widgets::{Block, Borders, Clear, Paragraph},
+    Frame,
+};
 
 pub struct QuitConfirmComponent {
     area: Option<Rect>,

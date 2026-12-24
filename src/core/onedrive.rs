@@ -1,6 +1,6 @@
 use super::{
-    BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions,
-    OperationContext, StorageBackend,
+    BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions, OperationContext,
+    StorageBackend,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -26,7 +26,10 @@ pub fn default_token_path() -> Option<PathBuf> {
 }
 
 pub fn save_token(path: &std::path::Path, token: &TokenData) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_string_pretty(token)?;
@@ -98,11 +101,21 @@ enum DriveRef {
 enum ResolvedPath {
     Root,
     SitesRoot,
-    OneDrive { rel: PathBuf },
+    OneDrive {
+        rel: PathBuf,
+    },
     SharedRoot,
-    Shared { entry: SharedEntry },
-    SiteRoot { site: SiteEntry },
-    Drive { drive: DriveRef, site: Option<SiteEntry>, rel: PathBuf },
+    Shared {
+        entry: SharedEntry,
+    },
+    SiteRoot {
+        site: SiteEntry,
+    },
+    Drive {
+        drive: DriveRef,
+        site: Option<SiteEntry>,
+        rel: PathBuf,
+    },
 }
 
 enum ItemTarget {
@@ -123,7 +136,11 @@ pub struct OneDriveBackend {
 }
 
 impl OneDriveBackend {
-    pub fn new(token_data: TokenData, auth_client: BasicClient, token_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        token_data: TokenData,
+        auth_client: BasicClient,
+        token_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             client: Client::new(),
             token_data: Arc::new(RwLock::new(token_data)),
@@ -161,7 +178,10 @@ impl OneDriveBackend {
         }
     }
 
-    async fn ensure_success(response: reqwest::Response, action: &str) -> Result<reqwest::Response> {
+    async fn ensure_success(
+        response: reqwest::Response,
+        action: &str,
+    ) -> Result<reqwest::Response> {
         if response.status().is_success() {
             Ok(response)
         } else {
@@ -179,12 +199,7 @@ impl OneDriveBackend {
     ) -> Result<Vec<T>> {
         let mut out = Vec::new();
         loop {
-            let response = self
-                .client
-                .get(&url)
-                .bearer_auth(token)
-                .send()
-                .await?;
+            let response = self.client.get(&url).bearer_auth(token).send().await?;
             let response = Self::ensure_success(response, action).await?;
             let page: GraphListResponse<T> = response.json().await?;
             out.extend(page.value);
@@ -349,12 +364,7 @@ impl OneDriveBackend {
 
     async fn fetch_me_drive(&self, token: &str) -> Result<GraphDrive> {
         let url = format!("{}/me/drive", self.base_url);
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let response = self.client.get(url).bearer_auth(token).send().await?;
         let response = Self::ensure_success(response, "get OneDrive").await?;
         let drive: GraphDrive = response.json().await?;
         if let Some(id) = drive.id.as_ref().filter(|id| !id.is_empty()) {
@@ -421,9 +431,7 @@ impl OneDriveBackend {
             self.base_url,
             Self::encode_component(site_id)
         );
-        let raw: Vec<GraphDrive> = self
-            .fetch_pages(token, url, "list site drives")
-            .await?;
+        let raw: Vec<GraphDrive> = self.fetch_pages(token, url, "list site drives").await?;
         let candidates: Vec<GraphDrive> = raw
             .into_iter()
             .filter(|drive| {
@@ -449,7 +457,10 @@ impl OneDriveBackend {
                 id.clone(),
                 (
                     display.clone(),
-                    drive.drive_type.clone().unwrap_or_else(|| "documentLibrary".to_string()),
+                    drive
+                        .drive_type
+                        .clone()
+                        .unwrap_or_else(|| "documentLibrary".to_string()),
                     drive.last_modified_date_time,
                 ),
             );
@@ -476,12 +487,7 @@ impl OneDriveBackend {
     }
 
     async fn get_site_drives(&self, token: &str, site: &SiteEntry) -> Result<Vec<DriveEntry>> {
-        let cached = self
-            .site_drives
-            .read()
-            .unwrap()
-            .get(&site.id)
-            .cloned();
+        let cached = self.site_drives.read().unwrap().get(&site.id).cloned();
         if let Some(drives) = cached.filter(|drives| !drives.is_empty()) {
             return Ok(drives);
         }
@@ -530,48 +536,60 @@ impl OneDriveBackend {
             self.fetch_pages(token, url, "list shared files").await?
         };
 
-        let mut candidates: Vec<(String, String, String, String, bool, u64, Option<DateTime<Utc>>, Option<String>)> = Vec::new();
+        let mut candidates: Vec<(
+            String,
+            String,
+            String,
+            String,
+            bool,
+            u64,
+            Option<DateTime<Utc>>,
+            Option<String>,
+        )> = Vec::new();
         for item in raw {
-            let (drive_id, item_id, name, is_dir, size, modified, hash) = if let Some(parent) = parent {
-                (
-                    parent.drive_id.clone(),
-                    item.id.clone(),
-                    item.name.clone(),
-                    item.folder.is_some(),
-                    item.size,
-                    item.last_modified_date_time,
-                    item.file
+            let (drive_id, item_id, name, is_dir, size, modified, hash) =
+                if let Some(parent) = parent {
+                    (
+                        parent.drive_id.clone(),
+                        item.id.clone(),
+                        item.name.clone(),
+                        item.folder.is_some(),
+                        item.size,
+                        item.last_modified_date_time,
+                        item.file
+                            .as_ref()
+                            .and_then(|file| file.hashes.sha1_hash.clone()),
+                    )
+                } else if let Some(remote) = &item.remote_item {
+                    let drive_id = remote
+                        .parent_reference
                         .as_ref()
-                        .and_then(|file| file.hashes.sha1_hash.clone()),
-                )
-            } else if let Some(remote) = &item.remote_item {
-                let drive_id = remote
-                    .parent_reference
-                    .as_ref()
-                    .and_then(|reference| reference.drive_id.clone())
-                    .unwrap_or_default();
-                let item_id = if remote.id.is_empty() {
-                    item.id.clone()
+                        .and_then(|reference| reference.drive_id.clone())
+                        .unwrap_or_default();
+                    let item_id = if remote.id.is_empty() {
+                        item.id.clone()
+                    } else {
+                        remote.id.clone()
+                    };
+                    let name = remote
+                        .name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| item.name.clone());
+                    let is_dir = remote.folder.is_some() || item.folder.is_some();
+                    let size = remote.size.unwrap_or(item.size);
+                    let modified = remote
+                        .last_modified_date_time
+                        .or(item.last_modified_date_time);
+                    let hash = remote
+                        .file
+                        .as_ref()
+                        .or(item.file.as_ref())
+                        .and_then(|file| file.hashes.sha1_hash.clone());
+                    (drive_id, item_id, name, is_dir, size, modified, hash)
                 } else {
-                    remote.id.clone()
+                    continue;
                 };
-                let name = remote
-                    .name
-                    .clone()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| item.name.clone());
-                let is_dir = remote.folder.is_some() || item.folder.is_some();
-                let size = remote.size.unwrap_or(item.size);
-                let modified = remote.last_modified_date_time.or(item.last_modified_date_time);
-                let hash = remote
-                    .file
-                    .as_ref()
-                    .or(item.file.as_ref())
-                    .and_then(|file| file.hashes.sha1_hash.clone());
-                (drive_id, item_id, name, is_dir, size, modified, hash)
-            } else {
-                continue;
-            };
             if drive_id.is_empty() || item_id.is_empty() || name.is_empty() {
                 continue;
             }
@@ -592,13 +610,29 @@ impl OneDriveBackend {
             .map(|item| (item.1.clone(), item.3.clone()))
             .collect::<Vec<_>>();
         let slugged = Self::assign_slugs(slug_inputs);
-        let mut by_id: HashMap<String, (String, String, String, String, bool, u64, Option<DateTime<Utc>>, Option<String>)> = HashMap::new();
+        let mut by_id: HashMap<
+            String,
+            (
+                String,
+                String,
+                String,
+                String,
+                bool,
+                u64,
+                Option<DateTime<Utc>>,
+                Option<String>,
+            ),
+        > = HashMap::new();
         for item in candidates {
             by_id.insert(item.1.clone(), item);
         }
         let mut entries = Vec::new();
         for (id, _display, slug) in slugged {
-            let Some((drive_id, item_id, name, _display, is_dir, size, modified, hash)) = by_id.remove(&id) else { continue; };
+            let Some((drive_id, item_id, name, _display, is_dir, size, modified, hash)) =
+                by_id.remove(&id)
+            else {
+                continue;
+            };
             let path = parent_path.join(&slug);
             let entry = SharedEntry {
                 drive_id,
@@ -706,12 +740,7 @@ impl OneDriveBackend {
 
     async fn get_drive_item_id(&self, token: &str, drive: &DriveRef, rel: &Path) -> Result<String> {
         let url = self.drive_item_url(drive, rel);
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let response = self.client.get(url).bearer_auth(token).send().await?;
         let response = Self::ensure_success(response, "get item").await?;
         let item: GraphItem = response.json().await?;
         if item.id.is_empty() {
@@ -755,9 +784,7 @@ impl OneDriveBackend {
                 let item_id = self.get_drive_item_id(token, &drive, &rel).await?;
                 Ok((drive_id, item_id))
             }
-            ResolvedPath::Shared { entry } if entry.is_dir => {
-                Ok((entry.drive_id, entry.item_id))
-            }
+            ResolvedPath::Shared { entry } if entry.is_dir => Ok((entry.drive_id, entry.item_id)),
             _ => anyhow::bail!("Destination is not a folder: {}", parent.display()),
         }
     }
@@ -855,12 +882,7 @@ impl OneDriveBackend {
         path: &Path,
     ) -> Result<FileMetadata> {
         let url = self.drive_item_url(drive, rel);
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let response = self.client.get(url).bearer_auth(token).send().await?;
         let response = Self::ensure_success(response, "get metadata").await?;
         let item: GraphItem = response.json().await?;
         Ok(Self::metadata_from_item(path.to_path_buf(), None, &item))
@@ -871,7 +893,10 @@ impl OneDriveBackend {
         let target = match self.resolve_path(&token, path).await? {
             ResolvedPath::OneDrive { rel } => (DriveRef::Me, rel),
             ResolvedPath::Drive { drive, rel, .. } => (drive, rel),
-            _ => anyhow::bail!("Cannot create a directory at virtual path: {}", path.display()),
+            _ => anyhow::bail!(
+                "Cannot create a directory at virtual path: {}",
+                path.display()
+            ),
         };
         let (drive, rel) = target;
         if rel.as_os_str().is_empty() {
@@ -880,9 +905,7 @@ impl OneDriveBackend {
         let components: Vec<String> = rel
             .components()
             .filter_map(|component| match component {
-                std::path::Component::Normal(part) => {
-                    Some(part.to_string_lossy().to_string())
-                }
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().to_string()),
                 _ => None,
             })
             .collect();
@@ -1031,7 +1054,11 @@ impl OneDriveBackend {
                     anyhow::bail!("OneDrive copy monitor failed: {} - {}", status, body);
                 }
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                    match json.get("status").and_then(|value| value.as_str()).unwrap_or("") {
+                    match json
+                        .get("status")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                    {
                         "completed" => break,
                         "failed" => anyhow::bail!("OneDrive copy failed: {}", body),
                         _ => {}
@@ -1044,7 +1071,10 @@ impl OneDriveBackend {
             }
         }
         if move_item && src_drive_id != dest_drive_id {
-            if let Err(error) = self.delete_by_ref(&token, &src_drive_id, &src_item_id).await {
+            if let Err(error) = self
+                .delete_by_ref(&token, &src_drive_id, &src_item_id)
+                .await
+            {
                 anyhow::bail!(
                     "Copied to destination, but failed to remove source item: {:#}",
                     error
@@ -1073,7 +1103,11 @@ impl OneDriveBackend {
     async fn get_valid_token(&self) -> Result<String> {
         let (access_token, refresh_token, expiry) = {
             let data = self.token_data.read().unwrap();
-            (data.access_token.clone(), data.refresh_token.clone(), data.expiry)
+            (
+                data.access_token.clone(),
+                data.refresh_token.clone(),
+                data.expiry,
+            )
         };
 
         if let Some(exp) = expiry {
@@ -1116,7 +1150,11 @@ impl OneDriveBackend {
 
             if let Some(path) = &self.token_path {
                 if let Err(error) = save_token(path, &new_data) {
-                    log::warn!("Failed to save refreshed OneDrive token to {:?}: {}", path, error);
+                    log::warn!(
+                        "Failed to save refreshed OneDrive token to {:?}: {}",
+                        path,
+                        error
+                    );
                 }
             }
 
@@ -1405,9 +1443,7 @@ impl StorageBackend for OneDriveBackend {
                 }
                 self.drive_item_url(&drive, &rel)
             }
-            ItemTarget::Shared { entry } => {
-                self.item_by_id_url(&entry.drive_id, &entry.item_id)
-            }
+            ItemTarget::Shared { entry } => self.item_by_id_url(&entry.drive_id, &entry.item_id),
         };
         let response = self.client.delete(url).bearer_auth(token).send().await?;
         Self::ensure_success(response, "delete file").await?;
@@ -1452,7 +1488,10 @@ impl StorageBackend for OneDriveBackend {
         if !recursive {
             if let Ok(meta) = self.get_metadata(path).await {
                 if meta.is_dir {
-                    anyhow::bail!("Directory delete requires recursive mode: {}", path.display());
+                    anyhow::bail!(
+                        "Directory delete requires recursive mode: {}",
+                        path.display()
+                    );
                 }
             }
         }
@@ -1465,9 +1504,7 @@ impl StorageBackend for OneDriveBackend {
                 }
                 self.drive_item_url(&drive, &rel)
             }
-            ItemTarget::Shared { entry } => {
-                self.item_by_id_url(&entry.drive_id, &entry.item_id)
-            }
+            ItemTarget::Shared { entry } => self.item_by_id_url(&entry.drive_id, &entry.item_id),
         };
         let response = self.client.delete(url).bearer_auth(token).send().await?;
         Self::ensure_success(response, "delete item").await?;
@@ -1482,7 +1519,8 @@ impl StorageBackend for OneDriveBackend {
         options: &CopyOptions,
         ctx: &OperationContext,
     ) -> Result<()> {
-        self.copy_or_move(src, dest, false, options.overwrite, ctx).await
+        self.copy_or_move(src, dest, false, options.overwrite, ctx)
+            .await
     }
 
     async fn move_entry(
@@ -1492,7 +1530,8 @@ impl StorageBackend for OneDriveBackend {
         options: &MoveOptions,
         ctx: &OperationContext,
     ) -> Result<()> {
-        self.copy_or_move(src, dest, true, options.overwrite, ctx).await
+        self.copy_or_move(src, dest, true, options.overwrite, ctx)
+            .await
     }
 
     async fn set_mode(
@@ -1631,17 +1670,23 @@ pub mod auth {
             "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
             tenant_id
         ))
-        .map_err(|error| anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error))?;
+        .map_err(|error| {
+            anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error)
+        })?;
         let token_url = TokenUrl::new(format!(
             "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
             tenant_id
         ))
-        .map_err(|error| anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error))?;
+        .map_err(|error| {
+            anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error)
+        })?;
         let device_auth_url = DeviceAuthorizationUrl::new(format!(
             "https://login.microsoftonline.com/{}/oauth2/v2.0/devicecode",
             tenant_id
         ))
-        .map_err(|error| anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error))?;
+        .map_err(|error| {
+            anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error)
+        })?;
 
         let mut client = BasicClient::new(
             ClientId::new(client_id.to_string()),
@@ -1651,9 +1696,16 @@ pub mod auth {
         )
         .set_device_authorization_url(device_auth_url);
 
-        if let Some(uri) = redirect_uri.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(uri) = redirect_uri
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             let redirect = RedirectUrl::new(uri.to_string()).map_err(|error| {
-                anyhow::anyhow!("Invalid [storage.onedrive] redirect_uri '{}': {}", uri, error)
+                anyhow::anyhow!(
+                    "Invalid [storage.onedrive] redirect_uri '{}': {}",
+                    uri,
+                    error
+                )
             })?;
             client = client.set_redirect_uri(redirect);
         }
@@ -1730,8 +1782,7 @@ mod tests {
             expiry: Some(Utc::now() + chrono::Duration::hours(1)),
         };
         let auth_client = auth::create_client("id", "common", None).unwrap();
-        OneDriveBackend::new(token_data, auth_client, None)
-            .with_base_url(server_uri.to_string())
+        OneDriveBackend::new(token_data, auth_client, None).with_base_url(server_uri.to_string())
     }
 
     #[tokio::test]
@@ -1778,7 +1829,10 @@ mod tests {
             .iter()
             .find(|entry| entry.path == PathBuf::from("/sites/marketing-team"))
             .unwrap();
-        assert_eq!(site_entry.display_name.as_deref(), Some("marketing-team[Marketing Team]"));
+        assert_eq!(
+            site_entry.display_name.as_deref(),
+            Some("marketing-team[Marketing Team]")
+        );
         Ok(())
     }
 
@@ -1821,10 +1875,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let libs = backend.list_directory(&PathBuf::from("/sites/marketing")).await?;
+        let libs = backend
+            .list_directory(&PathBuf::from("/sites/marketing"))
+            .await?;
         assert_eq!(libs.len(), 1);
         assert_eq!(libs[0].path, PathBuf::from("/sites/marketing/documents"));
-        assert_eq!(libs[0].display_name.as_deref(), Some("documents[Documents]"));
+        assert_eq!(
+            libs[0].display_name.as_deref(),
+            Some("documents[Documents]")
+        );
 
         let entries = backend
             .list_directory(&PathBuf::from("/sites/marketing/documents/folder"))
@@ -1859,8 +1918,12 @@ mod tests {
 
         let entries = backend.list_directory(&PathBuf::from("/")).await?;
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().any(|entry| entry.path == PathBuf::from("/onedrive")));
-        assert!(entries.iter().any(|entry| entry.path == PathBuf::from("/shared")));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == PathBuf::from("/onedrive")));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == PathBuf::from("/shared")));
         Ok(())
     }
 
@@ -1888,7 +1951,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let entries = backend.list_directory(&PathBuf::from("/onedrive/a b")).await?;
+        let entries = backend
+            .list_directory(&PathBuf::from("/onedrive/a b"))
+            .await?;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, PathBuf::from("/onedrive/a b/first.txt"));
         assert_eq!(entries[1].path, PathBuf::from("/onedrive/a b/second.txt"));
@@ -1937,7 +2002,10 @@ mod tests {
         let shared = backend.list_directory(&PathBuf::from("/shared")).await?;
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].path, PathBuf::from("/shared/shared-folder"));
-        assert_eq!(shared[0].display_name.as_deref(), Some("shared-folder[Shared Folder]"));
+        assert_eq!(
+            shared[0].display_name.as_deref(),
+            Some("shared-folder[Shared Folder]")
+        );
         assert!(shared[0].is_dir);
 
         let children = backend
@@ -1966,7 +2034,10 @@ mod tests {
     #[test]
     fn test_scope_ids_are_drive_specific() {
         let backend = test_backend("http://127.0.0.1:1");
-        assert_eq!(backend.scope_id_for_path(Path::new("/onedrive/a")), "od://me");
+        assert_eq!(
+            backend.scope_id_for_path(Path::new("/onedrive/a")),
+            "od://me"
+        );
         assert_eq!(
             backend.scope_id_for_path(Path::new("/sites/marketing/documents/a")),
             "od://sites/marketing/documents"
@@ -2092,7 +2163,10 @@ mod tests {
             .copy_entry(
                 &PathBuf::from("/onedrive/src.txt"),
                 &PathBuf::from("/sites/marketing/documents/dest.txt"),
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true,
+                },
                 &ctx,
             )
             .await?;
@@ -2112,13 +2186,18 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/drives/drive-me/items/move-id/copy"))
-            .respond_with(ResponseTemplate::new(202).insert_header("Location", format!("{}/monitor-move", server.uri())))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", format!("{}/monitor-move", server.uri())),
+            )
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/monitor-move"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"completed"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"completed"})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -2167,10 +2246,7 @@ mod tests {
         let backend = OneDriveBackend::new(token, auth_client, Some(token_path));
         let result = backend.list_directory(&PathBuf::from("/onedrive")).await;
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("no refresh token"));
+        assert!(result.unwrap_err().to_string().contains("no refresh token"));
         Ok(())
     }
 
@@ -2229,7 +2305,9 @@ mod tests {
         let backend = test_backend(&server.uri());
         let caps = backend.capabilities();
         assert!(!caps.shell && !caps.elevation && !caps.chmod && !caps.chown);
-        assert!(caps.create_dir && caps.copy && caps.move_items && caps.rename && caps.recursive_delete);
+        assert!(
+            caps.create_dir && caps.copy && caps.move_items && caps.rename && caps.recursive_delete
+        );
         assert_eq!(backend.kind(), BackendKind::OneDrive);
         let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
 
@@ -2281,7 +2359,11 @@ mod tests {
             .mount(&server)
             .await;
         backend
-            .rename_entry(&PathBuf::from("/onedrive/a.txt"), &PathBuf::from("/onedrive/b.txt"), false)
+            .rename_entry(
+                &PathBuf::from("/onedrive/a.txt"),
+                &PathBuf::from("/onedrive/b.txt"),
+                false,
+            )
             .await?;
         server.verify().await;
 
@@ -2319,7 +2401,10 @@ mod tests {
             .copy_entry(
                 &PathBuf::from("/onedrive/src.txt"),
                 &PathBuf::from("/onedrive/dest.txt"),
-                &CopyOptions { overwrite: false, recursive: true },
+                &CopyOptions {
+                    overwrite: false,
+                    recursive: true,
+                },
                 &ctx,
             )
             .await?;
@@ -2342,7 +2427,13 @@ mod tests {
             .await
             .is_err());
         assert!(backend
-            .set_owner(&PathBuf::from("/onedrive/a.txt"), Some("1000"), None, false, &ctx)
+            .set_owner(
+                &PathBuf::from("/onedrive/a.txt"),
+                Some("1000"),
+                None,
+                false,
+                &ctx
+            )
             .await
             .is_err());
         Ok(())

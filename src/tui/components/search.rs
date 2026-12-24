@@ -1,16 +1,16 @@
+use crate::tui::app::{App, Focus, ViewMode};
+use crate::tui::components::preview::render_preview_pane;
+use crate::tui::components::{Component, Message};
+use crate::tui::ui::{list_row_at, rect_contains, LIST_WHEEL_STEP};
+use anyhow::Result;
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style},
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use anyhow::Result;
 use std::time::{Duration, Instant};
-use crate::tui::app::{App, Focus, ViewMode};
-use crate::tui::components::preview::render_preview_pane;
-use crate::tui::components::{Component, Message};
-use crate::tui::ui::{list_row_at, rect_contains, LIST_WHEEL_STEP};
 
 pub struct SearchComponent {
     last_click: Option<(Instant, u16, u16, usize)>,
@@ -51,8 +51,10 @@ impl Component for SearchComponent {
             let inner = list_block.inner(main_chunks[0]);
             f.render_widget(list_block, main_chunks[0]);
             f.render_widget(
-                Paragraph::new(" No matches.\n\n Press s in Explorer to start a search,\n or Esc to go back.")
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(
+                    " No matches.\n\n Press s in Explorer to start a search,\n or Esc to go back.",
+                )
+                .wrap(Wrap { trim: false }),
                 inner,
             );
         } else {
@@ -76,80 +78,86 @@ impl Component for SearchComponent {
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
         match event {
-            Event::Key(key) => {
-                match key.code {
-                    KeyCode::Up => {
-                        let delta = if key.modifiers.contains(KeyModifiers::SHIFT) { -10 } else { -1 };
-                        if app.move_selection(delta) {
-                            let _ = app.update_preview().await;
-                        }
-                        return Ok(Message::Consume);
+            Event::Key(key) => match key.code {
+                KeyCode::Up => {
+                    let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        -10
+                    } else {
+                        -1
+                    };
+                    if app.move_selection(delta) {
+                        let _ = app.update_preview().await;
                     }
-                    KeyCode::Down => {
-                        let delta = if key.modifiers.contains(KeyModifiers::SHIFT) { 10 } else { 1 };
-                        if app.move_selection(delta) {
-                            let _ = app.update_preview().await;
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::PageUp => {
-                        if app.move_selection(-25) {
-                            let _ = app.update_preview().await;
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::PageDown => {
-                        if app.move_selection(25) {
-                            let _ = app.update_preview().await;
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('h') | KeyCode::Char('?') => {
-                        app.toggle_guide_overlay();
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('t') => {
-                        app.navigate_to_tasks().await;
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('i') => {
-                        let selected = app.list_state.selected().unwrap_or(0);
-                        if let Some(path) = app.search_results.get(selected).cloned() {
-                            app.open_file_info_for_path(path);
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Char('e') => {
-                        let selected = app.list_state.selected().unwrap_or(0);
-                        if let Some(path) = app.search_results.get(selected).cloned() {
-                            if let Err(e) = app.open_in_editor_for_path(&path) {
-                                return Ok(Message::Error(e.to_string()));
-                            }
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Enter | KeyCode::Right => {
-                        let selected = app.list_state.selected().unwrap_or(0);
-                        if let Some(path) = app.search_results.get(selected).cloned() {
-                            if let Err(e) = app.open_search_result_location(path).await {
-                                return Ok(Message::Error(e.to_string()));
-                            }
-                        }
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Tab => {
-                        app.toggle_focus();
-                        return Ok(Message::Consume);
-                    }
-                    KeyCode::Esc => {
-                        app.notify_clear();
-                        app.slideshow_active = false;
-                        let _ = app.navigate_back().await;
-                        return Ok(Message::Consume);
-                    }
-                    _ => {}
+                    return Ok(Message::Consume);
                 }
-            }
+                KeyCode::Down => {
+                    let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        10
+                    } else {
+                        1
+                    };
+                    if app.move_selection(delta) {
+                        let _ = app.update_preview().await;
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::PageUp => {
+                    if app.move_selection(-25) {
+                        let _ = app.update_preview().await;
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::PageDown => {
+                    if app.move_selection(25) {
+                        let _ = app.update_preview().await;
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('h') | KeyCode::Char('?') => {
+                    app.toggle_guide_overlay();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('t') => {
+                    app.navigate_to_tasks().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('i') => {
+                    let selected = app.list_state.selected().unwrap_or(0);
+                    if let Some(path) = app.search_results.get(selected).cloned() {
+                        app.open_file_info_for_path(path);
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('e') => {
+                    let selected = app.list_state.selected().unwrap_or(0);
+                    if let Some(path) = app.search_results.get(selected).cloned() {
+                        if let Err(e) = app.open_in_editor_for_path(&path) {
+                            return Ok(Message::Error(e.to_string()));
+                        }
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Enter | KeyCode::Right => {
+                    let selected = app.list_state.selected().unwrap_or(0);
+                    if let Some(path) = app.search_results.get(selected).cloned() {
+                        if let Err(e) = app.open_search_result_location(path).await {
+                            return Ok(Message::Error(e.to_string()));
+                        }
+                    }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Tab => {
+                    app.toggle_focus();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Esc => {
+                    app.notify_clear();
+                    app.slideshow_active = false;
+                    let _ = app.navigate_back().await;
+                    return Ok(Message::Consume);
+                }
+                _ => {}
+            },
             Event::Mouse(mouse) => {
                 let (x, y) = (mouse.column, mouse.row);
                 let list_rect = app.ui_layout.list;
@@ -158,13 +166,9 @@ impl Component for SearchComponent {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if rect_contains(list_rect, x, y) {
-                            if let Some(row) = list_row_at(
-                                list_rect,
-                                app.list_state.offset(),
-                                total,
-                                false,
-                                y,
-                            ) {
+                            if let Some(row) =
+                                list_row_at(list_rect, app.list_state.offset(), total, false, y)
+                            {
                                 let old_selected = app.list_state.selected();
                                 app.focus = Focus::Explorer;
                                 app.list_state.select(Some(row));
@@ -185,7 +189,8 @@ impl Component for SearchComponent {
                                 if double {
                                     self.last_click = None;
                                     if let Some(path) = app.search_results.get(row).cloned() {
-                                        if let Err(e) = app.open_search_result_location(path).await {
+                                        if let Err(e) = app.open_search_result_location(path).await
+                                        {
                                             return Ok(Message::Error(e.to_string()));
                                         }
                                     }
@@ -205,7 +210,11 @@ impl Component for SearchComponent {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                         if rect_contains(list_rect, x, y) {
-                            let delta = if up { -LIST_WHEEL_STEP } else { LIST_WHEEL_STEP };
+                            let delta = if up {
+                                -LIST_WHEEL_STEP
+                            } else {
+                                LIST_WHEEL_STEP
+                            };
                             if app.move_list_selection(delta) {
                                 let _ = app.update_preview().await;
                             }
