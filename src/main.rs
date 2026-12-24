@@ -1,6 +1,5 @@
 mod core;
 mod tui;
-mod rpc;
 
 use clap::Parser;
 use std::path::PathBuf;
@@ -31,10 +30,6 @@ struct Args {
     /// Authenticate with OneDrive using the device flow and save the token
     #[arg(long)]
     onedrive_auth: bool,
-
-    /// Start local JSON-RPC server on 127.0.0.1:5000 (opt-in)
-    #[arg(long, conflicts_with_all = ["ssh", "onedrive_auth"])]
-    rpc: bool,
 
     /// SSH remote filer mode: connect to [user@]host[:port]
     #[arg(long, conflicts_with = "onedrive_auth")]
@@ -131,20 +126,6 @@ async fn main() -> anyhow::Result<()> {
         jump_host: args.ssh_jump.clone(),
     };
     let start_path = args.start_path();
-    let ssh_start = ssh_cli.destination.is_some()
-        || start_path.to_string_lossy().starts_with("ssh://");
-
-    // The local RPC server is opt-in and is never exposed in SSH remote filer mode.
-    if args.rpc {
-        if ssh_start {
-            anyhow::bail!("--rpc cannot be used with SSH remote filer mode");
-        }
-        tokio::spawn(async {
-            if let Err(e) = rpc::start_server("127.0.0.1", 5000).await {
-                log::error!("RPC server error: {:?}", e);
-            }
-        });
-    }
 
     if let Err(e) = tui::run_tui(start_path, args.yes, args.config, ssh_cli).await {
         log::error!("Application error: {:?}", e);
@@ -173,16 +154,6 @@ mod tests {
         let args = Args::try_parse_from(["tmado", "od://"]).unwrap();
         assert_eq!(args.start_path(), PathBuf::from("od://"));
         assert!(Args::try_parse_from(["tmado", "/srv/data", "--path", "/other"]).is_err());
-    }
-
-    #[test]
-    fn test_parse_rpc_flag_is_opt_in_and_conflicts_with_ssh() {
-        let args = Args::try_parse_from(["tmado"]).unwrap();
-        assert!(!args.rpc);
-        let args = Args::try_parse_from(["tmado", "--rpc"]).unwrap();
-        assert!(args.rpc);
-        assert!(Args::try_parse_from(["tmado", "--rpc", "--ssh", "host"]).is_err());
-        assert!(Args::try_parse_from(["tmado", "--rpc", "--onedrive-auth"]).is_err());
     }
 
     #[test]

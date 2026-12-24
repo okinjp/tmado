@@ -34,7 +34,7 @@ cargo build --release
 
 ```text
 src/
-  main.rs            CLI 引数解析、OneDrive 認証 CLI、RPC 起動（--rpc オプトイン）、TUI 起動
+  main.rs            CLI 引数解析、OneDrive 認証 CLI、TUI 起動
   core/
     mod.rs           StorageBackend trait、共通型、バックエンド間コピー
     local.rs         Local バックエンド
@@ -62,8 +62,6 @@ src/
     task_display.rs  タスク表示の短縮・コマンド要約
     notifications.rs 通知レベル・TTL
     components/      Explorer / Preview / StatusBar / Task などの UI 部品
-  rpc/
-    mod.rs           改行区切り JSON-RPC 2.0 サーバー
 docs/                設計ドキュメント
 tests/fixtures/      画像プレビュー検証用フィクスチャ
 tmado.toml.sample    全設定のコメント付きサンプル
@@ -71,7 +69,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 
 ## アーキテクチャ
 
-- **単一バイナリ**: `tmado` 1つの実行ファイルで、CLI・TUI・RPC を提供します。
+- **単一バイナリ**: `tmado` 1つの実行ファイルで、CLI・TUI を提供します。
 - **非同期ランタイム**: `tokio` をベースにし、バックエンド I/O や検索・重複探索・アクションをバックグラウンドで実行します。
 - **TUI**: `ratatui` + `crossterm`。`Component` trait で描画と入力処理を分離し、`App` が画面状態とフォーカスを管理します。
 - **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
@@ -221,7 +219,6 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 - `delete_marked` / `mark_smart` はまだ UI 上で直接 await しており、`TaskKind::DeleteFiles` / `TaskKind::SmartMark` への統合が未完了（`docs/loading-indicators-design.md` §4）
 - Terminal/Edit 開始時のプレースホルダ、パス補完の非同期化、起動時 SSH 接続メッセージは未実装
-- RPC は `--rpc` オプトイン（既定無効）で、`127.0.0.1:5000` 固定のローカル読み取り系メソッドのみ。SSH モードでは利用不可
 - 複数 SSH ホストの同時接続・ローカル↔SSH の同時切替、バックエンド間転送は対象外
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
 - Windows は未対応。macOS など Unix 系もリリース前にビルド確認が必要
