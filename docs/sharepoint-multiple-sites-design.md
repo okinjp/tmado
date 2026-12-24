@@ -270,3 +270,55 @@ OneDrive 実装の返却例:
 - 異なるドライブ間の copy/move を初期対応するか、明示エラーで後回しにするか
 - 大量のサイトがあるテナント向けに、設定によるサイト絞り込みや検索 UI を用意するか
 - 既存 `od://` パスの互換エイリアスをどの範囲で維持するか
+
+## 11. 決定事項と追加調査
+
+### 11.1 方針決定
+
+- **パスは slug、一覧表示は `slug[displayName]`**
+  - 仮想パスのセグメントは安定した slug を使う
+  - Explorer の表示名は `site-slug[Site Display Name]` / `library-slug[Library Name]` のように slug と元の表示名を併記する
+  - `FileMetadata` に任意の表示名を持たせ、パス解決には slug のみを使う
+- **破壊的変更を許可**
+  - 旧 `od://<path>` の OneDrive 直下パス互換は廃止する
+  - `od://` の仮想ルートと `od://onedrive/...` / `od://sites/<slug>/...` / `od://shared/...` を正式なパスとする
+- **Sites 権限**
+  - 認証スコープに `Sites.ReadWrite.All` を追加する（ユーザーが Azure アプリ側で追加済み）
+  - 既存トークンは再認証が必要
+
+### 11.2 OneDrive for Business の複数ドライブ調査（決定: `/me/drive` 固定）
+
+実テナントで `/me/drives` を確認したところ、 OneDrive for Business の既定ドライブ（`ドキュメント`）に加えて `PersonalCacheLibrary` のような内部用ライブラリが返る場合があった。
+
+- これらはユーザーが選択すべき OneDrive ルートではなく、内部キャッシュ/ライブラリ
+- OneDrive エントリは `/me/drive` を既定として 1 エントリだけ表示する
+- `/me/drives` の全ドライブ列挙は行わない
+- SPO サイトのライブラリは `/sites/{site-id}/drives` から `documentLibrary` を対象に列挙する
+
+### 11.3 ドライブをまたぐ操作（決定: copy は対応、move は copy+delete）
+
+Microsoft Graph の仕様を確認:
+
+- copy は `parentReference: { driveId, id }` を指定して別ドライブへコピー可能
+- move (`PATCH /drives/{drive-id}/items/{item-id}` の `parentReference`) は**ドライブ間移動に対応していない**
+- move のドライブ間対応は、コピー完了（monitor の `completed`）後に元アイテムを削除する方式で実装する
+  - コピー失敗時は元アイテムを削除しない
+  - コピー成功後の削除失敗は「コピー済み・元削除失敗」としてエラーにし、二重状態を明示する
+  - copy の上限・SharePoint 側の制約エラーは Graph のエラーをそのまま通知する
+
+### 11.4 共有ファイル（個人向け OneDrive を含む）
+
+`/me/drive/sharedWithMe` は共有されたファイル・フォルダを `remoteItem` として返す。実テナントでも `remoteItem.id` と `remoteItem.parentReference.driveId` を使い、`/drives/{driveId}/items/{itemId}` 経由でアクセスできることを確認した。
+
+- ルートに `shared[Shared with me]` 仮想ディレクトリを追加する
+- `od://shared` で `/me/drive/sharedWithMe` の共有アイテムを列挙する
+- 共有フォルダは `/drives/{remoteDriveId}/items/{itemId}/children` で子要素を辿る
+- パスは `/shared/<slug>/...` とし、slug から `remoteItem` 参照を解決する
+- 個人用 OneDrive では SPO サイト一覧は利用できないが、OneDrive と `Shared with me` は利用できるよう、サイト一覧取得の 403 は OneDrive/Shared を残してフォールバックする
+- 共有アイテムに対する read/preview/metadata/list を基本対応し、書き込み・削除・コピーは権限と Graph の `remoteItem` 制約に従う
+
+### 11.5 ファイル名検索
+
+- Explorer (Files) にキャッシュ済みエントリを対象にしたファイル名フィルタを追加する
+- 追加の Graph リクエストは行わず、ソートと同様に現在のディレクトリキャッシュをクライアント側で絞り込む
+- 大量のサイト・ライブラリ・ファイルがある仮想ディレクトリでも、再取得なしで名前検索できることを目的とする
