@@ -664,9 +664,11 @@ pub mod auth {
             device_auth_res.expires_in().as_secs(),
             device_auth_res.interval().as_secs()
         );
+        let expires_minutes = device_auth_res.expires_in().as_secs().div_ceil(60);
         eprintln!(
-            "Browse to: {}\nAnd enter code: {}",
+            "Open this URL in a browser on your local machine:\n  {}\n\nEnter this code (valid for about {} minutes):\n  {}\n\nWaiting for authorization...",
             device_auth_res.verification_uri().to_string(),
+            expires_minutes,
             device_auth_res.user_code().secret().to_string()
         );
 
