@@ -285,29 +285,49 @@ impl Default for LocalConfig {
 
 fn default_local_path() -> PathBuf { PathBuf::from(".") }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OneDriveAuthMethod {
+    #[default]
+    #[serde(alias = "device", alias = "device_code")]
+    DeviceFlow,
+}
+
+impl OneDriveAuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OneDriveAuthMethod::DeviceFlow => "device_flow",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct OneDriveConfig {
+    #[serde(default)]
+    pub auth_method: OneDriveAuthMethod,
     #[serde(default = "default_onedrive_client_id")]
     pub client_id: String,
     #[serde(default = "default_onedrive_tenant_id")]
     pub tenant_id: String,
-    #[serde(default = "default_onedrive_redirect_uri")]
-    pub redirect_uri: String,
+    /// Optional; not used by the device flow. Kept for future
+    /// authorization-code/browser flows.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 impl Default for OneDriveConfig {
     fn default() -> Self {
         Self {
+            auth_method: OneDriveAuthMethod::default(),
             client_id: default_onedrive_client_id(),
             tenant_id: default_onedrive_tenant_id(),
-            redirect_uri: default_onedrive_redirect_uri(),
+            redirect_uri: None,
         }
     }
 }
 
 fn default_onedrive_client_id() -> String { String::new() }
 fn default_onedrive_tenant_id() -> String { "common".to_string() }
-fn default_onedrive_redirect_uri() -> String { "http://localhost:8080".to_string() }
 
 impl OneDriveConfig {
     /// Returns a configured Azure AD application (client) ID, rejecting empty
@@ -323,6 +343,15 @@ impl OneDriveConfig {
         } else {
             Some(value)
         }
+    }
+
+    /// Returns a non-empty configured redirect URI. Empty values are treated
+    /// as unset so existing sample configs can keep an optional key.
+    pub fn configured_redirect_uri(&self) -> Option<&str> {
+        self.redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 }
 
@@ -945,6 +974,57 @@ mod tests {
         assert_eq!(remote.delay_ms, 500);
         assert_eq!(remote.prefetch_neighbors, 1);
         assert_eq!(remote.max_pixels, 16_777_216);
+    }
+
+    #[test]
+    fn test_onedrive_auth_config_defaults_and_override() {
+        let config = Config::default();
+        assert_eq!(config.storage.onedrive.auth_method, OneDriveAuthMethod::DeviceFlow);
+        assert_eq!(config.storage.onedrive.auth_method.as_str(), "device_flow");
+        assert!(config.storage.onedrive.redirect_uri.is_none());
+        assert_eq!(config.storage.onedrive.configured_redirect_uri(), None);
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [storage.onedrive]
+            auth_method = "device_flow"
+            client_id = "client-id"
+            tenant_id = "common"
+            redirect_uri = "http://localhost:8080"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.storage.onedrive.auth_method, OneDriveAuthMethod::DeviceFlow);
+        assert_eq!(
+            parsed.storage.onedrive.configured_redirect_uri(),
+            Some("http://localhost:8080")
+        );
+
+        let alias: Config = toml::from_str(
+            r#"
+            [storage.onedrive]
+            auth_method = "device_code"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(alias.storage.onedrive.auth_method, OneDriveAuthMethod::DeviceFlow);
+
+        let empty_redirect: Config = toml::from_str(
+            r#"
+            [storage.onedrive]
+            redirect_uri = "   "
+            "#,
+        )
+        .unwrap();
+        assert_eq!(empty_redirect.storage.onedrive.configured_redirect_uri(), None);
+
+        assert!(toml::from_str::<Config>(
+            r#"
+            [storage.onedrive]
+            auth_method = "unknown"
+            "#,
+        )
+        .is_err());
     }
 
     #[test]

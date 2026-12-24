@@ -4431,7 +4431,7 @@ mod tests {
         };
         let backend: Arc<dyn StorageBackend> = Arc::new(OneDriveBackend::new(
             token,
-            auth::create_client("id", "common", "http://localhost"),
+            auth::create_client("id", "common", None).unwrap(),
             None,
         ));
         app.backend = backend;
@@ -4634,7 +4634,7 @@ mod tests {
         };
         let backend: Arc<dyn StorageBackend> = Arc::new(OneDriveBackend::new(
             token,
-            auth::create_client("id", "common", "http://localhost"),
+            auth::create_client("id", "common", None).unwrap(),
             None,
         ));
         app.backend = backend;

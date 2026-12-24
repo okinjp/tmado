@@ -70,9 +70,11 @@
 # default_path = "."
 #
 # [storage.onedrive]
-# client_id = "<azure-app-client-id>"      # Azure AD application (client) ID
+# auth_method = "device_flow"            # 現在対応している認証方式
+# client_id = "<azure-app-client-id>"    # Azure AD application (client) ID
 # tenant_id = "common"
-# redirect_uri = "http://localhost:8080"
+# # 任意: 将来のブラウザ認可フロー用。device_flow では使用しない
+# # redirect_uri = "http://localhost:8080"
 #
 # [storage.ssh]
 # default_path = "."

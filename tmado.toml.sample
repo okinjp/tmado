@@ -26,11 +26,14 @@ image_background = "Checkerboard"
 default_path = "."
 
 [storage.onedrive]
+# Authentication method (currently only "device_flow" is supported)
+auth_method = "device_flow"
 # Azure AD Application (client) ID / tenant
 # Create an app registration in Microsoft Entra ID and enable public client flows.
 client_id = ""
 tenant_id = "common"
-redirect_uri = "http://localhost:8080"
+# Optional: reserved for future browser authorization flows; not used by device_flow.
+# redirect_uri = "http://localhost:8080"
 
 [storage.ssh]
 # Starting remote path for --ssh without an explicit path ("." = remote home)

@@ -348,8 +348,8 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
                 .configured_client_id()
                 .ok_or_else(|| anyhow::anyhow!("OneDrive client_id is not configured; set [storage.onedrive] client_id in tmado.toml or the user config"))?,
             &config.storage.onedrive.tenant_id,
-            &config.storage.onedrive.redirect_uri
-        );
+            config.storage.onedrive.configured_redirect_uri()
+        )?;
         (
             Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path))),
             relative_path,
@@ -873,8 +873,8 @@ impl App {
                     .configured_client_id()
                     .ok_or_else(|| anyhow::anyhow!("OneDrive client_id is not configured; set [storage.onedrive] client_id in tmado.toml or the user config"))?,
                 &self.config.storage.onedrive.tenant_id,
-                &self.config.storage.onedrive.redirect_uri
-            );
+                self.config.storage.onedrive.configured_redirect_uri()
+            )?;
             (Some(Arc::new(crate::core::onedrive::OneDriveBackend::new(token_data, auth_client, Some(token_path)))), relative_path)
         } else if path_str.starts_with("rc://") {
             let parts: Vec<&str> = path_str.trim_start_matches("rc://").splitn(2, '/').collect();

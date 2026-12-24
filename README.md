@@ -130,18 +130,24 @@ OneDrive を `od://` で利用する前に、設定ファイルの `[storage.one
 
 ```toml
 [storage.onedrive]
+auth_method = "device_flow"   # 現在は device_flow のみ対応
 client_id = "your-azure-app-client-id"
-tenant_id = "common"   # 組織専用ならテナント ID、個人アカウント中心なら consumers など
-redirect_uri = "http://localhost:8080"
+tenant_id = "common"          # 組織専用ならテナント ID、個人アカウント中心なら consumers など
+# redirect_uri = "http://localhost:8080"  # 任意。device_flow では未使用（将来のブラウザ認可フロー用）
 ```
 
 ```bash
 tmado --onedrive-auth
 ```
 
-`client_id` 未設定のまま実行した場合や認証サーバーがエラーを返した場合は、原因が分かるエラーメッセージが表示されます。
+`client_id` 未設定のまま実行した場合や認証サーバーがエラーを返した場合は、原因が分かるエラーメッセージが表示されます。`redirect_uri` は `device_flow` では不要で、未設定・空文字でも動作します。
 
-認証に成功するとトークンが保存されます。保存先は `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）で、Unix では `0600` 権限で作成されます。
+認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）に保存されます。Unix では `0600` 権限で作成されます。
+
+- 起動のたびに再認証は不要です。トークンが有効ならそのまま利用します
+- アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します
+- リフレッシュトークンは Microsoft Entra ID の既定では未使用90日で失効し、利用のたびに新しいトークンへ更新されます。ただしテナントポリシー・条件付きアクセス・ユーザーによる取り消しなどで早期に無効になることがあります
+- リフレッシュトークンが失効・削除された場合や認証情報を消した場合のみ、`tmado --onedrive-auth` で再認証してください
 
 認証後は `g`（Go to Path）や `--path` で `od://` 以下のパスを開けます。
 
@@ -278,9 +284,10 @@ image_background = "Checkerboard"
 default_path = "/home/user/Documents"
 
 [storage.onedrive]
+auth_method = "device_flow"
 client_id = "your-microsoft-client-id"
 tenant_id = "common"
-redirect_uri = "http://localhost:8080"
+# redirect_uri = "http://localhost:8080"   # 任意（device_flow では未使用）
 
 [storage.ssh]
 default_path = "."
@@ -362,9 +369,10 @@ marquee_max_cycles = 2
 | キー | 既定値 | 説明 |
 |---|---:|---|
 | `storage.local.default_path` | `"."` | Local の開始パス |
+| `storage.onedrive.auth_method` | `"device_flow"` | OneDrive 認証方式。現在は `device_flow` のみ対応 |
 | `storage.onedrive.client_id` | `""` | Azure AD アプリのクライアント ID。認証・利用時に設定必須 |
 | `storage.onedrive.tenant_id` | `"common"` | Azure AD テナント ID |
-| `storage.onedrive.redirect_uri` | `"http://localhost:8080"` | リダイレクト URI |
+| `storage.onedrive.redirect_uri` | なし | 任意。`device_flow` では未使用（将来のブラウザ認可フロー用） |
 | `storage.ssh.default_path` | `"."` | `--ssh` でパス省略時のリモート開始パス |
 | `storage.ssh.connect_timeout_ms` | `10000` | SSH 接続タイムアウト（ミリ秒） |
 | `storage.ssh.keepalive_interval_sec` | `15` | keepalive 間隔（秒、0 で無効） |

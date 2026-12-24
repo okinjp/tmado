@@ -599,19 +599,46 @@ pub mod auth {
     use super::*;
     use oauth2::TokenResponse;
 
-    pub fn create_client(client_id: &str, tenant_id: &str, redirect_uri: &str) -> BasicClient {
-        let auth_url = format!("https://login.microsoftonline.com/{}/oauth2/v2.0/authorize", tenant_id);
-        let token_url = format!("https://login.microsoftonline.com/{}/oauth2/v2.0/token", tenant_id);
-        let device_auth_url = format!("https://login.microsoftonline.com/{}/oauth2/v2.0/devicecode", tenant_id);
+    pub fn create_client(
+        client_id: &str,
+        tenant_id: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<BasicClient> {
+        let tenant_id = tenant_id.trim();
+        if tenant_id.is_empty() {
+            anyhow::bail!("OneDrive tenant_id is not configured");
+        }
+        let auth_url = AuthUrl::new(format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
+            tenant_id
+        ))
+        .map_err(|error| anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error))?;
+        let token_url = TokenUrl::new(format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+            tenant_id
+        ))
+        .map_err(|error| anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error))?;
+        let device_auth_url = DeviceAuthorizationUrl::new(format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/devicecode",
+            tenant_id
+        ))
+        .map_err(|error| anyhow::anyhow!("Invalid OneDrive tenant_id '{}': {}", tenant_id, error))?;
 
-        BasicClient::new(
+        let mut client = BasicClient::new(
             ClientId::new(client_id.to_string()),
             None,
-            AuthUrl::new(auth_url).unwrap(),
-            Some(TokenUrl::new(token_url).unwrap()),
+            auth_url,
+            Some(token_url),
         )
-        .set_device_authorization_url(DeviceAuthorizationUrl::new(device_auth_url).unwrap())
-        .set_redirect_uri(RedirectUrl::new(redirect_uri.to_string()).unwrap())
+        .set_device_authorization_url(device_auth_url);
+
+        if let Some(uri) = redirect_uri.map(str::trim).filter(|value| !value.is_empty()) {
+            let redirect = RedirectUrl::new(uri.to_string()).map_err(|error| {
+                anyhow::anyhow!("Invalid [storage.onedrive] redirect_uri '{}': {}", uri, error)
+            })?;
+            client = client.set_redirect_uri(redirect);
+        }
+        Ok(client)
     }
 
     pub async fn authenticate_device_flow(client: &BasicClient) -> Result<TokenData> {
@@ -676,7 +703,7 @@ mod tests {
             refresh_token: Some("test_refresh".to_string()),
             expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
         };
-        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let auth_client = auth::create_client("id", "common", None)?;
         let backend = OneDriveBackend::new(token_data, auth_client, None).with_base_url(server.uri());
 
         let response_body = serde_json::json!({
@@ -709,7 +736,7 @@ mod tests {
             refresh_token: Some("test_refresh".to_string()),
             expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
         };
-        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let auth_client = auth::create_client("id", "common", None).unwrap();
         OneDriveBackend::new(token_data, auth_client, None).with_base_url(server_uri.to_string())
     }
 
@@ -823,7 +850,7 @@ mod tests {
             expiry: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
         };
         save_token(&token_path, &token)?;
-        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let auth_client = auth::create_client("id", "common", None)?;
         let backend = OneDriveBackend::new(token, auth_client, Some(token_path));
         let result = backend.list_directory(&PathBuf::from("/")).await;
         assert!(result.is_err());
@@ -831,6 +858,17 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no refresh token"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_client_optional_redirect_uri() -> Result<()> {
+        assert!(auth::create_client("id", "common", None).is_ok());
+        assert!(auth::create_client("id", "common", Some("")).is_ok());
+        assert!(auth::create_client("id", "common", Some("   ")).is_ok());
+        assert!(auth::create_client("id", "common", Some("http://localhost:8080")).is_ok());
+        assert!(auth::create_client("id", "common", Some("not a url")).is_err());
+        assert!(auth::create_client("id", "", None).is_err());
         Ok(())
     }
 
@@ -879,7 +917,7 @@ mod tests {
             refresh_token: None,
             expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
         };
-        let auth_client = auth::create_client("id", "common", "http://localhost");
+        let auth_client = auth::create_client("id", "common", None)?;
         let backend = OneDriveBackend::new(token_data, auth_client, None).with_base_url(server.uri());
         let caps = backend.capabilities();
         assert!(!caps.shell && !caps.elevation && !caps.chmod && !caps.chown);
