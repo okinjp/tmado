@@ -4144,6 +4144,7 @@ mod tests {
         terminal.draw(|f| component.draw(f, f.area(), &mut app))?;
         let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("File Info: note.txt"));
+        assert!(text.contains("[x]"), "file info close button missing: {}", text);
         assert!(text.contains("Loading file info"));
         let bounds = popup_bounds(Rect::new(0, 0, 100, 25));
         let area = component.last_area().expect("popup area");
