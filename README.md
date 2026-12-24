@@ -69,6 +69,27 @@ cargo build --release
 
 生成されたバイナリは `target/release/tmado` です。
 
+### GitHub Release のバイナリ
+
+`v*` タグのリリース時に CI が Linux 向けのビルド済みバイナリを生成し、GitHub Release に添付します。
+
+- `tmado-<version>-linux-amd64.tar.gz`（x86_64）
+- `tmado-<version>-linux-arm64.tar.gz`（aarch64）
+- アーカイブには `tmado` / `README.md` / `LICENSE` / `NOTICE` / `tmado.toml.sample` を同梱
+- `SHA256SUMS` で検証できます
+
+```bash
+# 例: v0.1.1 の amd64 バイナリを取得する場合
+VERSION=0.1.1
+ARCH=amd64  # arm64 も選択可能
+
+curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
+curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf "tmado-${VERSION}-linux-${ARCH}.tar.gz"
+install -m 0755 "tmado-${VERSION}-linux-${ARCH}/tmado" ~/.local/bin/
+```
+
 ### 補助スクリプトでインストール
 
 ```bash
