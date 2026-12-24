@@ -397,7 +397,7 @@ impl StorageBackend for LocalBackend {
 #[cfg(unix)]
 fn resolve_user_name(uid: u32) -> Option<String> {
     use std::ffi::CStr;
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
     loop {
         let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -422,7 +422,7 @@ fn resolve_user_name(uid: u32) -> Option<String> {
 #[cfg(unix)]
 fn resolve_group_name(gid: u32) -> Option<String> {
     use std::ffi::CStr;
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
     loop {
         let mut group: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = std::ptr::null_mut();
@@ -656,7 +656,7 @@ fn resolve_uid(value: &str) -> Result<libc::uid_t> {
     }
     use std::ffi::CString;
     let raw = CString::new(value).map_err(|_| anyhow::anyhow!("Invalid owner name"))?;
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
     loop {
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -687,7 +687,7 @@ fn resolve_gid(value: &str) -> Result<libc::gid_t> {
     }
     use std::ffi::CString;
     let raw = CString::new(value).map_err(|_| anyhow::anyhow!("Invalid group name"))?;
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
     loop {
         let mut grp: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = std::ptr::null_mut();
