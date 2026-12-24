@@ -43,13 +43,17 @@ impl SearchEngine {
                         }
                     }
 
+                    if entry.is_symlink {
+                        continue;
+                    }
                     if max_file_bytes.map(|limit| limit > 0 && entry.size > limit).unwrap_or(false) {
                         continue;
                     }
-                    if let Ok(content) = backend.read_file(&entry.path).await {
-                        let content_str = String::from_utf8_lossy(&content);
-                        if content_str.contains(query) {
-                            results.push(entry.path);
+                    match backend.file_contains(&entry.path, query, &cancel_token).await {
+                        Ok(true) => results.push(entry.path),
+                        Ok(false) => {}
+                        Err(error) => {
+                            log::debug!("Search skipped {:?}: {}", entry.path, error);
                         }
                     }
                     if cancel_token.is_cancelled() { return Ok(results); }
@@ -112,4 +116,56 @@ mod tests {
         assert!(results[0].ends_with("a.txt"));
         Ok(())
     }
+    #[tokio::test]
+    async fn test_search_engine_matches_across_chunk_boundary() -> Result<()> {
+        let dir = tempdir()?;
+        let backend = LocalBackend;
+        let chunk = crate::core::SEARCH_CHUNK_SIZE as usize;
+        let mut content = vec![b'a'; chunk * 2];
+        let needle = b"needle-across-boundary";
+        let start = chunk - 5;
+        content[start..start + needle.len()].copy_from_slice(needle);
+        fs::write(dir.path().join("boundary.txt"), &content).await?;
+        let results = SearchEngine::search(
+            &backend,
+            &dir.path().to_path_buf(),
+            "needle-across-boundary",
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ends_with("boundary.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_search_engine_cancellation_and_binary_bytes() -> Result<()> {
+        let dir = tempdir()?;
+        let backend = LocalBackend;
+        fs::write(dir.path().join("binary.bin"), b"\xff\xfehello\x00world\xff").await?;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let results = SearchEngine::search(
+            &backend,
+            &dir.path().to_path_buf(),
+            "hello",
+            None,
+            cancel,
+        )
+        .await?;
+        assert!(results.is_empty());
+
+        let results = SearchEngine::search(
+            &backend,
+            &dir.path().to_path_buf(),
+            "hello",
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(results.len(), 1);
+        Ok(())
+    }
+
 }

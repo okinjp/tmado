@@ -212,6 +212,37 @@ pub fn expand_path(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub(crate) const SEARCH_CHUNK_SIZE: u64 = 256 * 1024;
+
+pub(crate) fn search_window_contains(tail: &[u8], chunk: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if tail.is_empty() {
+        return chunk
+            .windows(needle.len())
+            .any(|window| window == needle);
+    }
+    let mut combined = Vec::with_capacity(tail.len().saturating_add(chunk.len()));
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(chunk);
+    combined
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+pub(crate) fn update_search_tail(tail: &mut Vec<u8>, chunk: &[u8], overlap: usize) {
+    if overlap == 0 {
+        tail.clear();
+        return;
+    }
+    tail.extend_from_slice(chunk);
+    if tail.len() > overlap {
+        let drain = tail.len() - overlap;
+        tail.drain(..drain);
+    }
+}
+
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
     fn preview_policy(&self) -> PreviewPolicy {
@@ -248,6 +279,54 @@ pub trait StorageBackend: Send + Sync {
         tokio::select! {
             result = self.list_directory(path) => result,
             _ = cancel.cancelled() => anyhow::bail!("Directory loading cancelled"),
+        }
+    }
+
+    /// Cancellable streaming hash used by duplicate detection.
+    async fn hash_file_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        let hash = self.calculate_hash(path).await?;
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        Ok(hash)
+    }
+
+    /// Search a file for a byte query without loading the entire file into memory.
+    async fn file_contains(
+        &self,
+        path: &PathBuf,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        if query.is_empty() {
+            return Ok(true);
+        }
+        let needle = query.as_bytes();
+        let overlap = needle.len().saturating_sub(1);
+        let mut tail = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            if cancel.is_cancelled() {
+                anyhow::bail!("Operation cancelled");
+            }
+            let chunk = self
+                .read_range(path, offset, SEARCH_CHUNK_SIZE)
+                .await?;
+            if chunk.is_empty() {
+                return Ok(false);
+            }
+            if search_window_contains(&tail, &chunk, needle) {
+                return Ok(true);
+            }
+            update_search_tail(&mut tail, &chunk, overlap);
+            offset = offset.saturating_add(chunk.len() as u64);
         }
     }
     async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata>;

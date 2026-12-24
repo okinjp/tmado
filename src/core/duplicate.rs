@@ -40,7 +40,7 @@ impl DuplicateDetector {
                     if !entry.is_symlink {
                         stack.push(entry.path);
                     }
-                } else {
+                } else if !entry.is_symlink {
                     file_count += 1;
                     size_map.entry(entry.size).or_default().push(entry.path);
                     if let Some(ref tx) = progress_tx {
@@ -74,11 +74,29 @@ impl DuplicateDetector {
             for path in paths {
                 if cancel_token.is_cancelled() { return Ok(HashMap::new()); }
                 let scope = backend.scope_id_for_path(path);
-                let meta = backend.get_metadata(path).await?;
+                let meta = match backend.get_metadata(path).await {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        log::warn!("Duplicate scan skipped metadata for {:?}: {}", path, error);
+                        continue;
+                    }
+                };
                 let hash = if let Some(cached_hash) = self.cache.get_hash_scoped(&scope, path, meta.size, meta.modified) {
                     cached_hash
                 } else {
-                    let new_hash = backend.calculate_hash(path).await?;
+                    let new_hash = match backend
+                        .hash_file_cancellable(path, cancel_token.clone())
+                        .await
+                    {
+                        Ok(hash) => hash,
+                        Err(error) => {
+                            if cancel_token.is_cancelled() {
+                                return Ok(HashMap::new());
+                            }
+                            log::warn!("Duplicate scan skipped {:?}: {}", path, error);
+                            continue;
+                        }
+                    };
                     self.cache.update_hash_scoped(&scope, path, meta.size, meta.modified, &new_hash);
                     new_hash
                 };
@@ -145,4 +163,41 @@ mod tests {
         assert_eq!(duplicates.values().next().unwrap().len(), 2);
         Ok(())
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_duplicate_detector_skips_symlink_files() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("cache.db");
+        let cache = Cache::new(&db_path)?;
+        let detector = DuplicateDetector::new(cache);
+        let backend = LocalBackend;
+        let file1 = dir.path().join("file1.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&file1, b"same").await?;
+        std::os::unix::fs::symlink(&file1, &link)?;
+        let duplicates = detector
+            .find_duplicates(&backend, &dir.path().to_path_buf(), None, CancellationToken::new())
+            .await?;
+        assert!(duplicates.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_detector_cancellation() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("cache.db");
+        let cache = Cache::new(&db_path)?;
+        let detector = DuplicateDetector::new(cache);
+        let backend = LocalBackend;
+        fs::write(dir.path().join("a.txt"), b"same").await?;
+        fs::write(dir.path().join("b.txt"), b"same").await?;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let duplicates = detector
+            .find_duplicates(&backend, &dir.path().to_path_buf(), None, cancel)
+            .await?;
+        assert!(duplicates.is_empty());
+        Ok(())
+    }
+
 }

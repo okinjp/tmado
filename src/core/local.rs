@@ -3,6 +3,8 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 pub struct LocalBackend;
 
@@ -87,9 +89,66 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String> {
-        let content = fs::read(path).await?;
-        let hash = blake3::hash(&content).to_string();
-        Ok(hash)
+        self.hash_file_cancellable(path, CancellationToken::new()).await
+    }
+
+    async fn hash_file_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        let mut file = fs::File::open(path).await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            bail!("Not a regular file: {}", path.display());
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                bail!("Operation cancelled");
+            }
+            let n = file.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+        }
+        Ok(hasher.finalize().to_string())
+    }
+
+    async fn file_contains(
+        &self,
+        path: &PathBuf,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        if query.is_empty() {
+            return Ok(true);
+        }
+        let mut file = fs::File::open(path).await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            bail!("Not a regular file: {}", path.display());
+        }
+        let needle = query.as_bytes();
+        let overlap = needle.len().saturating_sub(1);
+        let mut tail = Vec::new();
+        let mut buffer = vec![0u8; super::SEARCH_CHUNK_SIZE as usize];
+        loop {
+            if cancel.is_cancelled() {
+                bail!("Operation cancelled");
+            }
+            let n = file.read(&mut buffer).await?;
+            if n == 0 {
+                return Ok(false);
+            }
+            let chunk = &buffer[..n];
+            if super::search_window_contains(&tail, chunk, needle) {
+                return Ok(true);
+            }
+            super::update_search_tail(&mut tail, chunk, overlap);
+        }
     }
 
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
