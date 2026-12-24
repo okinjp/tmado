@@ -35,40 +35,95 @@ pub fn default_token_path() -> Option<PathBuf> {
     crate::core::paths::token_path()
 }
 
+pub fn existing_token_path() -> Option<PathBuf> {
+    crate::core::paths::existing_token_path()
+}
+
 pub fn save_token(path: &std::path::Path, token: &TokenData) -> Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed to create OneDrive token directory {}",
+                parent.display()
+            )
+        })?;
     }
-    let content = serde_json::to_string_pretty(token)?;
+    let content = format!("{}\n", serde_json::to_string_pretty(token)?);
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        file.write_all(content.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-        file.sync_all()?;
+        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("onedrive_token.json");
+        let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(
+            ".{}.tmp.{}.{}",
+            file_name,
+            std::process::id(),
+            sequence
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .with_context(|| {
+                    format!(
+                        "Failed to create temporary OneDrive token file {}",
+                        tmp_path.display()
+                    )
+                })?;
+            file.write_all(content.as_bytes()).with_context(|| {
+                format!("Failed to write OneDrive token to {}", tmp_path.display())
+            })?;
+            file.flush().with_context(|| {
+                format!("Failed to write OneDrive token to {}", tmp_path.display())
+            })?;
+            file.sync_all().with_context(|| {
+                format!("Failed to sync OneDrive token to {}", tmp_path.display())
+            })?;
+            drop(file);
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "Failed to set permissions on OneDrive token {}",
+                        tmp_path.display()
+                    )
+                })?;
+            std::fs::rename(&tmp_path, path).with_context(|| {
+                format!(
+                    "Failed to move OneDrive token into place at {}",
+                    path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, format!("{}\n", content))?;
+        std::fs::write(path, content)
+            .with_context(|| format!("Failed to write OneDrive token to {}", path.display()))?;
     }
     Ok(())
 }
 
 pub fn load_token(path: &std::path::Path) -> Result<TokenData> {
-    let content = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content)?)
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read OneDrive token {}", path.display()))?;
+    serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse OneDrive token {}", path.display()))
 }
 
 #[derive(Clone, Debug)]
@@ -2312,6 +2367,45 @@ mod tests {
         let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(load_token(&path)?.access_token, "access");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_token_overwrites_read_only_existing_token() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state").join("token.json");
+        let token = TokenData {
+            access_token: "renewed".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            expiry: None,
+        };
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, b"old")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+        save_token(&path, &token)?;
+        assert_eq!(load_token(&path)?.access_token, "renewed");
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_token_error_includes_failed_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory")?;
+        let path = blocker.join("token.json");
+        let token = TokenData {
+            access_token: "access".to_string(),
+            refresh_token: None,
+            expiry: None,
+        };
+        let error = save_token(&path, &token).unwrap_err();
+        let message = format!("{:#}", error);
+        assert!(message.contains("Failed to create OneDrive token directory"));
+        assert!(message.contains("blocked"));
         Ok(())
     }
 
