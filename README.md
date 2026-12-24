@@ -79,8 +79,8 @@ cargo build --release
 - `SHA256SUMS` で検証できます
 
 ```bash
-# 例: v0.1.1 の amd64 バイナリを取得する場合
-VERSION=0.1.1
+# 例: v0.1.2 の amd64 バイナリを取得する場合
+VERSION=0.1.2
 ARCH=amd64  # arm64 も選択可能
 
 curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
