@@ -658,6 +658,12 @@ pub mod auth {
                 ),
             })?;
 
+        log::debug!(
+            "OneDrive device flow started: verification_uri={:?}, expires_in={}s, interval={}s",
+            device_auth_res.verification_uri(),
+            device_auth_res.expires_in().as_secs(),
+            device_auth_res.interval().as_secs()
+        );
         eprintln!(
             "Browse to: {}\nAnd enter code: {}",
             device_auth_res.verification_uri().to_string(),
