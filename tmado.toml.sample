@@ -26,8 +26,9 @@ image_background = "Checkerboard"
 default_path = "."
 
 [storage.onedrive]
-# Azure AD Application Client ID / tenant
-client_id = "00000000-0000-0000-0000-000000000000"
+# Azure AD Application (client) ID / tenant
+# Create an app registration in Microsoft Entra ID and enable public client flows.
+client_id = ""
 tenant_id = "common"
 redirect_uri = "http://localhost:8080"
 

@@ -620,7 +620,16 @@ pub mod auth {
             .add_scope(oauth2::Scope::new("files.readwrite.all".to_string()))
             .add_scope(oauth2::Scope::new("offline_access".to_string()))
             .request_async(oauth2::reqwest::async_http_client)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                oauth2::RequestTokenError::ServerResponse(response) => {
+                    anyhow::anyhow!("OneDrive device-code request failed: {}", response)
+                }
+                other => anyhow::anyhow!(
+                    "OneDrive device-code request failed: {:#}",
+                    anyhow::Error::new(other)
+                ),
+            })?;
 
         eprintln!(
             "Browse to: {}\nAnd enter code: {}",
@@ -631,7 +640,16 @@ pub mod auth {
         let token_res = client
             .exchange_device_access_token(&device_auth_res)
             .request_async(oauth2::reqwest::async_http_client, tokio::time::sleep, None)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                oauth2::RequestTokenError::ServerResponse(response) => {
+                    anyhow::anyhow!("OneDrive token request failed: {}", response)
+                }
+                other => anyhow::anyhow!(
+                    "OneDrive token request failed: {:#}",
+                    anyhow::Error::new(other)
+                ),
+            })?;
 
         Ok(TokenData {
             access_token: token_res.access_token().secret().to_string(),

@@ -342,7 +342,11 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
             anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
         };
         let auth_client = crate::core::onedrive::auth::create_client(
-            &config.storage.onedrive.client_id,
+            config
+                .storage
+                .onedrive
+                .configured_client_id()
+                .ok_or_else(|| anyhow::anyhow!("OneDrive client_id is not configured; set [storage.onedrive] client_id in tmado.toml or the user config"))?,
             &config.storage.onedrive.tenant_id,
             &config.storage.onedrive.redirect_uri
         );
@@ -863,7 +867,11 @@ impl App {
                 anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
             };
             let auth_client = crate::core::onedrive::auth::create_client(
-                &self.config.storage.onedrive.client_id,
+                self.config
+                    .storage
+                    .onedrive
+                    .configured_client_id()
+                    .ok_or_else(|| anyhow::anyhow!("OneDrive client_id is not configured; set [storage.onedrive] client_id in tmado.toml or the user config"))?,
                 &self.config.storage.onedrive.tenant_id,
                 &self.config.storage.onedrive.redirect_uri
             );

@@ -70,7 +70,7 @@
 # default_path = "."
 #
 # [storage.onedrive]
-# client_id = "common"
+# client_id = "<azure-app-client-id>"      # Azure AD application (client) ID
 # tenant_id = "common"
 # redirect_uri = "http://localhost:8080"
 #

@@ -78,8 +78,17 @@ async fn main() -> anyhow::Result<()> {
 
     if args.onedrive_auth {
         let config = core::config::Config::load(args.config.clone());
+        let client_id = config
+            .storage
+            .onedrive
+            .configured_client_id()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "OneDrive client_id is not configured. Set [storage.onedrive] client_id to your Azure AD application (client) ID in tmado.toml or the user config before running --onedrive-auth."
+                )
+            })?;
         let auth_client = core::onedrive::auth::create_client(
-            &config.storage.onedrive.client_id,
+            client_id,
             &config.storage.onedrive.tenant_id,
             &config.storage.onedrive.redirect_uri,
         );

@@ -242,7 +242,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 - CLI からデバイスフロー認証を実行できる: `tmado --onedrive-auth`。
 - トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時 `~/.local/state/tmado/onedrive_token.json`）に `0600` で保存され、`od://` パスを開く際に読み込まれる。
-- 認証には `[storage.onedrive]` の `client_id` / `tenant_id` / `redirect_uri` 設定を使用する。
+- 認証には `[storage.onedrive]` の `client_id` / `tenant_id` / `redirect_uri` 設定を使用する。`client_id` は Azure AD アプリ登録で取得した値が必要で、空・`common`・サンプルのプレースホルダは認証前に明示エラーにする。認証サーバーのエラーは `error` / `error_description` を含めて表示する。
 
 ## キャッシュ・状態データ
 

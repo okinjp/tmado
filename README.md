@@ -124,9 +124,22 @@ tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 
 OneDrive を `od://` で利用する前に、設定ファイルの `[storage.onedrive]` に Azure AD アプリの `client_id` / `tenant_id` を設定し、デバイスフローで認証します。
 
+1. Microsoft Entra ID（Azure portal）でアプリを登録し、アプリケーション（クライアント）ID を取得する
+2. アプリの認証設定で「パブリック クライアント フローを許可する」を有効にする
+3. `tmado.toml`（または `~/.config/tmado/config.toml`）に設定する
+
+```toml
+[storage.onedrive]
+client_id = "your-azure-app-client-id"
+tenant_id = "common"   # 組織専用ならテナント ID、個人アカウント中心なら consumers など
+redirect_uri = "http://localhost:8080"
+```
+
 ```bash
 tmado --onedrive-auth
 ```
+
+`client_id` 未設定のまま実行した場合や認証サーバーがエラーを返した場合は、原因が分かるエラーメッセージが表示されます。
 
 認証に成功するとトークンが保存されます。保存先は `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は `~/.local/state/tmado/onedrive_token.json`）で、Unix では `0600` 権限で作成されます。
 
@@ -349,7 +362,7 @@ marquee_max_cycles = 2
 | キー | 既定値 | 説明 |
 |---|---:|---|
 | `storage.local.default_path` | `"."` | Local の開始パス |
-| `storage.onedrive.client_id` | - | Azure AD アプリのクライアント ID。利用時に設定必須 |
+| `storage.onedrive.client_id` | `""` | Azure AD アプリのクライアント ID。認証・利用時に設定必須 |
 | `storage.onedrive.tenant_id` | `"common"` | Azure AD テナント ID |
 | `storage.onedrive.redirect_uri` | `"http://localhost:8080"` | リダイレクト URI |
 | `storage.ssh.default_path` | `"."` | `--ssh` でパス省略時のリモート開始パス |
@@ -483,7 +496,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 
 - **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
 - **SSH 接続できない**: 事前に `ssh <host>` で接続確認してください。パスワード入力は tmado 内で行わないため、鍵や ssh-agent を設定します
-- **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` / `tenant_id` が Azure AD アプリの値になっているか確認してください
+- **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
 - **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
 - **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json` を削除して `tmado --onedrive-auth` を再実行してください
 - **設定ファイルを初期状態に戻したい**: ユーザー設定ファイルを削除するか、`--config` で別ファイルを指定してください

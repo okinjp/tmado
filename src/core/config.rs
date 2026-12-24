@@ -305,9 +305,26 @@ impl Default for OneDriveConfig {
     }
 }
 
-fn default_onedrive_client_id() -> String { "common".to_string() } // Placeholder
+fn default_onedrive_client_id() -> String { String::new() }
 fn default_onedrive_tenant_id() -> String { "common".to_string() }
 fn default_onedrive_redirect_uri() -> String { "http://localhost:8080".to_string() }
+
+impl OneDriveConfig {
+    /// Returns a configured Azure AD application (client) ID, rejecting empty
+    /// values and the placeholder values shipped in sample configs.
+    pub fn configured_client_id(&self) -> Option<&str> {
+        let value = self.client_id.trim();
+        if value.is_empty()
+            || value.eq_ignore_ascii_case("common")
+            || value == "00000000-0000-0000-0000-000000000000"
+            || value.eq_ignore_ascii_case("your-microsoft-client-id")
+        {
+            None
+        } else {
+            Some(value)
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SshConfig {
@@ -928,6 +945,26 @@ mod tests {
         assert_eq!(remote.delay_ms, 500);
         assert_eq!(remote.prefetch_neighbors, 1);
         assert_eq!(remote.max_pixels, 16_777_216);
+    }
+
+    #[test]
+    fn test_onedrive_configured_client_id_rejects_placeholders() {
+        let mut config = OneDriveConfig::default();
+        assert_eq!(config.configured_client_id(), None);
+        for placeholder in [
+            "common",
+            "  ",
+            "00000000-0000-0000-0000-000000000000",
+            "your-microsoft-client-id",
+        ] {
+            config.client_id = placeholder.to_string();
+            assert_eq!(config.configured_client_id(), None, "placeholder: {placeholder}");
+        }
+        config.client_id = " 12345678-1234-1234-1234-123456789abc ".to_string();
+        assert_eq!(
+            config.configured_client_id(),
+            Some("12345678-1234-1234-1234-123456789abc")
+        );
     }
 
     #[test]
