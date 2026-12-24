@@ -275,6 +275,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 
 - zip / tar / tar.gz の内容一覧をプレビューできます
 - ZIP は Central Directory を固定予算（読み取り 512 KiB、最大 1,000 エントリ、出力 128 KiB）で段階的に読み込みます。上限に達した場合は `... (truncated)` を表示します
+- tar / tar.gz は圧縮入力 1 MiB・展開後 1 MiB・最大 1,000 エントリ・出力 128 KiB の予算内で一覧を取得し、上限到達時は `... (truncated)` を表示します。不正なアーカイブはエラー表示になります
 - ZIP64 とマルチディスク ZIP は未対応です
 
 ### ファイル情報ポップアップ

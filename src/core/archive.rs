@@ -26,9 +26,9 @@ pub async fn list_archive_contents_cancellable(
 
     match ext.as_str() {
         "zip" => list_zip_contents(backend, path, size, cancel).await,
-        "tar" => list_tar_contents(backend, path, size).await,
+        "tar" => list_tar_contents(backend, path, size, cancel).await,
         "gz" | "tgz" if path.to_string_lossy().ends_with(".tar.gz") || ext == "tgz" => {
-            list_tar_gz_contents(backend, path, size).await
+            list_tar_gz_contents(backend, path, size, cancel).await
         }
         _ => Err(anyhow!("Unsupported archive format")),
     }
@@ -41,6 +41,10 @@ const ZIP_CD_CHUNK_SIZE: u64 = 64 * 1024;
 const ZIP_CD_READ_BUDGET: u64 = 512 * 1024;
 const ZIP_MAX_ENTRIES: usize = 1000;
 const ZIP_OUTPUT_BUDGET: usize = 128 * 1024;
+const ARCHIVE_MAX_ENTRIES: usize = 1000;
+const ARCHIVE_OUTPUT_BUDGET: usize = 128 * 1024;
+const TAR_COMPRESSED_READ_LIMIT: u64 = 1024 * 1024;
+const TAR_DECOMPRESSED_LIMIT: usize = 1024 * 1024;
 
 struct ZipCdReader<'a> {
     backend: &'a dyn StorageBackend,
@@ -247,74 +251,203 @@ async fn list_zip_contents(
     }
 }
 
+fn push_archive_entry(
+    out: &mut String,
+    entries: &mut usize,
+    name: &str,
+) -> bool {
+    if *entries >= ARCHIVE_MAX_ENTRIES
+        || out
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(1)
+            > ARCHIVE_OUTPUT_BUDGET
+    {
+        return false;
+    }
+    out.push_str(name);
+    out.push('\n');
+    *entries += 1;
+    true
+}
+
 async fn list_tar_contents(
     backend: &dyn StorageBackend,
     path: &PathBuf,
-    _size: u64,
+    size: u64,
+    cancel: &CancellationToken,
 ) -> Result<String> {
-    // Read first 1MB for preview
-    let data = backend.read_range(path, 0, 1024 * 1024).await?;
+    if cancel.is_cancelled() {
+        anyhow::bail!("Archive preview cancelled");
+    }
+    let read_len = size.min(TAR_COMPRESSED_READ_LIMIT);
+    let data = backend.read_range(path, 0, read_len).await?;
+    let input_truncated = size > data.len() as u64;
     let mut archive = tar::Archive::new(&data[..]);
     let mut out = String::new();
-    
-    for entry in archive.entries()? {
-        let entry = entry?;
-        let path = entry.path()?;
-        out.push_str(&format!("{}\n", path.display()));
-        if out.lines().count() > 1000 {
-            out.push_str("... (truncated)\n");
-            break;
+    let mut entries = 0usize;
+    let mut truncated = false;
+
+    match archive.entries() {
+        Ok(iter) => {
+            for entry in iter {
+                if cancel.is_cancelled() {
+                    anyhow::bail!("Archive preview cancelled");
+                }
+                match entry {
+                    Ok(entry) => {
+                        let entry_path = match entry.path() {
+                            Ok(p) => p.display().to_string(),
+                            Err(error) => {
+                                if input_truncated {
+                                    truncated = true;
+                                    break;
+                                }
+                                return Err(anyhow!("Invalid TAR entry: {}", error));
+                            }
+                        };
+                        if !push_archive_entry(&mut out, &mut entries, &entry_path) {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if input_truncated {
+                            truncated = true;
+                            break;
+                        }
+                        return Err(anyhow!("Invalid TAR archive: {}", error));
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            if input_truncated {
+                truncated = true;
+            } else {
+                return Err(anyhow!("Invalid TAR archive: {}", error));
+            }
         }
     }
-    
-    Ok(out)
+
+    if truncated {
+        out.push_str("... (truncated)\n");
+    }
+    if out.is_empty() {
+        if truncated {
+            Ok("... (truncated)\n".to_string())
+        } else {
+            Ok("Archive is empty".to_string())
+        }
+    } else {
+        Ok(out)
+    }
 }
 
 async fn list_tar_gz_contents(
     backend: &dyn StorageBackend,
     path: &PathBuf,
-    _size: u64,
+    size: u64,
+    cancel: &CancellationToken,
 ) -> Result<String> {
-    // For tar.gz, we need to decompress.
-    // Reading 1MB of compressed data might be enough for a good preview.
-    let data = backend.read_range(path, 0, 1024 * 1024).await?;
-    let mut decoder = flate2::read::GzDecoder::new(&data[..]);
-    
-    // We can't use tar::Archive::entries directly on a partial GzDecoder because it might end mid-block.
-    // But we can try to read as much as possible.
-    let mut decompressed = Vec::new();
-    let _ = decoder.read_to_end(&mut decompressed);
-    
-    if decompressed.is_empty() {
-        return Ok("Failed to decompress .tar.gz (data might be invalid)".to_string());
+    if cancel.is_cancelled() {
+        anyhow::bail!("Archive preview cancelled");
     }
-    
-    let mut archive = tar::Archive::new(&decompressed[..]);
-    let mut out = String::new();
-    
-    match archive.entries() {
-        Ok(entries) => {
-            for entry in entries {
-                if let Ok(entry) = entry {
-                    if let Ok(path) = entry.path() {
-                        out.push_str(&format!("{}\n", path.display()));
-                    }
-                } else {
+    let read_len = size.min(TAR_COMPRESSED_READ_LIMIT);
+    let data = backend.read_range(path, 0, read_len).await?;
+    let compressed_truncated = size > data.len() as u64;
+    let mut decoder = flate2::read::GzDecoder::new(&data[..]).take(TAR_DECOMPRESSED_LIMIT as u64 + 1);
+    let mut decompressed = Vec::new();
+    let mut read_error = None;
+    let mut decompressed_truncated = false;
+    let mut buffer = [0u8; 16 * 1024];
+
+    loop {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Archive preview cancelled");
+        }
+        match decoder.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                if decompressed.len().saturating_add(n) > TAR_DECOMPRESSED_LIMIT {
+                    let remaining = TAR_DECOMPRESSED_LIMIT.saturating_sub(decompressed.len());
+                    decompressed.extend_from_slice(&buffer[..remaining]);
+                    decompressed_truncated = true;
                     break;
                 }
-                if out.lines().count() > 1000 {
-                    out.push_str("... (truncated)\n");
-                    break;
+                decompressed.extend_from_slice(&buffer[..n]);
+            }
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
+    }
+
+    let input_truncated = compressed_truncated || decompressed_truncated;
+    if let Some(error) = read_error {
+        if !input_truncated {
+            return Err(anyhow!("Failed to decompress .tar.gz: {}", error));
+        }
+    }
+    if decompressed.is_empty() {
+        return Err(anyhow!(
+            "Failed to decompress .tar.gz (data might be invalid or truncated)"
+        ));
+    }
+
+    let mut archive = tar::Archive::new(&decompressed[..]);
+    let mut out = String::new();
+    let mut entries = 0usize;
+    let mut truncated = input_truncated;
+
+    match archive.entries() {
+        Ok(iter) => {
+            for entry in iter {
+                if cancel.is_cancelled() {
+                    anyhow::bail!("Archive preview cancelled");
+                }
+                match entry {
+                    Ok(entry) => {
+                        let entry_path = match entry.path() {
+                            Ok(p) => p.display().to_string(),
+                            Err(error) => {
+                                if truncated {
+                                    break;
+                                }
+                                return Err(anyhow!("Invalid TAR entry in .tar.gz: {}", error));
+                            }
+                        };
+                        if !push_archive_entry(&mut out, &mut entries, &entry_path) {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if truncated {
+                            break;
+                        }
+                        return Err(anyhow!("Invalid TAR archive in .tar.gz: {}", error));
+                    }
                 }
             }
         }
-        Err(_) => {
-            out.push_str("Failed to parse TAR inside GZ (partial data)\n");
+        Err(error) => {
+            if !truncated {
+                return Err(anyhow!("Invalid TAR archive in .tar.gz: {}", error));
+            }
         }
     }
-    
+
+    if truncated {
+        out.push_str("... (truncated)\n");
+    }
     if out.is_empty() {
-        Ok("Failed to preview .tar.gz (data might be too large or invalid)".to_string())
+        if truncated {
+            Ok("... (truncated)\n".to_string())
+        } else {
+            Ok("Archive is empty".to_string())
+        }
     } else {
         Ok(out)
     }
@@ -369,7 +502,7 @@ mod tests {
 
         let backend = LocalBackend;
         let size = std::fs::metadata(&tar_path)?.len();
-        let contents = list_tar_contents(&backend, &tar_path, size).await?;
+        let contents = list_archive_contents(&backend, &tar_path, size).await?;
         
         assert!(contents.contains("test.txt"));
         Ok(())
@@ -504,6 +637,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("cancelled"));
+        Ok(())
+    }
+
+
+    #[tokio::test]
+    async fn test_tar_gz_limits_and_invalid_data() -> Result<()> {
+        let dir = tempdir()?;
+        let tar_gz_path = dir.path().join("bomb.tar.gz");
+        {
+            let file = File::create(&tar_gz_path)?;
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_path("big.bin")?;
+            header.set_size(4 * 1024 * 1024);
+            header.set_cksum();
+            let data = vec![0u8; 4 * 1024 * 1024];
+            builder.append(&header, data.as_slice())?;
+            builder.finish()?;
+        }
+        let valid_size = std::fs::metadata(&tar_gz_path)?.len();
+        assert!(valid_size < TAR_COMPRESSED_READ_LIMIT);
+        let cancel = CancellationToken::new();
+        let list = list_archive_contents(&LocalBackend, &tar_gz_path, valid_size).await?;
+        assert!(list.contains("big.bin"), "list was: {}", list);
+        assert!(list.contains("... (truncated)"));
+
+        let invalid_path = dir.path().join("invalid.tar.gz");
+        std::fs::write(&invalid_path, b"not a gzip stream")?;
+        let size = std::fs::metadata(&invalid_path)?.len();
+        let result = list_archive_contents(&LocalBackend, &invalid_path, size).await;
+        assert!(result.is_err());
+        assert!(list_tar_gz_contents(&LocalBackend, &tar_gz_path, valid_size, &cancel).await.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tar_large_input_truncated() -> Result<()> {
+        let dir = tempdir()?;
+        let tar_path = dir.path().join("large.tar");
+        {
+            let file = File::create(&tar_path)?;
+            let mut builder = tar::Builder::new(file);
+            let mut header = tar::Header::new_gnu();
+            header.set_path("large.bin")?;
+            header.set_size(2 * 1024 * 1024);
+            header.set_cksum();
+            let data = vec![0u8; 2 * 1024 * 1024];
+            builder.append(&header, data.as_slice())?;
+            builder.finish()?;
+        }
+        let size = std::fs::metadata(&tar_path)?.len();
+        assert!(size > TAR_COMPRESSED_READ_LIMIT);
+        let contents = list_archive_contents(&LocalBackend, &tar_path, size).await?;
+        assert!(contents.contains("large.bin"));
+        assert!(contents.contains("... (truncated)"));
         Ok(())
     }
 
