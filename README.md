@@ -272,6 +272,12 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 - **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません
 - **ステータスバーの `[h] Guide` / `[R/F5] Refresh`**: クリックで Guide 表示 / 再取得
 
+### アーカイブプレビュー
+
+- zip / tar / tar.gz の内容一覧をプレビューできます
+- ZIP は Central Directory を固定予算（読み取り 512 KiB、最大 1,000 エントリ、出力 128 KiB）で段階的に読み込みます。上限に達した場合は `... (truncated)` を表示します
+- ZIP64 とマルチディスク ZIP は未対応です
+
 ### ファイル情報ポップアップ
 
 - Explorer / Search Results / Duplicates / Preview で `i`、または右クリックメニューの `Info` で表示します

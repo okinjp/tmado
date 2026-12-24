@@ -47,7 +47,7 @@ src/
     paths.rs         XDG キャッシュ・状態データパス解決
     config.rs        設定読み込み、既定値、初回サンプル生成
     action.rs        Shell Action のプレースホルダ展開
-    archive.rs       zip / tar / tar.gz 一覧
+    archive.rs       zip / tar / tar.gz 一覧（zip は予算付き Central Directory 読み取り）
     file_info.rs     ファイル情報・フォーマッタ
     terminal.rs      PTY + vt100 ターミナルセッション
   tui/

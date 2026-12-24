@@ -3496,7 +3496,14 @@ impl App {
                             }
                             }
                         } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
-                            match crate::core::archive::list_archive_contents(backend.as_ref(), &path, meta.size).await {
+                            match crate::core::archive::list_archive_contents_cancellable(
+                                backend.as_ref(),
+                                &path,
+                                meta.size,
+                                &token,
+                            )
+                            .await
+                            {
                                 Ok(content) => PreviewData::Text(content),
                                 Err(e) => PreviewData::Text(format!("Failed to preview archive: {}", e)),
                             }
