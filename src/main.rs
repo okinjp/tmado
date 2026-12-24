@@ -8,6 +8,10 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
+    /// Path to start exploring from (positional alternative to --path)
+    #[arg(value_name = "PATH", conflicts_with = "path")]
+    path_arg: Option<PathBuf>,
+
     /// Path to start exploring from
     #[arg(short, long, default_value = ".")]
     path: PathBuf,
@@ -57,6 +61,14 @@ struct Args {
     ssh_jump: Option<String>,
 }
 
+impl Args {
+    fn start_path(&self) -> PathBuf {
+        self.path_arg
+            .clone()
+            .unwrap_or_else(|| self.path.clone())
+    }
+}
+
 #[cfg(debug_assertions)]
 fn init_logger(path: PathBuf) -> anyhow::Result<()> {
     let file = std::fs::File::create(path)?;
@@ -71,8 +83,8 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     
     #[cfg(debug_assertions)]
-    if let Some(log_path) = args.debug_log {
-        init_logger(log_path)?;
+    if let Some(ref log_path) = args.debug_log {
+        init_logger(log_path.clone())?;
         log::debug!("Logger initialized");
     }
 
@@ -103,7 +115,10 @@ async fn main() -> anyhow::Result<()> {
         let token_path = core::onedrive::default_token_path()
             .ok_or_else(|| anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)"))?;
         core::onedrive::save_token(&token_path, &token)?;
-        println!("OneDrive authentication succeeded. Token saved to {}", token_path.display());
+        println!(
+            "OneDrive authentication succeeded. Token saved to {}\nOpen od:// in tmado to browse OneDrive for Business, SharePoint sites, and shared files (for example: tmado --path od://).",
+            token_path.display()
+        );
         return Ok(());
     }
 
@@ -115,8 +130,9 @@ async fn main() -> anyhow::Result<()> {
         identity_file: args.ssh_identity.clone(),
         jump_host: args.ssh_jump.clone(),
     };
+    let start_path = args.start_path();
     let ssh_start = ssh_cli.destination.is_some()
-        || args.path.to_string_lossy().starts_with("ssh://");
+        || start_path.to_string_lossy().starts_with("ssh://");
 
     // The local RPC server is opt-in and is never exposed in SSH remote filer mode.
     if args.rpc {
@@ -130,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    if let Err(e) = tui::run_tui(args.path, args.yes, args.config, ssh_cli).await {
+    if let Err(e) = tui::run_tui(start_path, args.yes, args.config, ssh_cli).await {
         log::error!("Application error: {:?}", e);
         return Err(e);
     }
@@ -147,7 +163,16 @@ mod tests {
     fn test_parse_onedrive_auth_flag() {
         let args = Args::try_parse_from(["tmado", "--onedrive-auth"]).unwrap();
         assert!(args.onedrive_auth);
-        assert_eq!(args.path, PathBuf::from("."));
+        assert_eq!(args.start_path(), PathBuf::from("."));
+    }
+
+    #[test]
+    fn test_parse_positional_path_and_conflict_with_option() {
+        let args = Args::try_parse_from(["tmado", "/srv/data"]).unwrap();
+        assert_eq!(args.start_path(), PathBuf::from("/srv/data"));
+        let args = Args::try_parse_from(["tmado", "od://"]).unwrap();
+        assert_eq!(args.start_path(), PathBuf::from("od://"));
+        assert!(Args::try_parse_from(["tmado", "/srv/data", "--path", "/other"]).is_err());
     }
 
     #[test]

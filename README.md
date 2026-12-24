@@ -62,14 +62,18 @@ cargo build --release
 
 ```bash
 tmado
+tmado /path/to/dir
 tmado --path /path/to/dir
-tmado --yes --path /path/to/dir
+tmado --yes /path/to/dir
 ```
+
+`PATH` は `--path` を付けずに位置引数としても指定できます（`-p` / `--path` との併用はできません）。
 
 主な起動オプション:
 
 | オプション | 説明 |
 |---|---|
+| `[PATH]` | 開始パスを位置引数で指定（例: `tmado od://`） |
 | `-p, --path <PATH>` | 開始パス（既定: `.`）。`ssh://...`、`od://...`、`rc://...` も指定可能 |
 | `-y, --yes` | 終了確認をスキップする |
 | `-c, --config <PATH>` | 使用する設定ファイルを明示指定する |
