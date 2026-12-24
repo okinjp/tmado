@@ -24,7 +24,7 @@
 | ローカル→SSH への切替 | `Go to Path` で `ssh://` | `navigate_to` 内で `SshBackend::connect`（SSH接続/SFTP realpath）を await。接続完了まで無表示 |
 | 削除 (`delete_marked`) | Duplicates `x` | マーク済みパスごとに `backend.delete_file` を UI で順次 await。**TaskManager ではなく App メソッド直実行**で、進捗・Tasks履歴・キャンセル・失敗詳細の対象外。最後に `refresh().await` もブロック |
 | スマートマーク (`mark_smart`) | Duplicates `N`/`O` | グループ内パスごとに `backend.get_metadata` を UI で await。Task ではなく、リモートで件数分の往復が発生し進捗・キャンセル・失敗詳細の対象外 |
-| パス補完 | InputBox `Tab` → `complete_path` | ローカル `std::fs::read_dir` を同期実行。通常は軽いが NFS/ネットワークマウント等で遅延し得る |
+| パス補完 | InputBox 入力変更 → `request_path_suggestions` | Local は `spawn_blocking`、SSH等はバックエンド `list_directory` をデバウンス付きで非同期実行し、候補一覧に `Loading...` を表示（`docs/path-jump-design.md`） |
 | Terminal/Edit の開始 | `open_in_editor` / Action 実行 / Terminal タスク開始 | ローカルPTY上で `ssh -tt` 等を起動する。接続・認証・シェル起動完了まで Terminal ペインは空で、ローディング表示がない（ログイン/ProxyJump/鍵タッチ待ちで数秒かかることがある） |
 | 起動時の SSH 接続 | `App::new_with_options`（`run_tui` の alternate screen 前） | `SshBackend::connect` の完了まで画面に何も出ない（ターミナルに戻りカーソルだけ） |
 
@@ -257,7 +257,7 @@ pub enum BackendEvent {
 | 高 | マーク済み削除 (`delete_marked` / Duplicates `x`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・履歴・失敗詳細がなく、最後の refresh もブロック | **TaskManager の組み込み `TaskKind::DeleteFiles`** として実行（§4.1）。`StorageBackend::delete_file` を使用し、進捗/キャンセル/履歴/失敗詳細/完了後クリーンアップを Action Task と同じ枠組みで提供。UI は即 return |
 | 高 | スマートマーク (`mark_smart` / Duplicates `N`/`O`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・失敗詳細がなく、リモートでは件数分の metadata 往復で UI が止まる | **TaskManager の組み込み `TaskKind::SmartMark`** として実行（§4.2）。進捗・キャンセル・失敗詳細・Tasks履歴を提供し、完了時に `marked_paths` 更新 |
 | 中 | Terminal/Edit 開始（SSH/エディタ起動） | Terminal ペインが空のまま無表示 | Terminal 出力が一定時間（例: 150ms）届かない場合に中央へ `Starting terminal...` / `Connecting...` を表示。1バイトでも出力が来たら通常描画へ。`TerminalSession` に `started_at` を持たせる |
-| 中 | パス補完 (`complete_path`) | `std::fs::read_dir` 同期実行 | `spawn_blocking` 化し、InputBox に `Completing...` を表示（遅延時のみでも可）。SSHモードの補完は将来リモート対応 |
+| 中 | パス補完 (`request_path_suggestions`) | 以前は `std::fs::read_dir` 同期実行 | **対応済み**: `spawn_blocking` / バックエンド非同期 + デバウンス + キャンセル + 候補一覧（`docs/path-jump-design.md`） |
 | 低 | 起動時 SSH 接続 | alternate screen 前に無表示 | stderr に1行の接続中メッセージを表示（スピナー不要） |
 | 低 | ActionRunner の大量選択コマンド生成 | 大量選択時に CPU 消費 | 通常は軽微。必要なら実行前に Activity を出すが MVP 対象外 |
 | 対象外 | Preview 読み込み・画像デコード/エンコード・ハイライト | 既に Loading あり | 既存維持。ローディング表示の文言/スピナーを共通 Activity と統一するかは任意 |
@@ -392,7 +392,7 @@ pub enum TaskData {
 | マーク済み削除 / スマートマーク | **Task** (`DeleteFiles` / `SmartMark`) | 複数 I/O・状態変更・キャンセル/失敗詳細/履歴が有用 |
 | Action / Terminal / BulkAction | 既存 Task | 変更なし |
 | キーワード検索 / 重複探索 | 既存 Task | 変更なし |
-| パス補完 (`complete_path`) | Activity（または短時間の `spawn_blocking`） | InputBox 内の補助操作。Tasks 履歴には不向き。遅延時のみ `Completing...` 表示 |
+| パス補完 (`request_path_suggestions`) | InputBox 内の候補一覧 + `Loading...` | 非同期デバウンス + キャンセルで実装済み。Tasks 履歴には不向き（`docs/path-jump-design.md`） |
 | ローカルパスの `canonicalize` / `std::fs::metadata` フォールバック | `spawn_blocking` またはバックグラウンド化 | NFS 等で遅延し得る。ローカル操作の補助であり Task 履歴は不要 |
 | Terminal/Edit 開始の SSH 接続待ち | Preview 内プレースホルダ | Task 自体は既に Terminal class。起動待ちの可視化のみ |
 | 起動時の SSH 接続 | alternate screen 前の stderr メッセージ | TUI 起動前で TaskManager 管理外 |
@@ -454,7 +454,7 @@ pub enum TaskData {
   ディレクトリロード、失敗時の旧状態維持。
 - Terminal/Edit 起動直後は一定時間後に `Starting terminal...` が表示され、
   最初の出力で消えること。既存の Terminal 入力/デタッチに回帰がないこと。
-- パス補完が UI をブロックしないこと（spawn_blocking 化した場合）。
+- パス補完が UI をブロックしないこと（`spawn_blocking` / バックエンド非同期 + デバウンス + キャンセル）。
 
 ### 5.4 回帰
 
@@ -469,7 +469,7 @@ pub enum TaskData {
 3. `TaskKind::DeleteFiles` / `TaskKind::SmartMark` の TaskManager 統合
    （進捗・部分結果/マーク結果・キャンセル・クリーンアップ）+ テスト
 4. Terminal 起動プレースホルダ + テスト
-5. ローカル→SSH 接続 Activity / 起動時 stderr メッセージ、パス補完の spawn_blocking 化
+5. ローカル→SSH 接続 Activity / 起動時 stderr メッセージ（パス補完の非同期化は `docs/path-jump-design.md` で対応済み）
 6. Guide / README / GEMINI 更新、狭い画面・回帰テスト・手動確認
 
 ## 7. 対象外 / 将来

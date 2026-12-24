@@ -410,10 +410,7 @@ impl ActionMenuComponent {
                 }
             }
             ContextMenuAction::GoToPath => {
-                app.input_mode = InputMode::Path;
-                app.input_value = app.current_dir.to_string_lossy().to_string();
-                app.completions.clear();
-                app.completion_index = None;
+                app.start_path_input();
                 Message::Consume
             }
             ContextMenuAction::TaskHistory => {

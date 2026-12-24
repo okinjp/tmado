@@ -21,6 +21,7 @@ pub enum StatusBarAction {
     Consume,
     OpenGuide,
     Refresh,
+    OpenPathInput,
 }
 
 pub struct StatusBarComponent;
@@ -66,6 +67,11 @@ impl StatusBarComponent {
         if let Some(rect) = app.ui_layout.status_guide_rect {
             if rect_contains(rect, x, y) {
                 return StatusBarAction::OpenGuide;
+            }
+        }
+        if let Some(rect) = app.ui_layout.status_dir_rect {
+            if rect_contains(rect, x, y) {
+                return StatusBarAction::OpenPathInput;
             }
         }
         if in_status {
@@ -365,6 +371,7 @@ impl Component for StatusBarComponent {
         }
 
         let marquee_config = MarqueeConfig::from_ui(&app.config.ui);
+        let mut dir_rect = None;
         let left_text = if dir_width > 0 && dir_width > dir_label.width() {
             let viewport = dir_width - dir_label.width();
             let key = format!("status:{}:{}:{}", dir_path, viewport, dir_label.width());
@@ -380,12 +387,19 @@ impl Component for StatusBarComponent {
             };
             let dir_segment = format!("{}{}", dir_label, visible_path);
             let primary_budget = left.saturating_sub(dir_width + sep_width);
-            format!(
-                "{}{}{}",
-                truncate_end_width(primary_text.trim_end(), primary_budget),
-                sep,
-                truncate_end_width(&dir_segment, dir_width)
-            )
+            let primary_trimmed = truncate_end_width(primary_text.trim_end(), primary_budget);
+            let dir_rendered = truncate_end_width(&dir_segment, dir_width);
+            let prefix_width = primary_trimmed.width() + sep.width();
+            let dir_rendered_width = dir_rendered.width();
+            if dir_rendered_width > 0 && prefix_width < left {
+                dir_rect = Some(Rect::new(
+                    area.x.saturating_add(prefix_width as u16),
+                    area.y,
+                    dir_rendered_width as u16,
+                    1,
+                ));
+            }
+            format!("{}{}{}", primary_trimmed, sep, dir_rendered)
         } else {
             app.status_dir_marquee.sync(
                 now,
@@ -417,6 +431,7 @@ impl Component for StatusBarComponent {
         app.ui_layout.status = area;
         app.ui_layout.status_guide_rect = rect_for("[h] Guide ");
         app.ui_layout.status_refresh_rect = refresh_text.as_deref().and_then(|text| rect_for(text));
+        app.ui_layout.status_dir_rect = dir_rect;
 
         let status_style = notification_style
             .unwrap_or_else(|| Style::default().bg(Color::White).fg(Color::Black));
