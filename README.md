@@ -33,6 +33,14 @@ SQLite は bundled 機能でビルドされるため、通常は SQLite 開発�
 
 ## インストール
 
+### Cargo でインストール
+
+crates.io からソースを取得してビルドします。Linux の配布バイナリ対象外アーキテクチャでも、Rust と C コンパイラが利用できる環境なら `cargo install` で導入できます。
+
+```bash
+cargo install tmado
+```
+
 ### ソースからビルド
 
 ```bash
