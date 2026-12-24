@@ -31,6 +31,7 @@ pub struct UiLayout {
     pub explorer_header_columns: [Rect; 3],
     pub status_guide_rect: Option<Rect>,
     pub status_refresh_rect: Option<Rect>,
+    pub status_dir_rect: Option<Rect>,
     pub terminal_inner: Option<Rect>,
 }
 
@@ -46,6 +47,7 @@ impl UiLayout {
         self.explorer_header_columns = [Rect::default(); 3];
         self.status_guide_rect = None;
         self.status_refresh_rect = None;
+        self.status_dir_rect = None;
         self.terminal_inner = None;
     }
 }

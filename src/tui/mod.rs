@@ -1,6 +1,6 @@
 use anyhow::Result;
 use crossterm::{
-    event::{self, EnableMouseCapture, Event, KeyCode, KeyModifiers},
+    event::{self, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen},
 };
@@ -16,6 +16,7 @@ mod events;
 mod handler;
 mod marquee;
 mod notifications;
+mod path_input;
 mod preview_service;
 mod ssh_watch;
 mod task_display;
@@ -120,7 +121,12 @@ impl TerminalGuard {
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(error) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
             restore_terminal_best_effort();
             return Err(error.into());
         }
@@ -392,6 +398,20 @@ async fn run_app(mut app: App) -> Result<()> {
                         continue;
                     }
 
+                    // Global Path Jump shortcut (not forwarded in Terminal/Edit).
+                    if let Event::Key(key) = &event {
+                        if app.input_mode == InputMode::Normal
+                            && app.focus != Focus::Terminal
+                            && key.code == KeyCode::Char('g')
+                            && !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                        {
+                            app.start_path_input();
+                            should_redraw = true;
+                            continue;
+                        }
+                    }
+
                     // Global Tasks shortcut (not forwarded in Terminal/Edit).
                     if let Event::Key(key) = &event {
                         if app.input_mode == InputMode::Normal
@@ -431,6 +451,11 @@ async fn run_app(mut app: App) -> Result<()> {
                                         format!("Refresh failed: {}", error),
                                     );
                                 }
+                                continue;
+                            }
+                            StatusBarAction::OpenPathInput => {
+                                app.start_path_input();
+                                should_redraw = true;
                                 continue;
                             }
                             StatusBarAction::Consume => continue,
@@ -553,11 +578,15 @@ async fn run_app(mut app: App) -> Result<()> {
                             mode,
                             result,
                             opened,
+                            select_path,
                         } => {
                             app.apply_directory_loaded_event(
-                                request_id, path, mode, result, opened,
+                                request_id, path, mode, result, opened, select_path,
                             )
                             .await;
+                        }
+                        BackendEvent::PathSuggestions { request_id, result } => {
+                            app.apply_path_suggestions_event(request_id, result);
                         }
                         BackendEvent::ProtocolChallengeDone {
                             version,
@@ -760,6 +789,7 @@ fn handle_global_escape(app: &mut App) {
         app.cancel_activity();
         return;
     }
+    let was_path_input = app.input_mode == InputMode::Path;
     app.pending_delete_confirm = None;
     app.waiting_to_quit = false;
     app.notifications.dismiss_all();
@@ -771,11 +801,15 @@ fn handle_global_escape(app: &mut App) {
     app.file_info = None;
     app.action_menu_open = false;
     app.input_mode = InputMode::Normal;
+    if was_path_input {
+        app.input_value.clear();
+        app.path_cursor = 0;
+    }
     app.pending_action = None;
     app.action_elevated_now = false;
     app.action_inputs.clear();
-    app.completions.clear();
-    app.completion_index = None;
+    app.cancel_path_suggestions();
+    app.path_error = None;
 
     if app.focus == Focus::Terminal {
         detach_terminal(app);
@@ -1859,9 +1893,20 @@ mod tests {
                 mode,
                 result,
                 opened,
+                select_path,
             } => {
-                app.apply_directory_loaded_event(request_id, path, mode, result, opened)
-                    .await;
+                app.apply_directory_loaded_event(
+                    request_id,
+                    path,
+                    mode,
+                    result,
+                    opened,
+                    select_path,
+                )
+                .await;
+            }
+            BackendEvent::PathSuggestions { request_id, result } => {
+                app.apply_path_suggestions_event(request_id, result);
             }
             BackendEvent::ProtocolChallengeDone {
                 version,
@@ -5511,11 +5556,19 @@ mod tests {
                 mode,
                 result,
                 opened,
+                select_path,
             }) => {
                 assert!(result.is_ok());
                 assert!(opened.is_none());
-                app.apply_directory_loaded_event(request_id, path, mode, result, opened)
-                    .await;
+                app.apply_directory_loaded_event(
+                    request_id,
+                    path,
+                    mode,
+                    result,
+                    opened,
+                    select_path,
+                )
+                .await;
             }
             _ => panic!("unexpected event"),
         }
@@ -5561,6 +5614,7 @@ mod tests {
         crate::tui::app::DirectoryLoadMode,
         std::result::Result<Vec<crate::core::FileMetadata>, String>,
         Option<crate::tui::events::OpenedBackend>,
+        Option<PathBuf>,
     )> {
         use crate::tui::events::{BackendEvent, TuiEvent};
         loop {
@@ -5575,7 +5629,8 @@ mod tests {
                     mode,
                     result,
                     opened,
-                }) => return Ok((request_id, path, mode, result, opened)),
+                    select_path,
+                }) => return Ok((request_id, path, mode, result, opened, select_path)),
                 _ => continue,
             }
         }
@@ -6022,9 +6077,10 @@ mod tests {
         // A subsequent load applies the result on success.
         app.table_state.select(Some(sub_idx));
         app.activate_selected_entry().await?;
-        let (request_id, path, mode, result, opened) = recv_directory_loaded(&mut rx).await?;
+        let (request_id, path, mode, result, opened, select_path) =
+            recv_directory_loaded(&mut rx).await?;
         assert!(result.is_ok());
-        app.apply_directory_loaded_event(request_id, path, mode, result, opened)
+        app.apply_directory_loaded_event(request_id, path, mode, result, opened, select_path)
             .await;
         assert_eq!(app.current_dir, sub);
         assert!(app
@@ -6047,20 +6103,16 @@ mod tests {
         assert!(!app.loading_popup_visible());
         assert_eq!(app.current_dir, sub);
 
-        // Failure keeps the current directory and reports an error notification.
+        // Local path validation fails synchronously so the path popup can show
+        // the error inline and keep the current directory unchanged.
         let before = app.current_dir.clone();
-        app.navigate_to("/definitely/not/a/real/tmado/path").await?;
-        assert!(app.loading_popup_visible());
-        let (request_id, path, mode, result, opened) = recv_directory_loaded(&mut rx).await?;
-        assert!(result.is_err());
-        app.apply_directory_loaded_event(request_id, path, mode, result, opened)
-            .await;
+        let error = app
+            .navigate_to("/definitely/not/a/real/tmado/path")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Path not found"));
+        assert!(!app.loading_popup_visible());
         assert_eq!(app.current_dir, before);
-        assert!(app
-            .notifications
-            .current_message()
-            .unwrap_or("")
-            .contains("Failed to load"));
 
         // The popup stays clamped on narrow terminals.
         let sub_idx = app
@@ -6081,6 +6133,263 @@ mod tests {
             assert!(cancel.bottom() <= area.bottom());
         }
         app.cancel_activity();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_path_input_editing_completion_history_and_file_jump() -> Result<()> {
+        use crate::tui::components::input_box::InputBoxComponent;
+        use crate::tui::components::Component;
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        std::fs::create_dir_all(dir.path().join("alpha"))?;
+        std::fs::write(dir.path().join("alpha.txt"), "hello")?;
+        std::fs::write(dir.path().join("note.txt"), "note")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+
+        app.start_path_input();
+        assert_eq!(app.input_mode, InputMode::Path);
+        assert_eq!(app.input_value, app.current_path_for_input());
+        assert_eq!(app.path_cursor, app.input_value.len());
+
+        let mut input = InputBoxComponent::new();
+        // Ctrl+U clears to show session recent paths.
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+                &mut app,
+            )
+            .await?;
+        assert!(app.input_value.is_empty());
+        assert!(app
+            .path_suggestions
+            .iter()
+            .any(|suggestion| suggestion.value == app.current_path_for_input()));
+
+        // Relative completion resolves against the current directory, not CWD.
+        for ch in ['a', 'l'] {
+            input
+                .handle_event(
+                    &Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                    &mut app,
+                )
+                .await?;
+        }
+        let values: Vec<&str> = app
+            .path_suggestions
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect();
+        assert_eq!(values, vec!["alpha/", "alpha.txt"]);
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.path_suggestion_index, Some(0));
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.path_suggestion_index, Some(1));
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_value, "alpha.txt");
+        assert_eq!(app.path_cursor, app.input_value.len());
+
+        // Cursor editing in the middle of the input.
+        app.input_value = "ab".to_string();
+        app.path_cursor = 0;
+        app.path_input_changed();
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_value, "aXb");
+        assert_eq!(app.path_cursor, 2);
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_value, "aX");
+
+        // Pasting strips line breaks and inserts at the cursor.
+        input
+            .handle_event(&Event::Paste("c\n".to_string()), &mut app)
+            .await?;
+        assert_eq!(app.input_value, "aXc");
+
+        // Enter on a file selects the file in its parent directory.
+        let file = dir.path().join("alpha.txt");
+        let canonical_file = std::fs::canonicalize(&file)?;
+        app.input_value = file.to_string_lossy().to_string();
+        app.path_cursor = app.input_value.len();
+        app.path_input_changed();
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(
+            app.current_preview_path().as_deref(),
+            Some(canonical_file.as_path())
+        );
+
+        // Invalid path keeps the popup open with an inline error.
+        app.start_path_input();
+        app.input_value = "/definitely/not/a/real/tmado/path".to_string();
+        app.path_cursor = app.input_value.len();
+        app.path_input_changed();
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Path);
+        assert!(app
+            .path_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Path not found"));
+        assert_eq!(app.input_value, "/definitely/not/a/real/tmado/path");
+
+        // Esc closes and clears the path input.
+        input
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.input_value.is_empty());
+        assert!(app.path_error.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_path_suggestions_async_event_and_status_dir_click() -> Result<()> {
+        use crate::core::StorageBackend;
+        use crate::tui::components::input_box::InputBoxComponent;
+        use crate::tui::components::status_bar::{StatusBarAction, StatusBarComponent};
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        std::fs::create_dir_all(dir.path().join("alpha"))?;
+        std::fs::write(dir.path().join("alpha.txt"), "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+
+        // Status bar Dir segment is clickable and opens the path input.
+        let mut bar = StatusBarComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 20))?;
+        terminal.draw(|f| bar.draw(f, Rect::new(0, 19, 120, 1), &mut app))?;
+        let dir_rect = app.ui_layout.status_dir_rect.expect("dir rect");
+        assert_eq!(
+            StatusBarComponent::handle_mouse(&app, &mouse_left_down(dir_rect.x + 1, dir_rect.y)),
+            StatusBarAction::OpenPathInput
+        );
+
+        // Async path suggestion event applies candidates and supports mouse click.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        app.event_tx = Some(tx);
+        app.start_path_input();
+        app.input_value = "al".to_string();
+        app.path_cursor = 2;
+        app.path_input_changed();
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .expect("path suggestion event");
+        match event {
+            TuiEvent::Backend(BackendEvent::PathSuggestions { request_id, result }) => {
+                let suggestions = result.expect("suggestions");
+                assert_eq!(suggestions.len(), 2);
+                app.apply_path_suggestions_event(request_id, Ok(suggestions));
+            }
+            _ => anyhow::bail!("unexpected event"),
+        }
+        let mut input = InputBoxComponent::new();
+        terminal.draw(|f| input.draw(f, f.area(), &mut app))?;
+        let row = input.suggestion_rect(1).expect("second suggestion row");
+        input
+            .handle_event(&Event::Mouse(mouse_left_down(row.x + 1, row.y)), &mut app)
+            .await?;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .expect("directory load event");
+        match event {
+            TuiEvent::Backend(BackendEvent::DirectoryLoaded {
+                request_id,
+                path,
+                mode,
+                result,
+                opened,
+                select_path,
+            }) => {
+                let entries = result.expect("directory entries");
+                assert!(select_path.is_some());
+                app.apply_directory_loaded_event(
+                    request_id,
+                    path,
+                    mode,
+                    Ok(entries),
+                    opened,
+                    select_path,
+                )
+                .await;
+            }
+            _ => anyhow::bail!("unexpected event"),
+        }
+        let file = std::fs::canonicalize(dir.path().join("alpha.txt"))?;
+        assert_eq!(app.current_preview_path().as_deref(), Some(file.as_path()));
+
+        // A backend file jump resolves to the parent directory and selects the file.
+        let backend: Arc<dyn StorageBackend> = Arc::new(crate::core::local::LocalBackend);
+        let (parent, select) = App::resolve_backend_jump_target(&backend, file.clone()).await;
+        assert_eq!(parent, file.parent().unwrap());
+        assert_eq!(select, Some(file));
         Ok(())
     }
 }

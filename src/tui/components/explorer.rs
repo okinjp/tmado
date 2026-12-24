@@ -353,9 +353,7 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('g') => {
-                    app.input_mode = InputMode::Path;
-                    app.input_value = app.current_dir.to_string_lossy().to_string();
-                    app.completions.clear();
+                    app.start_path_input();
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('t') => {
