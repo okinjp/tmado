@@ -341,7 +341,7 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('a') => {
-                    app.open_action_menu();
+                    app.open_action_menu_for_selected_row().await;
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('s') => {

@@ -1763,10 +1763,67 @@ impl App {
         }
     }
 
-    pub fn open_action_menu(&mut self) {
-        self.action_menu_open = true;
-        self.action_menu_state.select(Some(0));
-        self.menu_position = None;
+    /// Select the row at `y` and open the action menu anchored at the click
+    /// position. Shared by right-click and keyboard opening so both paths
+    /// select first, update the preview, and then show the menu.
+    pub async fn open_action_menu_at(&mut self, x: u16, y: u16) -> bool {
+        self.focus = Focus::Explorer;
+        if self.select_at(y).await {
+            self.action_menu_open = true;
+            self.action_menu_state.select(Some(0));
+            self.menu_position = Some((x, y));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open the action menu for the currently selected file as if the user
+    /// right-clicked at the beginning of its row.
+    pub async fn open_action_menu_for_selected_row(&mut self) -> bool {
+        let Some((x, y, offset)) = self.selected_explorer_row_click_position() else {
+            return false;
+        };
+        *self.table_state.offset_mut() = offset;
+        self.open_action_menu_at(x, y).await
+    }
+
+    fn selected_explorer_row_click_position(&self) -> Option<(u16, u16, usize)> {
+        let area = if self.ui_layout.list.width > 0 {
+            self.ui_layout.list
+        } else {
+            self.explorer_area
+        };
+        if area.width < 2 || area.height < 3 {
+            return None;
+        }
+        let total = self.entries.len();
+        if total == 0 {
+            return None;
+        }
+        let selected = self.table_state.selected().unwrap_or(0).min(total - 1);
+        let visible_height = area.height.saturating_sub(3) as usize;
+        if visible_height == 0 {
+            return None;
+        }
+        let mut offset = self.table_state.offset().min(total);
+        if selected < offset {
+            offset = selected;
+        } else if selected >= offset.saturating_add(visible_height) {
+            offset = selected.saturating_add(1).saturating_sub(visible_height);
+        }
+        offset = offset.min(total.saturating_sub(visible_height));
+        let row_in_view = selected.saturating_sub(offset);
+        if row_in_view >= visible_height {
+            return None;
+        }
+        let bottom = area.y.saturating_add(area.height.saturating_sub(1));
+        let x = area.x.saturating_add(1);
+        let y = area.y.saturating_add(2).saturating_add(row_in_view as u16);
+        if x >= area.x.saturating_add(area.width.saturating_sub(1)) || y >= bottom {
+            return None;
+        }
+        Some((x, y, offset))
     }
 
     pub fn focus_list_pane(&mut self) {
@@ -5026,12 +5083,7 @@ impl App {
                     self.explorer_area
                 };
                 if rect_contains(explorer_rect, x, y) {
-                    self.focus = Focus::Explorer;
-                    if self.select_at(y).await {
-                        self.action_menu_open = true;
-                        self.action_menu_state.select(Some(0));
-                        self.menu_position = Some((x, y));
-                    }
+                    self.open_action_menu_at(x, y).await;
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {

@@ -6839,7 +6839,7 @@ auto_load = "none"
         use crate::tui::components::preview::PreviewComponent;
         use crate::tui::components::Component;
         use crossterm::event::{
-            Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
         };
         use ratatui::backend::TestBackend;
 
@@ -6864,6 +6864,13 @@ auto_load = "none"
             image.clone(),
             crate::tui::events::PreviewData::Image(image::open(&image)?),
         );
+        let left_pane = Rect::new(0, 0, 40, 29);
+        let preview_pane = Rect::new(40, 0, 60, 29);
+        app.explorer_area = left_pane;
+        app.preview_area = preview_pane;
+        app.ui_layout.list = left_pane;
+        app.ui_layout.preview = Some(preview_pane);
+        let selected_before = app.table_state.selected().unwrap_or(0);
         app.focus = Focus::Preview;
         let mut preview = PreviewComponent::new();
         preview
@@ -6873,13 +6880,32 @@ auto_load = "none"
             )
             .await?;
         assert!(app.action_menu_open);
+        assert_eq!(app.focus, Focus::Explorer);
+        let expected_key_position = (left_pane.x + 1, left_pane.y + 2 + selected_before as u16);
+        assert_eq!(app.menu_position, Some(expected_key_position));
 
-        let left_pane = Rect::new(0, 0, 40, 29);
-        let preview_pane = Rect::new(40, 0, 60, 29);
-        app.explorer_area = left_pane;
-        app.preview_area = preview_pane;
-        app.ui_layout.list = left_pane;
-        app.ui_layout.preview = Some(preview_pane);
+        // Right-click uses the same selection-first path. Clicking another
+        // row moves the selection before opening the menu.
+        app.action_menu_open = false;
+        app.menu_position = None;
+        let note_path = std::fs::canonicalize(&file)?;
+        let note_idx = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == note_path)
+            .expect("note entry");
+        let click_pos = (left_pane.x + 1, left_pane.y + 2 + note_idx as u16);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: click_pos.0,
+            row: click_pos.1,
+            modifiers: KeyModifiers::NONE,
+        })
+        .await?;
+        assert!(app.action_menu_open);
+        assert_eq!(app.table_state.selected(), Some(note_idx));
+        assert_eq!(app.menu_position, Some(click_pos));
+
         let mut menu = ActionMenuComponent::new();
         let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
         terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;

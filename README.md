@@ -288,6 +288,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 - **b**: 画像背景切替（Checkerboard / Gray / None）
 - **n / p**: 次の画像 / 前の画像
 - **s**: スライドショー開始・停止
+- **a**: 選択中ファイルのアクションメニューを表示（Explorer ビュー）
 - **e**: 編集 / ターミナルを開く（Preview 対象が `.` の場合は既定シェルを開く。Local / SSH のみ）
 - **i**: 現在の Preview 対象のファイル情報を表示
 - **h / ?**: ガイド表示

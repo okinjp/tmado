@@ -252,7 +252,7 @@ impl Component for PreviewComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('a') if app.view_mode == ViewMode::Explorer => {
-                    app.open_action_menu();
+                    app.open_action_menu_for_selected_row().await;
                     return Ok(Message::Consume);
                 }
 
