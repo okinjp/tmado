@@ -336,6 +336,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 - **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ）
 - **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）。`.` では Edit が Shell として表示されます
 - **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）
+- 画像プレビュー中はポップアップ表示中の画像を一時的に隠し、閉じると画面を消去せずに画像と画面を再描画します
 - **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません
 - **ステータスバーの `[h] Guide` / `[R/F5] Refresh` / `Dir: ...`**: クリックで Guide 表示 / 再取得 / パスジャンプ表示
 

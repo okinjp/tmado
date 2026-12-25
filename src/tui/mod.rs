@@ -221,7 +221,6 @@ async fn run_app(mut app: App) -> Result<()> {
 
     let mut should_redraw = true;
     let mut motion_capture_enabled = true;
-    let mut last_drawn_popup_rects: Vec<ratatui::layout::Rect> = Vec::new();
 
     let run_result: Result<()> = async {
     loop {
@@ -254,7 +253,6 @@ async fn run_app(mut app: App) -> Result<()> {
             if restoring_image {
                 app.force_image_redraw = true;
             }
-            let previous_popup_rects = &last_drawn_popup_rects;
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
@@ -298,27 +296,11 @@ async fn run_app(mut app: App) -> Result<()> {
                 delete_confirm.draw(f, f.area(), &mut app);
                 loading_popup.draw(f, f.area(), &mut app);
                 if restoring_image {
-                    // Re-emit the previous popup rectangle as well as the
-                    // graphics-protocol cells so closing the popup cannot leave
-                    // stale text behind in cells that Ratatui would skip.
-                    for rect in previous_popup_rects {
-                        app.force_redraw_region(f, *rect);
-                    }
+                    // Re-emit normal cells across the frame after restoring
+                    // the image, without clearing the terminal first.
+                    app.force_redraw_region(f, f.area());
                 }
             })?;
-            last_drawn_popup_rects = [
-                action_menu.last_area(),
-                action_form.last_full_area(),
-                input_box.last_area(),
-                guide_overlay.last_area(),
-                file_info.last_area(),
-                quit_confirm.area(),
-                delete_confirm.area(),
-                loading_popup.last_area(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
             drop(_io_guard);
             should_redraw = false;
         }
@@ -3643,7 +3625,7 @@ mod tests {
             #[allow(deprecated)]
             f.buffer_mut().cell_mut((1, 0)).unwrap().set_skip(true);
             f.buffer_mut().cell_mut((2, 0)).unwrap().set_symbol("C");
-            app.force_redraw_region(f, Rect::new(0, 0, 3, 1));
+            app.force_redraw_region(f, f.area());
             assert_eq!(
                 f.buffer_mut().cell_mut((0, 0)).unwrap().diff_option,
                 CellDiffOption::AlwaysUpdate
@@ -3654,6 +3636,10 @@ mod tests {
             );
             assert_eq!(
                 f.buffer_mut().cell_mut((2, 0)).unwrap().diff_option,
+                CellDiffOption::AlwaysUpdate
+            );
+            assert_eq!(
+                f.buffer_mut().cell_mut((3, 0)).unwrap().diff_option,
                 CellDiffOption::AlwaysUpdate
             );
         })?;
