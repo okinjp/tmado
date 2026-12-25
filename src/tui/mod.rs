@@ -6881,6 +6881,10 @@ auto_load = "none"
             .await?;
         assert!(app.action_menu_open);
         assert_eq!(app.focus, Focus::Explorer);
+        // Opening the menu on the already-selected row keeps the image preview
+        // alive instead of clearing/reloading it first.
+        assert!(app.has_image_preview());
+        assert!(app.action_menu_in_left_pane());
         let expected_key_position = (left_pane.x + 1, left_pane.y + 2 + selected_before as u16);
         assert_eq!(app.menu_position, Some(expected_key_position));
 

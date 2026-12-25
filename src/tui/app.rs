@@ -4881,8 +4881,10 @@ impl App {
             true,
             y,
         ) {
-            self.table_state.select(Some(index));
-            let _ = self.update_preview().await;
+            if self.table_state.selected() != Some(index) {
+                self.table_state.select(Some(index));
+                let _ = self.update_preview().await;
+            }
             return true;
         }
         false
