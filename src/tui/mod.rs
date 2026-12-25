@@ -241,6 +241,16 @@ async fn run_app(mut app: App) -> Result<()> {
         if should_redraw {
             let io_lock = Arc::clone(&app.terminal_io_lock);
             let _io_guard = io_lock.lock().unwrap();
+            // When the image preview is hidden or restored under a popup, the
+            // graphics-protocol cells use skip flags that would otherwise keep
+            // stale text. Clear and redraw in the same frame so the screen is
+            // never left blank waiting for the next input.
+            let hiding_image = app.modal_overlay_hides_image_preview()
+                && (app.has_image_preview() || app.preview_image.is_some());
+            if app.image_preview_hidden != hiding_image {
+                app.image_preview_hidden = hiding_image;
+                app.force_terminal_clear = true;
+            }
             if app.force_terminal_clear {
                 let _ = terminal.clear();
                 app.force_terminal_clear = false;
