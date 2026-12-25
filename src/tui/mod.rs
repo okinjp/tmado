@@ -241,6 +241,10 @@ async fn run_app(mut app: App) -> Result<()> {
         if should_redraw {
             let io_lock = Arc::clone(&app.terminal_io_lock);
             let _io_guard = io_lock.lock().unwrap();
+            if app.force_terminal_clear {
+                let _ = terminal.clear();
+                app.force_terminal_clear = false;
+            }
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());

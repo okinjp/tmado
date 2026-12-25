@@ -28,6 +28,16 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
     app.ui_layout.preview = Some(area);
     app.ui_layout.terminal_inner = None;
 
+    // Track transitions between "image visible" and "image hidden under a
+    // popup" so the run loop can force a full terminal clear. Without this,
+    // cells covered by graphics-protocol skip flags keep stale popup text.
+    let hiding_image = app.modal_overlay_hides_image_preview()
+        && (app.has_image_preview() || app.preview_image.is_some());
+    if app.image_preview_hidden != hiding_image {
+        app.image_preview_hidden = hiding_image;
+        app.force_terminal_clear = true;
+    }
+
     // Priority 1: Active Terminal (for editing/shell)
     if let Some(path) = app.active_terminal.clone() {
         if let Some(version) = app.terminals.get(&path).map(|s| s.version()) {
