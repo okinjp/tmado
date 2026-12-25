@@ -69,8 +69,8 @@ cargo install tmado
 - `SHA256SUMS` で検証できます
 
 ```bash
-# 例: v0.1.2 の amd64 バイナリを取得する場合
-VERSION=0.1.2
+# 例: v0.1.3 の amd64 バイナリを取得する場合
+VERSION=0.1.3
 ARCH=amd64  # arm64 も選択可能
 
 curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
@@ -142,7 +142,7 @@ tmado --yes /path/to/dir
 
 #### SSH リモートファイラー
 
-OpenSSH の鍵、ssh-agent、`~/.ssh/config` を利用します。リモートサーバー側に tmado は不要ですが、SFTP サブシステムとシェルが必要です。パスワード入力は tmado 内では行わないため、事前に `ssh <host>` で接続確認するか ssh-agent を利用してください。
+OpenSSH の鍵、ssh-agent、`~/.ssh/config` を利用します。リモートサーバー側に tmado は不要ですが、SFTP サブシステムとシェルが必要です。ホスト鍵の確認やパスワード・keyboard-interactive 認証などの対話が必要な場合は、接続時に入力できます。パスワードは保存しません。
 
 ```bash
 # URI 形式（--path または -p で指定）
@@ -164,9 +164,11 @@ tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 - `--ssh-option KEY=VALUE`（複数可）: `ssh -o KEY=VALUE`
 - `--ssh-arg ARG`（複数可）: `ssh` の追加 argv（`-` 始まりのみ。attached 形式推奨）
 - `--ssh-config PATH` / `--ssh-identity PATH` / `--ssh-jump DEST`: `-F` / `-i` / `-J`
-- 優先順位は CLI → `[storage.ssh].options` → tmado 既定値（`BatchMode=yes`、タイムアウト、keepalive）
+- オプションの優先順位は CLI → `[storage.ssh].options` → tmado 既定値（タイムアウト、keepalive）。明示した `BatchMode=yes` は尊重します
+- 認証画面は `Esc` または `[x]` でキャンセルでき、`PageUp` / `PageDown` で表示をスクロールできます。接続プールの追加接続や再接続時にも認証を求めることがあります
 - ControlMaster は必須ではなく、自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
-- ファイル操作は永続 SFTP、編集・端末・アクションは `ssh -tt` でリモート実行されます
+- ファイル操作は永続 SFTP、編集・端末・対話 Action は `ssh -tt`、非対話一括 Action は `ssh -T` でリモート実行されます
+- リモート監視と非対話の一括 Action は認証画面を開きません。追加認証が必要な場合は ssh-agent やユーザー設定の ControlMaster を利用するか、Action を対話モードにしてください
 - リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
 - 監視が予期せず停止した場合は警告します。自動再接続はせず、`R` で手動更新できます。ディレクトリ移動時には新しい監視を開始します
 - SSH モード中の `Go to Path` は同じ接続先のリモートパスのみ指定できます。別ホスト・別バックエンドへは新しい tmado を起動してください
@@ -268,7 +270,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。
 - ディレクトリへ移動するほか、ファイルパスを指定すると親ディレクトリを開いてそのファイルを選択・プレビューします
 - 入力中は候補一覧を表示し、Local・現在のバックエンド（SSH / OneDrive / rclone）のパスを非同期で補完します
   - SSH モードでもリモートパスを補完します
-  - ローカルモードで `ssh://` と入力すると `~/.ssh/config` の Host を候補表示します
+  - ローカルモードで `ssh://` と入力すると `~/.ssh/config` の Host を候補表示します。候補の `ssh://host` はリモートの初期ディレクトリ、末尾に `/` を付けた `ssh://host/` はルートを開きます
 - 操作:
   - **Tab**: 選択中の候補（未選択なら先頭）で補完
   - **Up / Down**: 候補選択（ホイールでも移動可能）
@@ -656,9 +658,9 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 ## トラブルシューティング
 
 - **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
-- **SSH 接続できない**: 事前に `ssh <host>` で接続確認してください。パスワード入力は tmado 内で行わないため、鍵や ssh-agent を設定します
+- **SSH 接続できない**: `ssh <host>` で接続と認証方法を確認し、明示した `BatchMode=yes` や SSH の設定を見直してください
 - **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
-- **OneDrive / SharePoint / rclone の新規ファイル作成**: 組み込み操作はありません。別バックエンド（Local 等）で空ファイルを作成してコピーするか、Web UI 等の外部ツールを使用してください。現行 tmado はバックエンド間コピーを未実装です
+- **OneDrive / SharePoint / rclone の新規ファイル作成**: 組み込み操作とバックエンド間コピーは未対応です。Web UI や rclone 等の外部ツールを使用してください
 - **Local / SSH の新規ファイル作成**: `.` の編集から既定シェルを開いて `touch` 等を実行するか、`[[extra_actions]]` に `command = "touch -- {1:file name}"` のような Shell Action を追加してください（サンプル設定にコメント付きで記載）。プレースホルダは自動でシェルクォートされるためテンプレート側で引用符を付けず、上書き保護が必要なら `set -C` や `: >` の挙動を考慮してください
 - **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
 - **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）

@@ -1,4 +1,5 @@
 use crate::core::config::SshConfig;
+use crate::core::ssh_pty::{read_master, write_master, SshPtyProcess};
 use crate::core::{
     expand_path, BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind, FileMetadata,
     MoveOptions, OperationContext, PreviewPolicy, StorageBackend,
@@ -9,11 +10,11 @@ use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +22,213 @@ const SFTP_VERSION: u32 = 3;
 const SFTP_READ_CHUNK: usize = 32 * 1024;
 const MAX_SFTP_PACKET: usize = 32 * 1024 * 1024;
 const MAX_SSH_CONNECT_TIMEOUT_MS: u64 = i32::MAX as u64 * 1000;
+
+/// Authentication events contain untrusted terminal data and must never be logged.
+///
+/// Render PTY output as terminal data, not raw escape sequences sent to the
+/// user's terminal. Forward input in chunks of at most 4096 bytes. The UI must
+/// keep the input sender alive until `Finished`; closing it aborts the attempt.
+/// Acknowledge every `Finished`, including stale or cancelled IDs, only after
+/// its terminal input reader has stopped. `finished` is cancelled immediately
+/// on completion so a queued `Started` can be recognized as stale.
+pub enum SshAuthEvent {
+    Started {
+        id: u64,
+        destination: String,
+        initial_output: Vec<u8>,
+        input: mpsc::Sender<Vec<u8>>,
+        cancel: CancellationToken,
+        finished: CancellationToken,
+    },
+    Output {
+        id: u64,
+        data: Vec<u8>,
+    },
+    Finished {
+        id: u64,
+        acknowledge: oneshot::Sender<()>,
+    },
+}
+
+/// One broker must be shared across backend switches and all SFTP pool slots.
+/// Each attempt caps output at 256 KiB and 8192 events. A missing terminal-release
+/// acknowledgement fails the connection and disables this broker after 5 s.
+pub struct SshAuthBroker {
+    events: mpsc::UnboundedSender<SshAuthEvent>,
+    serial: Arc<AsyncMutex<()>>,
+    next_id: AtomicU64,
+    unavailable: AtomicBool,
+}
+
+impl SshAuthBroker {
+    pub fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<SshAuthEvent>) {
+        let (events, receiver) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                events,
+                serial: Arc::new(AsyncMutex::new(())),
+                next_id: AtomicU64::new(1),
+                unavailable: AtomicBool::new(false),
+            }),
+            receiver,
+        )
+    }
+}
+
+struct SshAuthAttempt {
+    broker: Option<Arc<SshAuthBroker>>,
+    id: u64,
+    destination: String,
+    cancel: CancellationToken,
+    finished: CancellationToken,
+    started: bool,
+    lease: Option<OwnedMutexGuard<()>>,
+    pending_ack: Option<oneshot::Receiver<()>>,
+}
+
+impl SshAuthAttempt {
+    fn finish(&mut self) -> std::result::Result<(), ()> {
+        self.finished.cancel();
+        if !self.started {
+            return Ok(());
+        }
+        self.started = false;
+        let (acknowledge, receiver) = oneshot::channel();
+        let broker = self.broker.as_ref().ok_or(())?;
+        if broker
+            .events
+            .send(SshAuthEvent::Finished {
+                id: self.id,
+                acknowledge,
+            })
+            .is_err()
+        {
+            broker.unavailable.store(true, Ordering::Release);
+            return Err(());
+        }
+        self.pending_ack = Some(receiver);
+        Ok(())
+    }
+}
+
+impl Drop for SshAuthAttempt {
+    fn drop(&mut self) {
+        let _ = self.finish();
+        let acknowledgement = self.pending_ack.take();
+        if let (Some(acknowledgement), Some(lease)) = (acknowledgement, self.lease.take()) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let broker = self.broker.clone();
+                handle.spawn(async move {
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(5), acknowledgement).await,
+                        Ok(Ok(()))
+                    ) {
+                        if let Some(broker) = broker {
+                            broker.unavailable.store(true, Ordering::Release);
+                        }
+                    }
+                    drop(lease);
+                });
+            }
+        }
+    }
+}
+
+struct AuthInputBytes(Vec<u8>);
+
+impl Drop for AuthInputBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+struct AuthInputs(mpsc::Receiver<Vec<u8>>);
+
+impl Drop for AuthInputs {
+    fn drop(&mut self) {
+        self.0.close();
+        while let Ok(mut bytes) = self.0.try_recv() {
+            bytes.fill(0);
+        }
+    }
+}
+
+async fn drive_ssh_auth(
+    master: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    attempt: &mut SshAuthAttempt,
+) -> std::result::Result<(), SftpError> {
+    let (input, inputs) = mpsc::channel::<Vec<u8>>(32);
+    let mut inputs = AuthInputs(inputs);
+    let mut input = Some(input);
+    let cancel = attempt.cancel.clone();
+    let broker = attempt.broker.clone();
+    let mut total_bytes = 0usize;
+    let mut chunks = 0usize;
+    let mut buf = [0u8; 4096];
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(SftpError::Transport("SSH authentication cancelled".to_string()));
+            }
+            _ = async {
+                match &broker {
+                    Some(broker) => broker.events.closed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(SftpError::Transport("SSH authentication UI unavailable".to_string()));
+            }
+            bytes = inputs.0.recv(), if attempt.started => {
+                let bytes = AuthInputBytes(bytes.ok_or_else(|| {
+                    SftpError::Transport("SSH authentication input closed".to_string())
+                })?);
+                if bytes.0.len() > 4096 {
+                    return Err(SftpError::Transport("SSH authentication input limit exceeded".to_string()));
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(SftpError::Transport("SSH authentication cancelled".to_string())),
+                    result = write_master(master, &bytes.0) => result.map_err(|error| {
+                        SftpError::Transport(format!("SSH authentication input failed: {}", error))
+                    })?,
+                }
+            }
+            result = read_master(master, &mut buf) => {
+                let n = result.map_err(|_| {
+                    SftpError::Transport("SSH authentication terminal closed".to_string())
+                })?;
+                if n == 0 {
+                    return Err(SftpError::Transport("SSH authentication terminal closed".to_string()));
+                }
+                total_bytes += n;
+                chunks += 1;
+                if total_bytes > 256 * 1024 || chunks > 8192 {
+                    return Err(SftpError::Transport("SSH authentication output limit exceeded".to_string()));
+                }
+                let broker = broker.as_ref().ok_or_else(|| {
+                    SftpError::Transport("SSH authentication requires an interactive terminal".to_string())
+                })?;
+                let data = buf[..n].to_vec();
+                let event = if attempt.started {
+                    SshAuthEvent::Output { id: attempt.id, data }
+                } else {
+                    SshAuthEvent::Started {
+                        id: attempt.id,
+                        destination: attempt.destination.clone(),
+                        initial_output: data,
+                        input: input.take().expect("authentication starts once"),
+                        cancel: cancel.clone(),
+                        finished: attempt.finished.clone(),
+                    }
+                };
+                broker.events.send(event).map_err(|_| {
+                    SftpError::Transport("SSH authentication UI unavailable".to_string())
+                })?;
+                attempt.started = true;
+            }
+        }
+    }
+}
 
 // SFTP v3 packet types
 const FXP_INIT: u8 = 1;
@@ -148,8 +356,6 @@ impl SshConnectionSpec {
         }
         // OpenSSH uses the first value obtained for a keyword, so defaults are
         // appended after user/config options and only take effect if unset.
-        extra_args.push("-o".to_string());
-        extra_args.push("BatchMode=yes".to_string());
         if config.connect_timeout_ms > MAX_SSH_CONNECT_TIMEOUT_MS {
             anyhow::bail!(
                 "storage.ssh.connect_timeout_ms exceeds the maximum of {} ms",
@@ -251,6 +457,23 @@ impl SshConnectionSpec {
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// Isolate an auxiliary command that cannot present an authentication prompt.
+/// This does not alter the user's SSH configuration or its BatchMode setting.
+pub fn isolate_noninteractive_ssh(command: &mut Command) {
+    command
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("SSH_ASKPASS", "/bin/false");
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
 }
 
@@ -775,84 +998,117 @@ fn parse_sftp_packet(packet: &[u8]) -> std::result::Result<SftpResult, SftpError
 }
 
 struct SftpClient {
-    child: Child,
+    process: SshPtyProcess,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    stderr_tail: Arc<Mutex<String>>,
+    pty_drain: Option<tokio::task::JoinHandle<()>>,
     next_id: u32,
 }
 
 impl SftpClient {
-    async fn connect(spec: &SshConnectionSpec) -> std::result::Result<Self, SftpError> {
+    async fn connect(
+        spec: &SshConnectionSpec,
+        broker: Option<Arc<SshAuthBroker>>,
+    ) -> std::result::Result<Self, SftpError> {
         let mut command = Command::new("ssh");
-        command
-            .args(spec.sftp_args())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command
-            .spawn()
+        command.args(spec.sftp_args());
+        Self::connect_command(command, spec.display_destination(), broker).await
+    }
+
+    async fn connect_command(
+        command: Command,
+        destination: String,
+        broker: Option<Arc<SshAuthBroker>>,
+    ) -> std::result::Result<Self, SftpError> {
+        // Hold the broker lock for the entire handshake, including output and
+        // user input, but not for the lifetime of an established connection.
+        let lease = match &broker {
+            Some(broker) => Some(Arc::clone(&broker.serial).lock_owned().await),
+            None => None,
+        };
+        if broker.as_ref().is_some_and(|broker| {
+            broker.unavailable.load(Ordering::Acquire) || broker.events.is_closed()
+        }) {
+            return Err(SftpError::Transport(
+                "SSH authentication UI unavailable".to_string(),
+            ));
+        }
+        let mut attempt = SshAuthAttempt {
+            id: broker
+                .as_ref()
+                .map(|broker| broker.next_id.fetch_add(1, Ordering::Relaxed))
+                .unwrap_or(0),
+            broker: broker.clone(),
+            destination,
+            cancel: CancellationToken::new(),
+            finished: CancellationToken::new(),
+            started: false,
+            lease,
+            pending_ack: None,
+        };
+        let mut process = SshPtyProcess::spawn(command)
             .map_err(|e| SftpError::Transport(format!("failed to start ssh: {}", e)))?;
-        let stdin = child
+        let stdin = process
+            .child
             .stdin
             .take()
             .ok_or_else(|| SftpError::Transport("ssh stdin unavailable".to_string()))?;
-        let stdout = child
+        let stdout = process
+            .child
             .stdout
             .take()
             .ok_or_else(|| SftpError::Transport("ssh stdout unavailable".to_string()))?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| SftpError::Transport("ssh stderr unavailable".to_string()))?;
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let tail_clone = Arc::clone(&stderr_tail);
-        tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            loop {
-                match stderr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let text = String::from_utf8_lossy(&buf[..n]);
-                        log::debug!("ssh stderr: {}", text.trim());
-                        if let Ok(mut tail) = tail_clone.lock() {
-                            tail.push_str(&text);
-                            if tail.len() > 4096 {
-                                let split = tail.len() - 4096;
-                                let _ = tail.drain(..split);
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        let master = Arc::clone(&process.master);
         let mut client = Self {
-            child,
+            process,
             stdin,
             stdout: BufReader::new(stdout),
-            stderr_tail,
+            pty_drain: None,
             next_id: 1,
         };
-        client.handshake().await?;
+        let result = tokio::select! {
+            biased;
+            result = client.handshake() => result,
+            result = drive_ssh_auth(&master, &mut attempt) => result,
+        };
+        if result.is_err() {
+            client.kill().await;
+        }
+        attempt
+            .finish()
+            .map_err(|_| SftpError::Transport("SSH authentication UI unavailable".to_string()))?;
+        if let Some(acknowledgement) = attempt.pending_ack.as_mut() {
+            match tokio::time::timeout(Duration::from_secs(5), acknowledgement).await {
+                Ok(Ok(())) => {
+                    attempt.pending_ack = None;
+                }
+                _ => {
+                    attempt.pending_ack = None;
+                    if let Some(broker) = &broker {
+                        broker.unavailable.store(true, Ordering::Release);
+                    }
+                    return Err(SftpError::Transport(
+                        "SSH authentication UI did not release the terminal".to_string(),
+                    ));
+                }
+            }
+        }
+        if attempt.cancel.is_cancelled() {
+            return Err(SftpError::Transport(
+                "SSH authentication cancelled".to_string(),
+            ));
+        }
+        drop(attempt);
+        result?;
+        client.pty_drain = Some(tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while matches!(read_master(&master, &mut buf).await, Ok(n) if n > 0) {}
+        }));
         Ok(client)
     }
 
-    fn stderr_summary(&self) -> String {
-        self.stderr_tail
-            .lock()
-            .ok()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-    }
-
     fn transport_error(&self, message: impl Into<String>) -> SftpError {
-        let tail = self.stderr_summary();
-        if tail.is_empty() {
-            SftpError::Transport(message.into())
-        } else {
-            SftpError::Transport(format!("{} ({})", message.into(), tail))
-        }
+        SftpError::Transport(message.into())
     }
 
     async fn write_frame(&mut self, payload: &[u8]) -> std::result::Result<(), SftpError> {
@@ -1244,7 +1500,15 @@ impl SftpClient {
     }
 
     async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+        self.process.kill().await;
+    }
+}
+
+impl Drop for SftpClient {
+    fn drop(&mut self) {
+        if let Some(task) = self.pty_drain.take() {
+            task.abort();
+        }
     }
 }
 
@@ -1253,10 +1517,13 @@ struct SftpPool {
     spec: SshConnectionSpec,
     slots: Arc<Vec<AsyncMutex<Option<SftpClient>>>>,
     next: Arc<AtomicUsize>,
+    auth: Option<Arc<SshAuthBroker>>,
+    #[cfg(test)]
+    test_command: Option<fn() -> Command>,
 }
 
 impl SftpPool {
-    fn new(spec: SshConnectionSpec, pool_size: usize) -> Self {
+    fn new(spec: SshConnectionSpec, pool_size: usize, auth: Option<Arc<SshAuthBroker>>) -> Self {
         let size = pool_size.max(1);
         let mut slots = Vec::with_capacity(size);
         for _ in 0..size {
@@ -1266,6 +1533,9 @@ impl SftpPool {
             spec,
             slots: Arc::new(slots),
             next: Arc::new(AtomicUsize::new(0)),
+            auth,
+            #[cfg(test)]
+            test_command: None,
         }
     }
 
@@ -1274,7 +1544,7 @@ impl SftpPool {
     }
 
     async fn connect_sftp(
-        spec: &SshConnectionSpec,
+        &self,
         cancel: Option<&CancellationToken>,
     ) -> std::result::Result<SftpClient, SftpError> {
         match cancel {
@@ -1283,12 +1553,25 @@ impl SftpPool {
                     return Err(Self::cancelled_error());
                 }
                 tokio::select! {
-                    result = SftpClient::connect(spec) => result,
+                    result = self.connect_client() => result,
                     _ = cancel.cancelled() => Err(Self::cancelled_error()),
                 }
             }
-            None => SftpClient::connect(spec).await,
+            None => self.connect_client().await,
         }
+    }
+
+    async fn connect_client(&self) -> std::result::Result<SftpClient, SftpError> {
+        #[cfg(test)]
+        if let Some(command) = self.test_command {
+            return SftpClient::connect_command(
+                command(),
+                self.spec.display_destination(),
+                self.auth.clone(),
+            )
+            .await;
+        }
+        SftpClient::connect(&self.spec, self.auth.clone()).await
     }
 
     async fn run_command(
@@ -1336,9 +1619,15 @@ impl SftpPool {
             return Err(Self::cancelled_error());
         }
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
-        let mut slot = self.slots[idx].lock().await;
+        let mut slot = match cancel_ref {
+            Some(cancel) => tokio::select! {
+                slot = self.slots[idx].lock() => slot,
+                _ = cancel.cancelled() => return Err(Self::cancelled_error()),
+            },
+            None => self.slots[idx].lock().await,
+        };
         if slot.is_none() {
-            *slot = Some(Self::connect_sftp(&self.spec, cancel_ref).await?);
+            *slot = Some(self.connect_sftp(cancel_ref).await?);
         }
         if cancel_ref.map(|c| c.is_cancelled()).unwrap_or(false) {
             return Err(Self::cancelled_error());
@@ -1360,7 +1649,7 @@ impl SftpPool {
                 }
                 *slot = None;
                 if let Some(retry) = retry {
-                    let mut client = Self::connect_sftp(&self.spec, cancel_ref).await?;
+                    let mut client = self.connect_sftp(cancel_ref).await?;
                     let retried = Self::run_command(&mut client, retry, cancel_ref).await;
                     match retried {
                         Err(()) => {
@@ -1581,7 +1870,24 @@ pub struct SshBackend {
 
 impl SshBackend {
     pub async fn connect(spec: SshConnectionSpec, config: &SshConfig) -> Result<(Self, PathBuf)> {
-        let ops: Arc<dyn RemoteSftp> = Arc::new(SftpPool::new(spec.clone(), config.pool_size));
+        Self::connect_inner(spec, config, None).await
+    }
+
+    pub async fn connect_with_auth(
+        spec: SshConnectionSpec,
+        config: &SshConfig,
+        auth: Arc<SshAuthBroker>,
+    ) -> Result<(Self, PathBuf)> {
+        Self::connect_inner(spec, config, Some(auth)).await
+    }
+
+    async fn connect_inner(
+        spec: SshConnectionSpec,
+        config: &SshConfig,
+        auth: Option<Arc<SshAuthBroker>>,
+    ) -> Result<(Self, PathBuf)> {
+        let ops: Arc<dyn RemoteSftp> =
+            Arc::new(SftpPool::new(spec.clone(), config.pool_size, auth));
         let backend = Self {
             spec,
             ops: Arc::clone(&ops),
@@ -1695,6 +2001,7 @@ impl SshBackend {
             format!("getent group {} 2>/dev/null", id)
         };
         let mut command = tokio::process::Command::new("ssh");
+        isolate_noninteractive_ssh(&mut command);
         command
             .args(self.spec.non_tty_args(&remote))
             .stdin(Stdio::null())
@@ -1734,6 +2041,7 @@ impl SshBackend {
             format!("getent group {}", shell_quote(name))
         };
         let mut command = Command::new("ssh");
+        isolate_noninteractive_ssh(&mut command);
         command
             .args(self.spec.non_tty_args(&lookup))
             .stdin(Stdio::null())
@@ -1751,6 +2059,12 @@ impl SshBackend {
             })?
             .map_err(|e| anyhow!("Failed to run ssh for id lookup: {}", e))?;
         if !output.status.success() {
+            if output.status.code() == Some(255) {
+                anyhow::bail!(
+                    "Remote {} lookup needs noninteractive SSH authentication; use a numeric ID or configure an SSH agent or ControlMaster",
+                    if user { "user" } else { "group" }
+                );
+            }
             anyhow::bail!(
                 "Unknown remote {} '{}'",
                 if user { "user" } else { "group" },
@@ -2571,6 +2885,338 @@ mod tests {
     use crate::core::config::SshConfig;
     use std::collections::HashMap;
 
+    fn mock_auth_command() -> Command {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"dd bs=1 count=9 of=/dev/null 2>/dev/null
+stty -echo </dev/tty
+printf 'Password: ' >/dev/tty
+IFS= read -r answer </dev/tty
+[ "$answer" = 'sensitive-value' ] || exit 2
+printf 'Code: ' >/dev/tty
+IFS= read -r answer </dev/tty
+[ "$answer" = '123456' ] || exit 3
+printf '\000\000\000\005\002\000\000\000\003'
+dd bs=1 count=1 of=/dev/null 2>/dev/null
+printf '\000\000\000\051\150\000\000\000\001\000\000\000\001\000\000\000\012/home/test\000\000\000\012/home/test\000\000\000\000'
+"#,
+        ]);
+        command
+    }
+
+    async fn auth_event(receiver: &mut mpsc::UnboundedReceiver<SshAuthEvent>) -> SshAuthEvent {
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("authentication event timed out")
+            .expect("authentication channel closed")
+    }
+
+    #[tokio::test]
+    async fn auth_bridge_forwards_multiple_prompts_and_waits_for_terminal_release() {
+        let (broker, mut events) = SshAuthBroker::channel();
+        let task = tokio::spawn(SftpClient::connect_command(
+            mock_auth_command(),
+            "example".to_string(),
+            Some(broker),
+        ));
+        let (id, input, finished) = match auth_event(&mut events).await {
+            SshAuthEvent::Started {
+                id,
+                destination,
+                initial_output,
+                input,
+                finished,
+                ..
+            } => {
+                assert_eq!(destination, "example");
+                assert_eq!(initial_output, b"Password: ");
+                (id, input, finished)
+            }
+            _ => panic!("expected authentication start"),
+        };
+        input.send(b"sensitive-value\n".to_vec()).await.unwrap();
+        match auth_event(&mut events).await {
+            SshAuthEvent::Output { id: actual, data } => {
+                assert_eq!(actual, id);
+                assert_eq!(data, b"Code: ");
+            }
+            _ => panic!("expected second prompt"),
+        }
+        input.send(b"123456\n".to_vec()).await.unwrap();
+        let acknowledge = match auth_event(&mut events).await {
+            SshAuthEvent::Finished {
+                id: actual,
+                acknowledge,
+            } => {
+                assert_eq!(actual, id);
+                acknowledge
+            }
+            _ => panic!("expected authentication finish"),
+        };
+        assert!(finished.is_cancelled());
+        assert!(!task.is_finished());
+        acknowledge.send(()).unwrap();
+        let client = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn auth_bridge_cancellation_is_serialized_until_terminal_release() {
+        let (broker, mut events) = SshAuthBroker::channel();
+        let first = tokio::spawn(SftpClient::connect_command(
+            mock_auth_command(),
+            "first".to_string(),
+            Some(broker.clone()),
+        ));
+        let (id, cancel) = match auth_event(&mut events).await {
+            SshAuthEvent::Started { id, cancel, .. } => (id, cancel),
+            _ => panic!("expected authentication start"),
+        };
+        let second = tokio::spawn(SftpClient::connect_command(
+            mock_auth_command(),
+            "second".to_string(),
+            Some(broker),
+        ));
+        cancel.cancel();
+        let acknowledgement = match auth_event(&mut events).await {
+            SshAuthEvent::Finished {
+                id: actual,
+                acknowledge,
+            } => {
+                assert_eq!(actual, id);
+                acknowledge
+            }
+            _ => panic!("expected authentication finish"),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
+        acknowledgement.send(()).unwrap();
+        let failure = first.await.unwrap().err().unwrap().to_string();
+        assert!(failure.contains("cancelled"));
+        let cancel = match auth_event(&mut events).await {
+            SshAuthEvent::Started {
+                destination,
+                cancel,
+                ..
+            } => {
+                assert_eq!(destination, "second");
+                cancel
+            }
+            _ => panic!("expected second authentication"),
+        };
+        cancel.cancel();
+        match auth_event(&mut events).await {
+            SshAuthEvent::Finished { acknowledge, .. } => acknowledge.send(()).unwrap(),
+            _ => panic!("expected authentication finish"),
+        }
+        assert!(second.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropped_handshake_keeps_auth_gate_until_ui_acknowledges() {
+        let (broker, mut events) = SshAuthBroker::channel();
+        let first = tokio::spawn(SftpClient::connect_command(
+            mock_auth_command(),
+            "first".to_string(),
+            Some(broker.clone()),
+        ));
+        assert!(matches!(
+            auth_event(&mut events).await,
+            SshAuthEvent::Started { .. }
+        ));
+        first.abort();
+        assert!(first.await.err().unwrap().is_cancelled());
+        let acknowledgement = match auth_event(&mut events).await {
+            SshAuthEvent::Finished { acknowledge, .. } => acknowledge,
+            _ => panic!("expected authentication finish"),
+        };
+        let second = tokio::spawn(SftpClient::connect_command(
+            mock_auth_command(),
+            "second".to_string(),
+            Some(broker),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
+        acknowledgement.send(()).unwrap();
+        let cancel = match auth_event(&mut events).await {
+            SshAuthEvent::Started { cancel, .. } => cancel,
+            _ => panic!("expected second authentication"),
+        };
+        cancel.cancel();
+        match auth_event(&mut events).await {
+            SshAuthEvent::Finished { acknowledge, .. } => acknowledge.send(()).unwrap(),
+            _ => panic!("expected authentication finish"),
+        }
+        assert!(second.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_bridge_fails_closed_without_a_ui() {
+        let error = SftpClient::connect_command(mock_auth_command(), "example".to_string(), None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("interactive terminal"));
+        assert!(!error.contains("sensitive-value"));
+    }
+
+    #[tokio::test]
+    async fn auxiliary_ssh_is_detached_from_terminal_and_askpass() {
+        let mut command = Command::new("sh");
+        isolate_noninteractive_ssh(&mut command);
+        command.args([
+            "-c",
+            r#"test "$SSH_ASKPASS_REQUIRE" = never && test "$SSH_ASKPASS" = /bin/false &&
+               ! (: </dev/tty) 2>/dev/null"#,
+        ]);
+        assert!(command.status().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn handshake_without_prompt_needs_no_auth_ui() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"dd bs=1 count=9 of=/dev/null 2>/dev/null
+printf '\000\000\000\005\002\000\000\000\003'
+cat >/dev/null"#,
+        ]);
+        let client = tokio::time::timeout(
+            Duration::from_secs(5),
+            SftpClient::connect_command(command, "example".to_string(), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_release_acknowledgement_disables_broker() {
+        let (broker, mut events) = SshAuthBroker::channel();
+        let task = tokio::spawn(SftpClient::connect_command(
+            mock_auth_command(),
+            "first".to_string(),
+            Some(broker.clone()),
+        ));
+        let input = match auth_event(&mut events).await {
+            SshAuthEvent::Started { input, .. } => input,
+            _ => panic!("expected authentication start"),
+        };
+        input.send(b"sensitive-value\n".to_vec()).await.unwrap();
+        assert!(matches!(
+            auth_event(&mut events).await,
+            SshAuthEvent::Output { .. }
+        ));
+        input.send(b"123456\n".to_vec()).await.unwrap();
+        match auth_event(&mut events).await {
+            SshAuthEvent::Finished { acknowledge, .. } => drop(acknowledge),
+            _ => panic!("expected authentication finish"),
+        }
+        let error = task.await.unwrap().err().unwrap().to_string();
+        assert!(error.contains("did not release"));
+        let error =
+            SftpClient::connect_command(mock_auth_command(), "second".to_string(), Some(broker))
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(error.contains("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn auth_output_is_not_embedded_in_transport_errors() {
+        let (broker, mut events) = SshAuthBroker::channel();
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"dd bs=1 count=9 of=/dev/null 2>/dev/null
+printf 'sensitive-output' >/dev/tty
+IFS= read -r answer </dev/tty
+exit 1"#,
+        ]);
+        let task = tokio::spawn(SftpClient::connect_command(
+            command,
+            "example".to_string(),
+            Some(broker),
+        ));
+        let input = match auth_event(&mut events).await {
+            SshAuthEvent::Started { input, .. } => input,
+            _ => panic!("expected authentication start"),
+        };
+        input.send(b"\n".to_vec()).await.unwrap();
+        loop {
+            match auth_event(&mut events).await {
+                SshAuthEvent::Finished { acknowledge, .. } => {
+                    acknowledge.send(()).unwrap();
+                    break;
+                }
+                SshAuthEvent::Output { .. } => {}
+                _ => panic!("unexpected authentication event"),
+            }
+        }
+        let error = task.await.unwrap().err().unwrap().to_string();
+        assert!(!error.contains("sensitive-output"));
+    }
+
+    #[tokio::test]
+    async fn auth_bridge_is_reused_for_pool_slots_and_reconnect() {
+        let (broker, mut events) = SshAuthBroker::channel();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let observed_starts = starts.clone();
+        let ui = tokio::spawn(async move {
+            let mut inputs = HashMap::new();
+            while let Some(event) = events.recv().await {
+                match event {
+                    SshAuthEvent::Started { id, input, .. } => {
+                        observed_starts.fetch_add(1, Ordering::SeqCst);
+                        input.send(b"sensitive-value\n".to_vec()).await.unwrap();
+                        inputs.insert(id, input);
+                    }
+                    SshAuthEvent::Output { id, data } => {
+                        assert_eq!(data, b"Code: ");
+                        inputs
+                            .get(&id)
+                            .unwrap()
+                            .send(b"123456\n".to_vec())
+                            .await
+                            .unwrap();
+                    }
+                    SshAuthEvent::Finished { id, acknowledge } => {
+                        inputs.remove(&id);
+                        acknowledge.send(()).unwrap();
+                    }
+                }
+            }
+        });
+        let spec = SshConnectionSpec::from_destination(
+            parse_ssh_destination("example.com").unwrap(),
+            &SshCliOptions::default(),
+            &SshConfig::default(),
+        )
+        .unwrap();
+        let mut pool = SftpPool::new(spec, 2, Some(broker));
+        pool.test_command = Some(mock_auth_command);
+        for _ in 0..3 {
+            assert_eq!(pool.realpath(".").await.unwrap(), "/home/test");
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+        drop(pool);
+        ui.await.unwrap();
+    }
+
     #[test]
     fn test_parse_ssh_destination_and_uri() {
         let d = parse_ssh_destination("alice@example.com:2222").unwrap();
@@ -2618,12 +3264,35 @@ mod tests {
         // CLI option appears before config option and defaults.
         let cli_pos = sftp.iter().position(|a| a == "ConnectTimeout=5").unwrap();
         let cfg_pos = sftp.iter().position(|a| a == "ProxyJump=bastion").unwrap();
-        let default_pos = sftp.iter().position(|a| a == "BatchMode=yes").unwrap();
+        let default_pos = sftp
+            .iter()
+            .rposition(|a| a.starts_with("ConnectTimeout="))
+            .unwrap();
         assert!(cli_pos < cfg_pos && cfg_pos < default_pos);
+        assert!(!sftp.iter().any(|a| a.starts_with("BatchMode=")));
         assert!(sftp.contains(&"-s".to_string()));
         assert_eq!(spec.destination(), "alice@example.com");
         assert_eq!(spec.display_destination(), "alice@example.com:2222");
         assert_eq!(spec.scope_id(), "ssh://alice@example.com:2222");
+
+        let batch_cli = SshCliOptions {
+            options: vec!["BatchMode=yes".to_string()],
+            ..Default::default()
+        };
+        let batch_spec = SshConnectionSpec::from_destination(
+            parse_ssh_destination("example.com").unwrap(),
+            &batch_cli,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            batch_spec
+                .sftp_args()
+                .iter()
+                .filter(|arg| arg.starts_with("BatchMode="))
+                .collect::<Vec<_>>(),
+            vec!["BatchMode=yes"]
+        );
     }
 
     #[test]

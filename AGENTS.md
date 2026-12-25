@@ -38,7 +38,8 @@ src/
   core/
     mod.rs           StorageBackend trait、共通型、バックエンド間コピー
     local.rs         Local バックエンド
-    ssh.rs           OpenSSH + SFTP v3 バックエンド、リモート監視ヘルパー
+    ssh.rs           OpenSSH + SFTP v3 バックエンド、認証ブリッジ、リモート監視ヘルパー
+    ssh_pty.rs       SFTP pipe と分離した SSH 認証用制御端末
     onedrive.rs      Microsoft Graph バックエンド、OAuth2 デバイスフロー
     rclone.rs        rclone CLI バックエンド
     duplicate.rs     重複検出（サイズ + BLAKE3 + キャッシュ）
@@ -90,6 +91,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 - rclone と OneDrive / SharePoint は capability が同一です（`shell` / `posix_metadata` / `chmod` / `chown` / `elevation` は false、`create_dir` / `rename` / `copy` / `move_items` / `recursive_delete` は true）。
 - バックエンドごとの実装条件（再帰コピー・削除、上書き、仮想ルート制約、キャンセル、ハッシュ取得元など）とユーザー定義 Action 作成者向けの制約は [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) の「バックエンド別実装差分」を参照してください。
 - SSH は OpenSSH バイナリと SFTP サブシステムを使い、リモートに tmado は不要です。
+- SSH 認証は SFTP pipe と別の制御 PTY を使い、起動・Go to Path・プール追加・再接続時の対話を直列化します。認証情報を保存・ログ出力しません。
 
 ### 設計方針・不変条件
 

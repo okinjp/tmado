@@ -38,6 +38,7 @@ impl SshWatcher {
     ) -> Result<Self> {
         let (args, script) = build_ssh_watch_command(&spec, mode, watch_dir, interval_ms)?;
         let mut command = Command::new("ssh");
+        crate::core::ssh::isolate_noninteractive_ssh(&mut command);
         command.args(args);
         Self::spawn_command(
             command,

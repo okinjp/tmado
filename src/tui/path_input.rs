@@ -158,7 +158,7 @@ pub fn record_recent_path(recent_paths: &mut Vec<String>, path: String) {
     recent_paths.truncate(MAX_RECENT_PATHS);
 }
 
-/// Suggest `ssh://<host>/` entries from OpenSSH config when the user types an
+/// Suggest `ssh://<host>` entries from OpenSSH config when the user types an
 /// ssh URI. Paths after the host are left for the SSH session to resolve.
 pub fn ssh_host_suggestions(input: &str, config_text: Option<&str>) -> Vec<PathSuggestion> {
     if !input.starts_with("ssh://") {
@@ -198,7 +198,7 @@ pub fn ssh_host_suggestions(input: &str, config_text: Option<&str>) -> Vec<PathS
     hosts.dedup();
     let mut suggestions = Vec::new();
     for host in hosts {
-        let value = format!("ssh://{}/", host);
+        let value = format!("ssh://{}", host);
         if value.starts_with(input) {
             suggestions.push(PathSuggestion {
                 value,
@@ -451,15 +451,20 @@ mod tests {
         assert_eq!(
             ssh_host_suggestions("ssh://", Some(config)),
             vec![
-                suggestion("ssh://another/", true),
-                suggestion("ssh://ebine/", true),
-                suggestion("ssh://obsidian/", true),
+                suggestion("ssh://another", true),
+                suggestion("ssh://ebine", true),
+                suggestion("ssh://obsidian", true),
             ]
         );
         assert_eq!(
             ssh_host_suggestions("ssh://ob", Some(config)),
-            vec![suggestion("ssh://obsidian/", true)]
+            vec![suggestion("ssh://obsidian", true)]
         );
+        assert_eq!(
+            ssh_host_suggestions("ssh://obsidian", Some(config)),
+            vec![suggestion("ssh://obsidian", true)]
+        );
+        assert!(ssh_host_suggestions("ssh://obsidian/", Some(config)).is_empty());
         assert!(ssh_host_suggestions("ssh://obsidian/tmp", Some(config)).is_empty());
         assert!(ssh_host_suggestions("/tmp", Some(config)).is_empty());
     }

@@ -19,14 +19,14 @@ mod marquee;
 mod notifications;
 mod path_input;
 mod preview_service;
+mod ssh_auth;
 mod ssh_watch;
 mod task_display;
 mod tasks;
 mod ui;
 mod utils;
 
-use crate::core::ssh::SshCliOptions;
-use crate::core::ssh::SshConnectionSpec;
+use crate::core::ssh::{SshAuthBroker, SshAuthEvent, SshCliOptions, SshConnectionSpec};
 use crate::tui::events::{BackendEvent, TuiEvent};
 use crate::tui::handler::EventHandler;
 use crate::tui::ssh_watch::SshWatcher;
@@ -47,6 +47,7 @@ use components::search::SearchComponent;
 use components::status_bar::{StatusBarAction, StatusBarComponent};
 use components::task::TaskComponent;
 use components::{Component, Message};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -67,14 +68,108 @@ pub async fn run_tui(
     if config_path.is_none() {
         let _ = crate::core::config::ensure_user_config_sample();
     }
-    // Construct the app (including SSH/SFTP connection validation) before
-    // entering raw mode/alternate screen so connection errors are readable.
-    let app = App::new_with_options(path, db_path, config_path, skip_confirm, ssh_cli).await?;
     install_panic_hook();
+    let (auth, mut auth_events) = SshAuthBroker::channel();
+    let app = initialize_app(
+        App::new_with_auth(
+            path,
+            db_path,
+            config_path,
+            skip_confirm,
+            ssh_cli,
+            Some(auth),
+        ),
+        &mut auth_events,
+    )
+    .await?;
     let guard = TerminalGuard::enter()?;
-    let result = run_app(app).await;
+    let result = run_app(app, auth_events).await;
     drop(guard);
     result
+}
+
+struct StartupAuth {
+    session: ssh_auth::AuthSession,
+    handler: EventHandler,
+    terminal: Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
+    guard: TerminalGuard,
+}
+
+impl StartupAuth {
+    fn draw(&mut self) -> Result<()> {
+        self.terminal
+            .draw(|frame| self.session.display.draw(frame))?;
+        Ok(())
+    }
+
+    fn close(mut self) {
+        self.handler.shutdown();
+        drop(self.terminal);
+        drop(self.guard);
+    }
+}
+
+async fn initialize_app<F>(
+    app: F,
+    auth_events: &mut tokio::sync::mpsc::UnboundedReceiver<SshAuthEvent>,
+) -> Result<App>
+where
+    F: std::future::Future<Output = Result<App>>,
+{
+    tokio::pin!(app);
+    let mut startup: Option<StartupAuth> = None;
+    let mut signals = AppSignals::new()?;
+    loop {
+        tokio::select! {
+            biased;
+            event = auth_events.recv() => match event {
+                Some(SshAuthEvent::Started { id, destination, initial_output, input, cancel, finished }) => {
+                    if finished.is_cancelled() {
+                        continue;
+                    }
+                    let guard = TerminalGuard::enter()?;
+                    let terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
+                    let handler = EventHandler::new(Duration::from_millis(50));
+                    let mut state = StartupAuth {
+                        session: ssh_auth::AuthSession::new(id, &destination, &initial_output, input, cancel),
+                        handler,
+                        terminal,
+                        guard,
+                    };
+                    state.draw()?;
+                    startup = Some(state);
+                }
+                Some(SshAuthEvent::Output { id, data }) => {
+                    if let Some(state) = startup.as_mut().filter(|state| state.session.id == id) {
+                        state.session.display.process(&data);
+                        state.draw()?;
+                    }
+                }
+                Some(SshAuthEvent::Finished { id, acknowledge }) => {
+                    if startup.as_ref().is_some_and(|state| state.session.id == id) {
+                        if let Some(state) = startup.take() {
+                            state.close();
+                        }
+                    }
+                    let _ = acknowledge.send(());
+                }
+                None => return Err(anyhow::anyhow!("SSH authentication event channel closed")),
+            },
+            event = async {
+                match startup.as_mut() {
+                    Some(state) => state.handler.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let (Some(state), Some(TuiEvent::Input(event))) = (startup.as_mut(), event) {
+                    state.session.handle_input(&event);
+                    state.draw()?;
+                }
+            }
+            name = signals.recv() => return Err(anyhow::anyhow!("Terminated by {}", name)),
+            result = &mut app => return result,
+        }
+    }
 }
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -185,7 +280,10 @@ impl AppSignals {
     }
 }
 
-async fn run_app(mut app: App) -> Result<()> {
+async fn run_app(
+    mut app: App,
+    mut auth_events: tokio::sync::mpsc::UnboundedReceiver<SshAuthEvent>,
+) -> Result<()> {
     let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
@@ -222,6 +320,9 @@ async fn run_app(mut app: App) -> Result<()> {
 
     let mut should_redraw = true;
     let mut motion_capture_enabled = true;
+    let mut auth_session: Option<ssh_auth::AuthSession> = None;
+    let mut pending_events = VecDeque::new();
+    let mut auth_events_open = true;
 
     let run_result: Result<()> = async {
     loop {
@@ -296,6 +397,9 @@ async fn run_app(mut app: App) -> Result<()> {
                 quit_confirm.draw(f, f.area(), &mut app);
                 delete_confirm.draw(f, f.area(), &mut app);
                 loading_popup.draw(f, f.area(), &mut app);
+                if let Some(session) = auth_session.as_mut() {
+                    session.display.draw(f);
+                }
                 if restoring_image {
                     // Re-emit normal cells across the frame after restoring
                     // the image, without clearing the terminal first.
@@ -306,25 +410,74 @@ async fn run_app(mut app: App) -> Result<()> {
             should_redraw = false;
         }
 
-        let next_event = if let Some(delay) = app.next_tick_delay() {
+        enum LoopEvent {
+            Tui(Option<TuiEvent>),
+            Auth(Option<SshAuthEvent>),
+        }
+        let next_event = if let Ok(event) = auth_events.try_recv() {
+            LoopEvent::Auth(Some(event))
+        } else if let Some(event) = pending_events.pop_front() {
+            LoopEvent::Tui(Some(event))
+        } else if let Some(delay) = app.next_tick_delay() {
             tokio::select! {
-                event = event_handler.next() => event,
-                _ = tokio::time::sleep(delay) => Some(TuiEvent::Tick),
+                biased;
+                event = auth_events.recv(), if auth_events_open => LoopEvent::Auth(event),
+                event = event_handler.next() => LoopEvent::Tui(event),
+                _ = tokio::time::sleep(delay) => LoopEvent::Tui(Some(TuiEvent::Tick)),
                 name = app_signals.recv() => {
                     return Err(anyhow::anyhow!("Terminated by {}", name));
                 }
             }
         } else {
             tokio::select! {
-                event = event_handler.next() => event,
+                biased;
+                event = auth_events.recv(), if auth_events_open => LoopEvent::Auth(event),
+                event = event_handler.next() => LoopEvent::Tui(event),
                 name = app_signals.recv() => {
                     return Err(anyhow::anyhow!("Terminated by {}", name));
                 }
             }
         };
+        let next_event = match next_event {
+            LoopEvent::Auth(Some(SshAuthEvent::Started { id, destination, initial_output, input, cancel, finished })) => {
+                if !finished.is_cancelled() {
+                    auth_session = Some(ssh_auth::AuthSession::new(id, &destination, &initial_output, input, cancel));
+                    app.ssh_auth_visible = true;
+                    should_redraw = true;
+                }
+                continue;
+            }
+            LoopEvent::Auth(Some(SshAuthEvent::Output { id, data })) => {
+                if let Some(session) = auth_session.as_mut().filter(|session| session.id == id) {
+                    session.display.process(&data);
+                    should_redraw = true;
+                }
+                continue;
+            }
+            LoopEvent::Auth(Some(SshAuthEvent::Finished { id, acknowledge })) => {
+                if auth_session.as_ref().is_some_and(|session| session.id == id) {
+                    auth_session = None;
+                    app.ssh_auth_visible = false;
+                    pending_events.extend(event_handler.discard_pending_input());
+                    should_redraw = true;
+                }
+                let _ = acknowledge.send(());
+                continue;
+            }
+            LoopEvent::Auth(None) => {
+                auth_events_open = false;
+                continue;
+            }
+            LoopEvent::Tui(event) => event,
+        };
         if let Some(tui_event) = next_event {
             match tui_event {
                 TuiEvent::Input(event) => {
+                    if let Some(session) = auth_session.as_mut() {
+                        session.handle_input(&event);
+                        should_redraw = true;
+                        continue;
+                    }
                     log::trace!("input layer: {:?}", active_input_layer(&app));
                     let passive_mouse_move = matches!(
                         &event,
@@ -3620,6 +3773,13 @@ mod tests {
         app.action_menu_open = false;
         terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
         assert!(has_painted_image(&terminal));
+
+        app.ssh_auth_visible = true;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(!has_painted_image(&terminal));
+        app.ssh_auth_visible = false;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(has_painted_image(&terminal));
         Ok(())
     }
 
@@ -4786,7 +4946,7 @@ mod tests {
         let spec = SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &cfg)?;
         let args = spec.sftp_args();
         assert!(args.contains(&"-o".to_string()));
-        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(!args.iter().any(|arg| arg.starts_with("BatchMode=")));
         assert!(args.windows(2).any(|w| w[0] == "-s" && w[1] == "host"));
         Ok(())
     }

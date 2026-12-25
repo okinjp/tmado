@@ -10,7 +10,7 @@
 - ローカルモードの既存機能・OneDrive / rclone バックエンドを壊さず、
   可能な限り既存の `StorageBackend` / TUI / タスク / Preview の仕組みを再利用する。
 - 認証・鍵・`~/.ssh/config`・ProxyJump・known_hosts はシステムの OpenSSH に任せ、
-  tmado 自体はパスワードや秘密鍵を保持・入力しない。
+  tmado 自体はパスワードや秘密鍵を保存しない。
 
 ### 前提
 
@@ -50,8 +50,8 @@
 ### 2.2 採用構成
 
 - **データプレーン（一覧・メタデータ・読み書き・ハッシュ）**:
-  - システムの `ssh` を `-T -o BatchMode=yes ... -s <destination> sftp` で起動し、
-    stdio 上で SFTP v3 を話す。
+  - システムの `ssh` を `-T ... -s <destination> sftp` で起動し、
+    stdio 上で SFTP v3 を話す。認証対話には別の制御端末を使う。
   - Rust 側は SFTP クライアントクレート（`openssh-sftp-client` 系、または
     同等の Tokio 対応 SFTP v3 実装）を利用する。SSH の暗号・認証自体は実装しない。
   - SSH 接続は 1 回の起動で永続化し、接続を使い回す。
@@ -61,12 +61,9 @@
     detach/cancel は既存機構をそのまま利用できる。
 - **認証**:
   - ssh-agent、`~/.ssh/config`、`IdentityFile`、`ProxyJump`、`KnownHosts` は
-    OpenSSH に一任。`BatchMode=yes` で TUI 内のパスワード/パスフレーズ入力は行わない。
-  - 初回接続前にローカル端末（alternate screen に入る前）で簡単な事前確認を行い、
-    失敗時は「先に `ssh <destination>` を実行して鍵/known_hosts を設定してください」
-    という分かりやすいエラーで終了する。
-  - `Go to Path` から未知のホストへ接続する場合は、TUI 内では事前確認できないため
-    `BatchMode=yes` の失敗として通知する（MVP では SSH モード中の別ホスト切替は禁止）。
+    OpenSSH に一任し、必要なホスト鍵確認や認証対話を転送する。
+  - 起動時と `Go to Path` に加え、プールの追加接続や再接続でも認証が必要になる場合がある。
+    明示された `BatchMode=yes` は尊重する。SSH モード中の別ホスト切替は禁止。
 - **SFTP 接続プール**:
   - 1 本の SFTP 接続で大きな画像読み込み中に一覧操作が詰まらないよう、
     小さなプール（既定 2 セッション、メタデータ用と転送用）を持つ。
@@ -161,14 +158,12 @@ OpenSSH の `-o` は「最初に得られた値が優先」されるため、次
 1. CLI の `--ssh-identity` / `--ssh-jump` / `--ssh-config` / `--ssh-option` /
    `--ssh-arg`（指定順。CLI は設定を上書き）
 2. 設定ファイル `[storage.ssh].options`
-3. tmado の安全既定値（`BatchMode=yes`, `ConnectTimeout=<connect_timeout_ms>`,
+3. tmado の安全既定値（`ConnectTimeout=<connect_timeout_ms>`,
    `ServerAliveInterval=<keepalive_interval_sec>`,
    `ServerAliveCountMax=<keepalive_count_max>`）
 
-これにより、ユーザーが同じキーを明示した場合はその値を優先しつつ、
-未指定時は TUI 内で認証プロンプトを出さない既定値が効く。
-ただし `BatchMode=no` や `ProxyCommand` を明示した場合はユーザー責任で、
-TUI 内での対話プロンプトや任意コマンド実行が起こり得る旨を Help/README に記載する。
+これにより、ユーザーが同じキーを明示した場合はその値を優先する。
+`BatchMode` を指定しない場合は OpenSSH の設定に従い、必要な認証対話を転送する。
 `ssh` の destination は常に最後の位置引数として固定し、`--ssh-arg` に
 destination を追加できないよう検証する。
 
@@ -191,8 +186,7 @@ destination を追加できないよう検証する。
   - 高遅延の踏み台/ProxyJump 越しで、認証や TCP/SSH ハンドシェイクの往復を減らしたい
   - セキュリティキー（FIDO等）のタッチ認証を複数接続で繰り返したくない
   - サーバー側の `MaxStartups` 等が厳しく、複数同時接続を抑えたい
-- 逆に、`BatchMode=yes` ではパスワード入力や対話的 OTP は前提にできないため、
-  OTP 必須環境ではユーザーが ControlMaster を事前確立しておく運用を案内する。
+- `BatchMode=yes` を指定した場合、パスワード入力や対話的 OTP は利用できない。
 - 将来の最適化として、ユーザー設定に応じて SFTP/監視/端末間で認証を共有する
   tmado 管理の任意モード（`connection_sharing = "managed"` 等）を検討できるが、
   MVP は `ssh_config` 尊重・自動管理なしとする。
@@ -487,7 +481,7 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
   - `Backend : SSH user@host:port`
   - `Remote  : /home/user (home)` など（必要なら）
 - Guide `Preview/Edit` の注意書きに、SSH では Remote 設定（遅延・先読みなし）が
-  適用されること、`R` で再接続/再取得できることを追記する。
+  適用されること、`R` で一覧を再取得できることを追記する。`R` は停止した監視を再開しない。
 - `Go to Path` 入力では:
   - SSH モード: 絶対/相対リモートパス、`~`、同一接続先の `ssh://` URI を受け付ける。候補補完もバックエンドの `list_directory` を非同期に利用する。
   - 別スキーム/別ホストはエラー通知（「SSH モードでは別ホストへ切替できません。
@@ -500,7 +494,7 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
 
 - パスワード・秘密鍵・エージェント転送の設定を tmado 内に持たない。
   OpenSSH の設定と agent をそのまま使う。`StrictHostKeyChecking` を
-  自動で無効化しない。`BatchMode=yes` で TUI 内の対話認証を禁止する。
+  自動で無効化しない。明示的な `BatchMode=yes` は尊重する。
 - 接続先文字列は空白や `-` 始まりを検証し、`ssh` のオプションとして解釈されないようにする。
 - SFTP 系の操作はシェルを介さない。シェル実行が必要な端末/エディタ/アクションは
   `shell_quote` でパス・引数をエスケープし、ユーザー設定コマンドのみを実行する。
@@ -543,7 +537,7 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
   - SFTP エラーコード → anyhow メッセージ。
   - プールの同時要求、冪等操作の 1 回再接続、write/delete の非自動リトライ。
 - コマンド生成（`ssh` を実行せず引数と文字列を検証）:
-  - SFTP 起動引数（`-T`, `BatchMode=yes`, `-s <dest> sftp`）。
+  - SFTP 起動引数（`-T`, `-s <dest> sftp`）と明示的な `BatchMode` の尊重。
   - 端末/エディタ/アクションの `ssh -tt` とリモート cwd、`shell_quote` の
     空白・`'`・`$()`・`;` 等のエスケープ。
   - ローカル PTY の cwd にリモートパスを設定しないこと。
@@ -600,4 +594,4 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
 - 再帰的なリモート監視、ローカル `notify` と同等のきめ細かなイベント、
   inotify を利用できない環境向けの専用バイナリアップロード。
 - ControlMaster の tmado 自動管理、ポートフォワーディング UI、SFTP 以外の転送方式。
-- プロファイル管理 UI、TUI 内パスワード入力。
+- プロファイル管理 UI。

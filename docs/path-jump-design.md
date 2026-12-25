@@ -68,7 +68,7 @@ tmado には従来から Explorer の `g` / 右クリック「Go to Path」で�
 - 補完対象:
   - Local: `spawn_blocking` で `std::fs::read_dir` を実行
   - 現在のバックエンド（SSH / OneDrive / rclone）: `StorageBackend::list_directory` を非同期実行
-  - ローカルモードで `ssh://` と入力: `~/.ssh/config` の `Host` から `ssh://<host>/` を候補表示
+  - ローカルモードで `ssh://` と入力: `~/.ssh/config` の `Host` から `ssh://<host>` を候補表示。パスなしはリモートの初期ディレクトリ、明示された末尾 `/` はルートを表す
 - 入力変更から 70ms（Local）/ 120ms（リモート）デバウンスし、再入力時は前の `CancellationToken` をキャンセル
 - 結果は `BackendEvent::PathSuggestions { request_id, result }` で返し、世代 ID が古い結果は破棄
 - 隠しファイルは `.` で始まる partial のときだけ候補に含める

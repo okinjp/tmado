@@ -261,8 +261,8 @@ pub struct ActionConfig {
   キャッシュを無効化したい場合は sudoers 側で `timestamp_timeout=0` を設定する旨を
   README/Guide に記載する。
 - SSH モード:
-  - 既存 `SshConnectionSpec` の `BatchMode=yes` は SSH 自体の認証を非対話にするが、
-    リモートで起動した `sudo` のプロンプトは `ssh -tt` の PTY 上で動作する。
+  - SSH 認証後、リモートで起動した `sudo` のプロンプトは `ssh -tt` の PTY 上で動作する。
+    `BatchMode=yes` が明示された場合は SSH 自体の認証は非対話となる。
   - tmado の追加オプション次第でリモート sudo の設定に従う。
 - 将来の `doas` / `pkexec` 等は `ElevationMode` の追加で拡張可能にする。
 - 失敗時は §2 の failure summary/detail に終了コードと端末出力末尾を保存する

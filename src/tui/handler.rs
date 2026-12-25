@@ -2,6 +2,7 @@ use crate::tui::events::{BackendEvent, TuiEvent};
 use anyhow::Result;
 use crossterm::event::{self};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -161,6 +162,23 @@ impl EventHandler {
         while self.rx.try_recv().is_ok() {}
     }
 
+    pub fn discard_pending_input(&mut self) -> VecDeque<TuiEvent> {
+        let control = self.input_control.clone();
+        let mut retained = VecDeque::new();
+        control.with_input_suspended(|| {
+            while let Ok(event) = self.rx.try_recv() {
+                if !matches!(event, TuiEvent::Input(_)) {
+                    retained.push_back(event);
+                }
+            }
+            #[cfg(unix)]
+            unsafe {
+                libc::tcflush(0, libc::TCIFLUSH);
+            }
+        });
+        retained
+    }
+
     pub fn watch<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         self._watcher
             .watch(path.as_ref(), RecursiveMode::NonRecursive)?;
@@ -186,6 +204,7 @@ impl Drop for EventHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     #[tokio::test]
     async fn test_event_handler_shutdown_stops_input_thread() {
@@ -196,5 +215,31 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
         // Calling shutdown again is a no-op.
         handler.shutdown();
+    }
+
+    #[tokio::test]
+    async fn discard_auth_input_preserves_backend_events() {
+        let mut handler = EventHandler::new(Duration::from_millis(50));
+        handler
+            .tx
+            .try_send(TuiEvent::Input(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            ))))
+            .unwrap();
+        handler
+            .tx
+            .try_send(TuiEvent::Backend(BackendEvent::SshWatcherStopped {
+                generation: 7,
+            }))
+            .unwrap();
+        let retained = handler.discard_pending_input();
+        assert!(matches!(
+            retained.front(),
+            Some(TuiEvent::Backend(BackendEvent::SshWatcherStopped {
+                generation: 7
+            }))
+        ));
+        assert_eq!(retained.len(), 1);
     }
 }
