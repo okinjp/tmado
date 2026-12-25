@@ -25,8 +25,8 @@
 - 自動実行設定は信頼済みユーザー設定でのみ有効。プロジェクトローカル定義は常に自動実行しない
 - プロジェクトローカル定義の外部プレビューアは既定で無効。
   信頼済みユーザー設定で `allow_project_previewers = true` を指定した場合のみ有効にする
-- プロジェクトローカル定義がユーザー設定の同じ `match` のプレビューアを上書きする場合のみ、
-  プレースホルダと確認画面に Notice を追加表示する
+- プロジェクトローカル定義はユーザーワイド設定より優先し、ユーザーワイド設定の
+  同じ `match` または重複してマッチするプレビューアを置き換える場合に Notice を追加表示する
 - プロジェクトローカル定義の実行前には Preview ペインに Yes/No を表示する。
   同じ設定（設定 fingerprint）は Yes 後にセッション中のみ許可し、再確認を省略する
 - リモート（OneDrive / rclone / SSH）も対象に含め、入力は上限付きで一時ファイルへ
@@ -70,8 +70,10 @@ timeout_ms = 5000
   変更できない。読み込み元を信頼区分とともに保持し、信頼済み設定値だけを使用する
 - プロジェクトローカル定義のプレビューアは `auto_load` の対象外（実効値は常に
   `"none"` 相当）とし、常に能動選択 + Yes 承認後のみ実行する
-  - ユーザー設定の同じ `match` のプレビューアをプロジェクトローカル定義が上書きした場合も、
+  - ユーザー設定のプレビューアをプロジェクトローカル定義が上書き・隠蔽した場合も、
     自動実行設定は引き継がず、能動選択 + Yes 承認を必須とする
+  - ユーザー設定で auto 対象だったファイルがプロジェクトローカル定義に隠蔽された場合も、
+    自動実行は行わずプレースホルダを表示する
 
 ### プレビューア定義
 
@@ -112,26 +114,29 @@ command = "bat --style=plain --color=always {input}"
   - `ProjectLocal`: カレント/開始ディレクトリのプロジェクトローカル `tmado.toml`
 - プロジェクトローカル定義は `Trusted` 設定に `allow_project_previewers = true` が
   ない限り読み込まない（完全に無視し、組み込みプレビューを使う）
-- 許可されている場合:
-  - 正規化した `match` 集合がユーザー定義と同一のプロジェクトローカル定義は、
-    そのユーザー定義を置き換える（`name` が異なっていても上書きとみなす）
-  - 置き換え後の実効設定（`name`・コマンド・オプション・上限値を含む）が
-    ユーザー定義と異なる場合、`overrides_user = true` とし、
-    プレースホルダと確認画面に Notice を表示する
-  - 実効設定が完全に同一なら Notice は出さない
-  - 正規化した `match` 集合がユーザー定義のどれとも一致しないプロジェクトローカル定義は
-    新しいルールとして追加され、Notice は出さない
+- プロジェクトローカル定義は **ユーザーワイド設定より優先する**
+  - ユーザーワイド設定の同じ `match` 集合の定義を置き換えるだけでなく、
+    異なる `match` でも現在のプロジェクトではその場の上書きとしてユーザーワイド定義より先に評価する
+  - これは既存の設定ファイル読み込みにおける「プロジェクトローカル設定がユーザー設定を上書きする」
+    挙動と揃える
 - マッチ順序:
-  1. ユーザー定義の順序。同じ `match` 集合のプロジェクトローカル定義がある場合は
-     その位置で置換
-  2. ユーザー定義に存在しない `match` 集合のプロジェクトローカル定義を、
-     ユーザー定義の後に追加
+  1. プロジェクトローカル定義（定義順）
+  2. ユーザーワイド定義（定義順）
   3. どれにもマッチしなければ組み込みプレビュー
+- Notice（`overrides_user`）は選択中のファイルに対する実効マッチ結果で判定する:
+  - プロジェクトローカル定義が採用され、かつユーザーワイド定義だけを評価した場合に
+    採用されるはずだった定義が存在し、両者の実効設定（`name`・`match`・コマンド・
+    オプション・上限値を含む）が異なる場合に Notice を表示する
+  - 同じ `match` 集合でも実効設定が完全に同一なら Notice は出さない
+  - ユーザーワイド定義が同じファイルにマッチしない（純粋なプロジェクトローカル追加）場合は
+    Notice を出さない（Yes/No 承認とソース表示は行う）
+  - パターンの重複状況はファイルごとに異なるため、Notice はファイル選択ごとに判定する
+    （同一 `match` 集合の上書きはルール単位で判定してもよい）
 - 同じ設定ソース内で正規化した `match` 集合が重複した場合は、後勝ちにせず
   読み込み時の設定検証エラーとする
 - `name` は表示・識別ラベル・承認 fingerprint に使うが、上書き判定には使わない
-- 異なる `match` パターン同士の部分的な重複（例: `*.pdf` と `doc/*`）は
-  上書きとみなさず、上記のマッチ順序で先にマッチしたルールを採用する
+- 異なる `match` パターン同士の部分的な重複（例: `*.pdf` と `*`）は、
+  プロジェクトローカル側を優先したうえで、ユーザーワイド定義を隠蔽する場合は Notice 対象とする
 
 ### プレースホルダ
 
@@ -148,13 +153,29 @@ External previewer: pdf
 Press Tab to focus Preview and generate.
 ```
 
-プロジェクトローカル定義で、ユーザー設定の同じ `match` のプレビューアを上書きしている場合:
+プロジェクトローカル定義のプレースホルダでは、上書きの有無にかかわらず
+`Source: ./tmado.toml (project-local)` の表示を必須とする。
 
 ```text
-[Notice] Project-local previewer 'pdf' overrides user config previewer (match: *.pdf)
-  Source : ./tmado.toml
-  Command: ...
+External previewer: pdf (project-local)
+[Notice] Project-local previewer 'pdf' overrides user config previewer 'pdf' (match: *.pdf)
+  Output : image
+  Source : ./tmado.toml (project-local)
+  Match  : *.pdf
+  Command: pdftoppm -png -singlefile -scale-to {height_px} {input} {out}
   This command will not run without confirmation.
+
+Press Tab to focus Preview and review the request.
+```
+
+純粋追加（ユーザー設定を上書きしないプロジェクトローカル定義）の場合:
+
+```text
+External previewer: csv (project-local)
+  Output : text
+  Source : ./tmado.toml (project-local)
+  Match  : *.csv
+  Command: python3 ./tools/preview_csv.py {input}
 
 Press Tab to focus Preview and review the request.
 ```
@@ -164,6 +185,13 @@ Press Tab to focus Preview and review the request.
   将来的に表示マスク設定を追加できる余地を残す
 - プロジェクトローカル定義が許可されていない場合は、プレースホルダではなく
   通常の組み込みプレビューを表示する
+- プロジェクトローカル定義が現在のファイルにマッチしている間は、
+  Preview タイトルにも `[Project]` の小さなバッジを表示する
+  - 例: `Preview: report.pdf [Project]`
+  - 画像・テキスト・プレースホルダ・Yes/No 確認・Loading・実行結果のいずれでも、
+    プロジェクトローカル previewer が選択されている間は表示する
+  - 狭い画面で Preview タイトルに収まらない場合は、ステータスバーにバッジを表示する
+  - No 選択や失敗により組み込みプレビューへフォールバックした場合はバッジを外す
 
 ## 実行トリガーと Yes/No 承認
 
@@ -191,16 +219,23 @@ Press Tab to focus Preview and review the request.
 ### プロジェクトローカルの承認フロー
 
 プロジェクトローカル定義が有効化されている場合、初回実行前に Preview ペイン内に
-Yes/No の確認を表示する。
+Yes/No の確認を表示する。確認画面には上書きの有無にかかわらず
+`Source: ./tmado.toml (project-local)` と `Match:` の実際のパターンを必須表示する。
 
 ```text
-External previewer: pdf (project-local, ./tmado.toml)
-[Notice] This project-local previewer overrides user config previewer.
-
-Command: pdftoppm -png -singlefile -scale-to {height_px} {input} {out}
+External previewer: pdf (project-local)
+[Notice] This project-local previewer overrides user config previewer 'pdf'
+  Source : ./tmado.toml (project-local)
+  Match  : *.pdf
+  Command: pdftoppm -png -singlefile -scale-to {height_px} {input} {out}
 
 Run this command for this session?   [ Yes ]   [ No ]
 ```
+
+`match` に `*` などの広いパターンが含まれる場合も、省略せずそのまま表示する
+（例: `Match: *`、`Match: *.md, docs/*`）。確認画面では `match` の行を折り返さず
+幅に収まる範囲で表示し、収まらない場合は末尾を省略せず中間省略または複数行で
+パターンを確認できるようにする。
 
 - 既定フォーカスは `No`
 - キー操作: `y` = Yes、`n` / `Esc` = No、`←` / `→` / `Tab` で選択、`Enter` で決定
@@ -388,7 +423,12 @@ pub trait StorageBackend {
 - プロジェクトローカル設定から信頼・自動実行設定を変更不可
 - プロジェクトローカルは Yes/No 承認なしに実行しない。承認は fingerprint 単位・
   セッション内のみ
-- プロジェクトローカルがユーザー設定の同じ `match` の定義を上書きする場合は Notice を表示する
+- プレースホルダと Yes/No 確認画面に `Source: ./tmado.toml (project-local)` を必須表示する
+- Yes/No 確認画面に `Match:` の実際のパターンを必須表示し、`*` などの広いルールを
+  確認できるようにする
+- プロジェクトローカル previewer が選択されている間は Preview タイトルに
+  `[Project]` バッジを表示し、収まらない場合はステータスバーへ表示する
+- プロジェクトローカルがユーザーワイド設定を上書き・隠蔽する場合は Notice を表示する
 - プレースホルダのコマンドテンプレートは制御文字を除去して表示（秘密情報の
   画面表示リスクは残るため、将来的なマスク設定を検討）
 - プレースホルダ展開は既存 Shell Action と同じ自動クォート・引用符内禁止に従う
@@ -404,9 +444,11 @@ pub trait StorageBackend {
   - プロジェクトローカル previewer が既定で無効
   - `allow_project_previewers = true` で有効化
   - プロジェクトローカルから `allow_project_previewers` / auto 設定を変更できない
-  - `match` 集合の一致で上書き判定し、内容差分がある場合のみ `overrides_user = true`、同一内容では Notice なし
-  - 同じ `match` 集合・別 `name` でも上書きと判定、異なる `match` は新規ルール
-  - `match` の正規化（順序・重複・空白）と、同一ソース内の重複 `match` 検証
+  - プロジェクトローカル優先のマッチ順序
+  - 同じ `match` 集合・別 `name` でも上書き、異なる `match` でもユーザー定義を隠蔽すれば Notice
+  - 純粋な追加（ユーザー定義が同じファイルにマッチしない）は Notice なし
+  - 同一内容では Notice なし、`match` の正規化と同一ソース内重複検証
+  - auto 対象のユーザー定義を隠蔽しても自動実行されない
 - トリガー:
   - 既定は Preview 能動選択時のみ実行
   - グローバル `"none"` / `"local"` / `"all"` の制御（`"local"` は Local のみ自動）
@@ -414,9 +456,13 @@ pub trait StorageBackend {
   - プロジェクトローカルは auto 設定でも自動実行・即時実行しない
 - 承認:
   - Yes/No のキー・マウス操作、既定 No
+  - プロジェクトローカル定義のプレースホルダと Yes/No 確認画面に
+    `Source: ./tmado.toml (project-local)` と `Match:` が必須表示される
+  - 上書きしない純粋追加でも Source とバッジが表示される
+  - Preview タイトル（または狭い画面ではステータスバー）に `[Project]` バッジが表示される
   - Yes 後は同一 fingerprint をセッション中再確認しない
   - 設定変更・再起動で再確認
-  - No 後のフォールバックと再確認条件
+  - No 後のフォールバックと再確認条件、フォールバック時にバッジが外れる
 - 出力:
   - plain テキストのホストハイライトと `syntax` 上書き
   - ANSI SGR の許可/拒否（OSC・CSI・制御文字・過長シーケンス）
@@ -437,12 +483,11 @@ pub trait StorageBackend {
 
 ## 未確定・実装前に確認したい点
 
-1. 上書き判定は正規化した `match` 集合の完全一致を基本とする想定でよいか
-   （`*.pdf` と `doc/*` のような部分的な重複は上書きとせず、マッチ順序で先勝ち）
+1. Notice は選択ファイルごとの実効マッチ結果で判定する想定でよいか
+   （`*.pdf` のような部分重複で、あるファイルだけユーザー定義を隠蔽するケースに対応）
 2. プロジェクトローカルで No を選んだ際の表示は「組み込みプレビューへフォールバック」でよいか
 3. 外部プレビューアにマッチしたファイルの未実行時、組み込みプレビューを表示せず
    プレースホルダを表示する仕様でよいか
-4. プロジェクトローカル previewer を `auto_load` の対象外（常に能動選択 + Yes）とする方針でよいか
-5. プレースホルダへのコマンドテンプレート表示について、秘密情報マスク設定を
+4. プレースホルダへのコマンドテンプレート表示について、秘密情報マスク設定を
    初期実装から入れるか、後回しにするか
-6. `auto_load = "local"` の判定は `BackendKind::Local` のみ（SSH はリモート扱い）でよいか
+5. `auto_load = "local"` の判定は `BackendKind::Local` のみ（SSH はリモート扱い）でよいか
