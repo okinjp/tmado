@@ -440,6 +440,34 @@ max_dimension = 2560
 cache_bytes = 33554432
 encode_cache_entries = 2
 
+[preview.external]
+# Trusted user config only: enable [[previewers]] in ./tmado.toml
+allow_project_previewers = false
+# none | local | all (local = Local backend only)
+auto_load = "none"
+max_input_bytes = 16777216
+max_text_bytes = 262144
+max_text_lines = 2000
+max_image_bytes = 16777216
+timeout_ms = 5000
+
+# External previewer rules (trusted config; project-local tmado.toml also
+# supports [[previewers]] when allow_project_previewers = true above).
+[[previewers]]
+name = "bat"
+match = ["*.rs", "*.md"]
+backends = ["local"]
+output = "text"
+text_format = "ansi"
+auto_load = "inherit"
+command = "bat --style=plain --color=always {input}"
+
+[[previewers]]
+name = "pdf"
+match = ["*.pdf"]
+output = "image"
+command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
+
 [input]
 refresh_alt_key = "F5"
 
@@ -517,11 +545,28 @@ marquee_max_cycles = 2
 | `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する遅延（ミリ秒、`0` で無効） |
 | `preview.double_click_to_edit` | `true` | Preview ペインのダブルクリックで Edit へ入るか（画像表示時は常に無効） |
 | `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone / SSH）用の上書き |
+| `preview.external.allow_project_previewers` | `false` | カレントの `tmado.toml` の `[[previewers]]` を有効化（信頼済みユーザー設定のみ有効） |
+| `preview.external.auto_load` | `"none"` | 外部プレビューアの自動実行。`"none"` / `"local"`（Local のみ） / `"all"` |
+| `preview.external.max_input_bytes` | `16777216` | 外部プレビューへの入力上限（バイト、0 で無制限） |
+| `preview.external.max_text_bytes` | `262144` | 外部テキスト出力の上限（バイト） |
+| `preview.external.max_text_lines` | `2000` | 外部テキスト出力の行数上限 |
+| `preview.external.max_image_bytes` | `16777216` | 外部画像出力ファイルの上限（バイト） |
+| `preview.external.timeout_ms` | `5000` | 外部プレビューコマンドのタイムアウト（ミリ秒） |
+| `previewers` | なし | 外部プレビューア定義の配列。`name` / `match` / `backends` / `input` / `output` / `text_format` / `syntax` / `auto_load` / 各上限 / `command` |
 | `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
 
 画像読み込み中はプレビュー領域にパスとスピナーを表示します。デコード・エンコード・構文ハイライトはバックグラウンドで行われ、UI をブロックしません。同一ディレクトリの前後画像はローカル時のみメモリへ先読みされ、リモートバックエンドでは既定で無効です。
 
 大きな画像は `max_pixels` でデコード上限を守りつつ、`max_dimension` へ縮小してからメモリキャッシュへ保持します。上限超過時は設定変更を促すメッセージを表示します。8MiB を超える画像ファイルは自動先読みの対象外です。
+
+#### 外部プレビュー（`[[previewers]]`）
+
+拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます。
+
+- 既定では Preview ペインを `Tab` またはクリックで選択したときだけ実行します。`[preview.external].auto_load` と各プレビューアの `auto_load`（`inherit` / `none` / `local` / `all`）で制御できます
+- リモート（SSH / OneDrive / rclone）は入力上限付きで一時ファイルへストリームし、失敗・タイムアウト・上限超過時は組み込みプレビューへフォールバックします
+- カレントの `tmado.toml` に書いた `[[previewers]]` は既定で無効です。信頼済みユーザー設定で `allow_project_previewers = true` を指定した場合のみ有効になり、ユーザー設定より優先されます。プロジェクトローカル定義は常に自動実行されず、初回実行前に Preview ペインで Yes/No 確認（既定 No）を表示し、同じ設定の承認はセッション中のみ保持します
+- プロジェクトローカル定義のプレビューアが選択されている間は Preview タイトルに `[Project]` バッジ（収まらない場合はステータスバー）を表示し、上書き・隠蔽時のみ Notice を表示します
 
 ### タスク設定
 

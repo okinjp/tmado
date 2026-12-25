@@ -183,6 +183,7 @@ pub struct HighlightRequest {
     pub request_id: u64,
     pub path: PathBuf,
     pub content: String,
+    pub syntax: Option<String>,
 }
 
 struct CacheEntry {
@@ -605,9 +606,10 @@ async fn run_highlight_worker(inner: Arc<Inner>) {
         let request_id = req.request_id;
         let path = req.path;
         let content = req.content;
+        let syntax = req.syntax;
         let path_for_worker = path.clone();
         let lines = match tokio::task::spawn_blocking(move || {
-            highlight_with_default_sets(&path_for_worker, &content)
+            highlight_with_default_sets_syntax(&path_for_worker, &content, syntax.as_deref())
         })
         .await
         {
@@ -855,11 +857,35 @@ pub(crate) fn highlight_content(
     path: &Path,
     content: &str,
 ) -> Vec<ratatui::text::Line<'static>> {
-    let syntax = syntax_set
-        .find_syntax_for_file(path)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
+    highlight_content_with_syntax(syntax_set, theme_set, path, content, None)
+}
+
+pub(crate) fn highlight_content_with_syntax(
+    syntax_set: &SyntaxSet,
+    theme_set: &ThemeSet,
+    path: &Path,
+    content: &str,
+    syntax_name: Option<&str>,
+) -> Vec<ratatui::text::Line<'static>> {
+    if syntax_name
+        .map(|name| name.eq_ignore_ascii_case("none"))
+        .unwrap_or(false)
+    {
+        return LinesWithEndings::from(content)
+            .map(|line| ratatui::text::Line::from(line.trim_end_matches(['\r', '\n']).to_string()))
+            .collect();
+    }
+    let syntax = match syntax_name {
+        Some(name) => syntax_set
+            .find_syntax_by_token(name)
+            .or_else(|| syntax_set.find_syntax_by_name(name))
+            .unwrap_or_else(|| syntax_set.find_syntax_plain_text()),
+        None => syntax_set
+            .find_syntax_for_file(path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| syntax_set.find_syntax_plain_text()),
+    };
     let theme: &Theme = theme_set
         .themes
         .get("base16-ocean.dark")
@@ -912,8 +938,16 @@ pub fn highlight_with_default_sets(
     path: &Path,
     content: &str,
 ) -> Vec<ratatui::text::Line<'static>> {
+    highlight_with_default_sets_syntax(path, content, None)
+}
+
+pub fn highlight_with_default_sets_syntax(
+    path: &Path,
+    content: &str,
+    syntax: Option<&str>,
+) -> Vec<ratatui::text::Line<'static>> {
     let (syntax_set, theme_set) = default_syntax_sets();
-    highlight_content(syntax_set, theme_set, path, content)
+    highlight_content_with_syntax(syntax_set, theme_set, path, content, syntax)
 }
 
 /// Convenience helper to build a decode request with the effective settings.

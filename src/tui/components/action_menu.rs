@@ -373,10 +373,14 @@ impl ActionMenuComponent {
                 Err(e) => Message::Error(e.to_string()),
             },
             ContextMenuAction::FocusPreview => {
+                let was_preview = app.focus == Focus::Preview;
                 if app.focus == Focus::Explorer {
                     app.toggle_focus();
                 } else {
                     app.focus = Focus::Preview;
+                }
+                if !was_preview && app.focus == Focus::Preview {
+                    app.activate_external_preview_on_focus();
                 }
                 Message::Consume
             }

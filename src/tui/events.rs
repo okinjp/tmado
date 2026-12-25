@@ -56,6 +56,18 @@ pub enum BackendEvent {
         version: Option<String>,
         elapsed_ms: u64,
     },
+    /// Two-stage progress for external previewers.
+    PreviewStage {
+        request_id: u64,
+        path: PathBuf,
+        stage: PreviewStage,
+    },
+    /// External previewer failed/timed out; fall back to built-in preview.
+    ExternalPreviewFailed {
+        request_id: u64,
+        path: PathBuf,
+        error: String,
+    },
     /// Asynchronous path completion result for the Go to Path input.
     PathSuggestions {
         request_id: u64,
@@ -73,8 +85,20 @@ pub enum BackendEvent {
 }
 
 #[derive(Debug, Clone)]
+pub enum PreviewStage {
+    LoadingInput { downloaded: u64, total: u64 },
+    Converting { previewer: String },
+    DecodingImage,
+}
+
+#[derive(Debug, Clone)]
 pub enum PreviewData {
     Text(String),
+    ExternalText {
+        content: String,
+        syntax: Option<String>,
+    },
+    StyledText(Vec<ratatui::text::Line<'static>>),
     Binary(Vec<u8>),
     Image(image::DynamicImage),
     Directory(Vec<FileMetadata>),

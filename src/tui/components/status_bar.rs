@@ -325,6 +325,12 @@ impl Component for StatusBarComponent {
             let (narrow_text, _) = Self::narrow_task_primary(app, left_width as usize);
             primary_text = narrow_text;
         }
+        let project_badge_in_title = app
+            .preview_title_for_width(app.preview_area.width)
+            .contains("[Project]");
+        if app.project_preview_badge && !project_badge_in_title {
+            primary_text = format!(" [Project]{}", primary_text);
+        }
         let left = left_width as usize;
         let sep = " │ ";
         let sep_width = 3usize;

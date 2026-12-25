@@ -259,6 +259,100 @@ impl StorageBackend for RcloneBackend {
         }
     }
 
+    async fn copy_to_local_file(
+        &self,
+        path: &PathBuf,
+        dest: &std::path::Path,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+        progress: Option<super::ProgressCallback>,
+    ) -> Result<u64> {
+        let full_path = self.full_path(path);
+        let mut child = Command::new("rclone")
+            .args(["cat", &full_path])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("rclone cat stdout unavailable"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("rclone cat stderr unavailable"))?;
+        let stderr_task = tokio::spawn(async move {
+            let mut output = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if output.len() < 8192 {
+                            let take = (8192 - output.len()).min(n);
+                            output.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&output).to_string()
+        });
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dest)
+            .await?;
+        let mut total = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        let result: Result<u64> = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break Err(anyhow!("Operation cancelled"));
+                }
+                read = stdout.read(&mut buf) => match read {
+                    Ok(0) => break Ok(total),
+                    Ok(n) => {
+                        let next = total.saturating_add(n as u64);
+                        if max_bytes > 0 && next > max_bytes {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            break Err(anyhow!("File exceeds external preview input limit"));
+                        }
+                        if let Err(error) = file.write_all(&buf[..n]).await {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            break Err(error.into());
+                        }
+                        total = next;
+                        if let Some(progress) = &progress {
+                            progress(total, 0, "Loading input".to_string());
+                        }
+                    }
+                    Err(error) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break Err(error.into());
+                    }
+                }
+            }
+        };
+        if result.is_err() {
+            let _ = stderr_task.await;
+            return result;
+        }
+        let status = child.wait().await?;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            return Err(anyhow!("rclone cat failed: {}", stderr_text.trim()));
+        }
+        file.flush().await?;
+        result
+    }
+
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
         let status = Command::new("rclone")

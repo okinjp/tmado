@@ -13,6 +13,7 @@ use std::{io, path::PathBuf};
 mod app;
 mod components;
 mod events;
+mod external_preview;
 mod handler;
 mod marquee;
 mod notifications;
@@ -587,6 +588,12 @@ async fn run_app(mut app: App) -> Result<()> {
                         }
                         BackendEvent::PathSuggestions { request_id, result } => {
                             app.apply_path_suggestions_event(request_id, result);
+                        }
+                        BackendEvent::PreviewStage { request_id, path, stage } => {
+                            app.apply_preview_stage_event(request_id, path, stage);
+                        }
+                        BackendEvent::ExternalPreviewFailed { request_id, path, error } => {
+                            app.handle_external_preview_failed(request_id, path, error).await;
                         }
                         BackendEvent::ProtocolChallengeDone {
                             version,
@@ -1908,6 +1915,21 @@ mod tests {
             BackendEvent::PathSuggestions { request_id, result } => {
                 app.apply_path_suggestions_event(request_id, result);
             }
+            BackendEvent::PreviewStage {
+                request_id,
+                path,
+                stage,
+            } => {
+                app.apply_preview_stage_event(request_id, path, stage);
+            }
+            BackendEvent::ExternalPreviewFailed {
+                request_id,
+                path,
+                error,
+            } => {
+                app.handle_external_preview_failed(request_id, path, error)
+                    .await;
+            }
             BackendEvent::ProtocolChallengeDone {
                 version,
                 elapsed_ms,
@@ -2544,6 +2566,7 @@ mod tests {
             request_id: 10,
             path: PathBuf::from("big.rs"),
             content,
+            syntax: None,
         });
         let async_highlight_request = start.elapsed();
         let start_wait = Instant::now();
@@ -6390,6 +6413,300 @@ mod tests {
         let (parent, select) = App::resolve_backend_jump_target(&backend, file.clone()).await;
         assert_eq!(parent, file.parent().unwrap());
         assert_eq!(select, Some(file));
+        Ok(())
+    }
+
+    async fn drain_external_preview(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::Receiver<TuiEvent>,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if app.preview_loading.is_none() && app.external_preview_state.is_none() {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("timed out waiting for external preview");
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(TuiEvent::Backend(event))) => {
+                    dispatch_preview_event(app, event).await;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => anyhow::bail!("preview channel closed"),
+                Err(_) => anyhow::bail!("timed out waiting for external preview event"),
+            }
+        }
+    }
+
+    fn rendered_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_external_preview_project_prompt_badge_and_session_approval() -> Result<()> {
+        use crate::core::previewer::PreviewerRegistry;
+        use crate::core::ssh::SshCliOptions;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("doc.pdf");
+        std::fs::write(&file, "raw pdf bytes")?;
+        let file = std::fs::canonicalize(&file)?;
+        let user_config = db_dir.path().join("user.toml");
+        let project_config = dir.path().join("tmado.toml");
+        std::fs::write(
+            &user_config,
+            r#"
+[preview.external]
+allow_project_previewers = true
+auto_load = "none"
+
+[[previewers]]
+name = "userpdf"
+match = ["*.pdf"]
+command = "printf 'user'"
+output = "text"
+syntax = "none"
+"#,
+        )?;
+        std::fs::write(
+            &project_config,
+            r#"
+[preview.external]
+allow_project_previewers = false
+
+[[previewers]]
+name = "pdf"
+match = ["*.pdf"]
+command = "printf 'project pdf'"
+output = "text"
+text_format = "plain"
+syntax = "none"
+"#,
+        )?;
+        let registry =
+            PreviewerRegistry::load_from_paths(Some(&user_config), Some(&project_config));
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            Some(db_dir.path().join("test.db")),
+            Some(user_config.clone()),
+            false,
+            SshCliOptions::default(),
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.previewer_registry = registry;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(50);
+        app.event_tx = Some(tx);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.refresh().await?;
+
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Placeholder)
+        ));
+        assert!(app.matched_previewer.is_some());
+        assert!(app.project_preview_badge);
+        assert!(app.preview_title().contains("[Project]"));
+        assert!(app.config.preview.external.allow_project_previewers);
+        assert_eq!(
+            app.config.preview.external.auto_load,
+            crate::core::previewer::AutoLoadMode::None
+        );
+
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Source : "));
+        assert!(text.contains("(project-local)"));
+        assert!(text.contains("Match  : *.pdf"));
+        assert!(text.contains("[Notice]"));
+        assert!(text.contains("[Project]"));
+
+        app.focus = Focus::Preview;
+        app.update_preview().await?;
+        let selected_yes = match app.external_preview_state {
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { selected_yes }) => {
+                selected_yes
+            }
+            _ => anyhow::bail!("expected project-local approval prompt"),
+        };
+        assert!(!selected_yes);
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Source : "));
+        assert!(text.contains("(project-local)"));
+        assert!(text.contains("Match  : *.pdf"));
+        assert!(text.contains("[ Yes ]"));
+        assert!(text.contains("[ No ]"));
+
+        // Narrow title drops the badge, so the status bar must show it.
+        let mut narrow_terminal = ratatui::Terminal::new(TestBackend::new(80, 20))?;
+        let mut status_bar = crate::tui::components::status_bar::StatusBarComponent::new();
+        app.preview_area = Rect::new(0, 0, 10, 10);
+        narrow_terminal.draw(|f| {
+            use crate::tui::components::Component;
+            status_bar.draw(f, Rect::new(0, 19, 80, 1), &mut app);
+        })?;
+        assert!(rendered_text(&narrow_terminal).contains("[Project]"));
+        app.preview_area = Rect::new(0, 0, 50, 20);
+
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { selected_yes: true })
+        ));
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        let fingerprint = app.matched_previewer.as_ref().unwrap().rule.fingerprint;
+        assert!(app.previewer_approvals.contains(&fingerprint));
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "project pdf");
+        assert!(app.project_preview_badge);
+
+        // Same fingerprint is approved for the session: no prompt again.
+        app.update_preview().await?;
+        assert!(!matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { .. })
+        ));
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "project pdf");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_external_preview_trusted_placeholder_focus_run_and_decline_fallback() -> Result<()>
+    {
+        use crate::core::previewer::PreviewerRegistry;
+        use crate::core::ssh::SshCliOptions;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.foo");
+        std::fs::write(&file, "original text")?;
+        let file = std::fs::canonicalize(&file)?;
+        let user_config = db_dir.path().join("user.toml");
+        let project_config = dir.path().join("project.toml");
+        std::fs::write(
+            &user_config,
+            r#"
+[preview.external]
+auto_load = "none"
+
+[[previewers]]
+name = "foo"
+match = ["*.foo"]
+command = "printf 'plugin text'"
+output = "text"
+text_format = "plain"
+syntax = "none"
+"#,
+        )?;
+        std::fs::write(&project_config, "")?;
+        let registry =
+            PreviewerRegistry::load_from_paths(Some(&user_config), Some(&project_config));
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            Some(db_dir.path().join("test.db")),
+            Some(user_config),
+            false,
+            SshCliOptions::default(),
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.previewer_registry = registry;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(50);
+        app.event_tx = Some(tx);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.refresh().await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Placeholder)
+        ));
+        assert!(!app.project_preview_badge);
+        assert!(!app.preview_title().contains("[Project]"));
+
+        app.focus = Focus::Preview;
+        app.activate_external_preview_on_focus();
+        assert!(app.preview_loading.is_some());
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "plugin text");
+        assert!(!app.project_preview_badge);
+
+        // Project-local previewer prompted and declined falls back to built-in.
+        let project_config = dir.path().join("project2.toml");
+        std::fs::write(
+            &project_config,
+            r#"
+[[previewers]]
+name = "project-foo"
+match = ["*.foo"]
+command = "printf 'should not run'"
+output = "text"
+syntax = "none"
+"#,
+        )?;
+        let allow_config = db_dir.path().join("allow.toml");
+        std::fs::write(
+            &allow_config,
+            r#"
+[preview.external]
+allow_project_previewers = true
+auto_load = "none"
+"#,
+        )?;
+        app.previewer_registry =
+            PreviewerRegistry::load_from_paths(Some(&allow_config), Some(&project_config));
+        app.config.preview.external.allow_project_previewers = true;
+        app.focus = Focus::Preview;
+        app.update_preview().await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt {
+                selected_yes: false
+            })
+        ));
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert!(app.previewer_approvals.is_empty());
+        assert!(!app.project_preview_badge);
+        assert!(app.preview_content.contains("original text"));
+        // Avoid unused import warning for TestBackend when this branch only uses it in other tests.
+        let _ = &mut terminal;
         Ok(())
     }
 }
