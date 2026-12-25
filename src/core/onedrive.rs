@@ -717,7 +717,7 @@ impl OneDriveBackend {
                 .insert(path.to_string_lossy().to_string(), entry.clone());
             entries.push(entry);
         }
-        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
         Ok(entries)
     }
 
@@ -1868,9 +1868,9 @@ pub mod auth {
         let expires_minutes = device_auth_res.expires_in().as_secs().div_ceil(60);
         eprintln!(
             "Open this URL in a browser on your local machine:\n  {}\n\nEnter this code (valid for about {} minutes):\n  {}\n\nWaiting for authorization...",
-            device_auth_res.verification_uri().to_string(),
+            device_auth_res.verification_uri(),
             expires_minutes,
-            device_auth_res.user_code().secret().to_string()
+            device_auth_res.user_code().secret()
         );
 
         let token_res = client
@@ -1901,7 +1901,7 @@ pub mod auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_backend(server_uri: &str) -> OneDriveBackend {
@@ -1956,7 +1956,7 @@ mod tests {
         assert!(!names.iter().any(|name| name.contains("Personal")));
         let site_entry = entries
             .iter()
-            .find(|entry| entry.path == PathBuf::from("/sites/marketing-team"))
+            .find(|entry| entry.path.as_path() == Path::new("/sites/marketing-team"))
             .unwrap();
         assert_eq!(
             site_entry.display_name.as_deref(),
@@ -2049,10 +2049,10 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries
             .iter()
-            .any(|entry| entry.path == PathBuf::from("/onedrive")));
+            .any(|entry| entry.path.as_path() == Path::new("/onedrive")));
         assert!(entries
             .iter()
-            .any(|entry| entry.path == PathBuf::from("/shared")));
+            .any(|entry| entry.path.as_path() == Path::new("/shared")));
         Ok(())
     }
 

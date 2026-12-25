@@ -58,14 +58,13 @@ fn parse_placeholder(template: &str, start: usize) -> Option<(usize, Placeholder
     let after = &rest[digits..];
     let (consumed, hint) = if after.starts_with('}') {
         (digits + 1, None)
-    } else if let Some(after_colon) = after.strip_prefix(':') {
+    } else {
+        let after_colon = after.strip_prefix(':')?;
         let close = after_colon.find('}')?;
         (
             digits + 1 + close + 1,
             Some(after_colon[..close].to_string()),
         )
-    } else {
-        return None;
     };
     Some((start + 1 + consumed, Placeholder { index, hint }))
 }
@@ -176,18 +175,16 @@ where
             }
         }
 
-        if ch == '{' {
-            if parse_placeholder(template, idx).is_some() {
-                let context = stack
-                    .last()
-                    .map(|ctx| ctx.label())
-                    .unwrap_or("shell expansion");
-                bail!(
+        if ch == '{' && parse_placeholder(template, idx).is_some() {
+            let context = stack
+                .last()
+                .map(|ctx| ctx.label())
+                .unwrap_or("shell expansion");
+            bail!(
                     "Placeholders must appear unquoted in Shell Action templates (found inside {} at byte {})",
                     context,
                     idx
                 );
-            }
         }
 
         let Some(top) = stack.last().copied() else {

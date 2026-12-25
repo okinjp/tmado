@@ -177,6 +177,12 @@ impl EventHandler {
     }
 }
 
+impl Drop for EventHandler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,11 +196,5 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
         // Calling shutdown again is a no-op.
         handler.shutdown();
-    }
-}
-
-impl Drop for EventHandler {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }

@@ -447,10 +447,7 @@ fn resolve_group_name(gid: u32) -> Option<String> {
 #[cfg(unix)]
 fn local_file_info(path: &std::path::Path) -> Result<FileInfo> {
     use std::os::unix::fs::MetadataExt;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) => return Err(error.into()),
-    };
+    let meta = std::fs::symlink_metadata(path)?;
     let file_type = meta.file_type();
     let kind = if file_type.is_symlink() {
         FileKind::Symlink

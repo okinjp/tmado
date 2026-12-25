@@ -184,11 +184,8 @@ mod tests {
             let event = timeout(Duration::from_secs(3), rx.recv())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("watch channel closed"))?;
-            match event {
-                TuiEvent::Backend(BackendEvent::FileChanged(path)) => {
-                    seen.insert(path);
-                }
-                _ => {}
+            if let TuiEvent::Backend(BackendEvent::FileChanged(path)) = event {
+                seen.insert(path);
             }
             if seen.len() >= 3 {
                 break;

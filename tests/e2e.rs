@@ -227,13 +227,8 @@ fn e2e_syntax_highlighting_emits_colors() -> Result<()> {
 
 #[test]
 fn e2e_image_preview_protocols_and_zoom_guide() -> Result<()> {
-    let cases = [
-        ("halfblocks", "Halfblocks"),
-        ("sixel", "Sixel"),
-        ("kitty", "Kitty"),
-        ("iterm2", "iTerm2"),
-    ];
-    for (protocol, label) in cases {
+    let cases = ["halfblocks", "sixel", "kitty", "iterm2"];
+    for protocol in cases {
         let root = tempfile::tempdir()?;
         let cwd = root.path().join("cwd");
         fs::create_dir_all(&cwd)?;

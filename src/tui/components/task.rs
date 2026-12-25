@@ -290,7 +290,7 @@ impl Component for TaskComponent {
                         } else if rect_contains(detail_rect, x, y) {
                             app.focus_detail_pane();
                         }
-                        return Ok(Message::Consume);
+                        Ok(Message::Consume)
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
@@ -304,9 +304,9 @@ impl Component for TaskComponent {
                         } else if rect_contains(detail_rect, x, y) {
                             self.scroll_details(app, if up { -3 } else { 3 });
                         }
-                        return Ok(Message::Consume);
+                        Ok(Message::Consume)
                     }
-                    _ => return Ok(Message::Consume),
+                    _ => Ok(Message::Consume),
                 }
             }
             _ => Ok(Message::Consume),
