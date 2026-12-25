@@ -3551,9 +3551,9 @@ mod tests {
         );
         app.preview_area = Rect::new(0, 0, 60, 20);
         app.ui_layout.preview = Some(app.preview_area);
-        // Narrow list pane: popup cannot fit on the left, so fall back to
-        // suspending the image.
-        app.explorer_area = Rect::new(0, 0, 20, 20);
+        // Extremely narrow list pane: popup cannot fit on the left, so fall
+        // back to suspending the image.
+        app.explorer_area = Rect::new(0, 0, 6, 20);
         app.ui_layout.list = app.explorer_area;
         assert!(app.is_image_preview_active());
 

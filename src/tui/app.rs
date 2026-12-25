@@ -1687,9 +1687,9 @@ impl App {
     /// pane when it is wide enough. This keeps the preview visible and avoids
     /// terminal graphics covering the menu.
     pub fn action_menu_left_pane_rect(&self) -> Option<Rect> {
-        const MIN_LEFT_PANE_POPUP_WIDTH: u16 = 32;
-        const MIN_LEFT_PANE_POPUP_HEIGHT: u16 = 6;
-        if !self.action_menu_open || !(self.has_image_preview() || self.preview_image.is_some()) {
+        const MIN_LEFT_PANE_POPUP_WIDTH: u16 = 8;
+        const MIN_LEFT_PANE_POPUP_HEIGHT: u16 = 4;
+        if !self.action_menu_open || !self.is_image_preview_active() {
             return None;
         }
         let pane = if self.ui_layout.list.width > 0 {
