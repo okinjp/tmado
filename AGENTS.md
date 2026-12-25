@@ -207,6 +207,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/image-preview-performance-design.md`](docs/image-preview-performance-design.md) | 画像デコード/エンコード worker、キャッシュ、先読み設計 |
 | [`docs/loading-indicators-design.md`](docs/loading-indicators-design.md) | 非同期ディレクトリローダー、Activity、未実装の blocking 処理対策 |
 | [`docs/path-jump-design.md`](docs/path-jump-design.md) | Go to Path の入力・非同期補完・ファイルジャンプ設計 |
+| [`docs/preview-plugin-design.md`](docs/preview-plugin-design.md) | 外部コマンドによるプレビュー拡張、承認、リモート入力、Loading 設計 |
 | [`docs/popup-mouse-close-design.md`](docs/popup-mouse-close-design.md) | ポップアップのマウス閉じる操作と外側クリック方針 |
 | [`docs/sharepoint-multiple-sites-design.md`](docs/sharepoint-multiple-sites-design.md) | SharePoint Online 複数サイト・ドキュメントライブラリの仮想ルートと Graph 対応設計 |
 | [`docs/ssh-remote-filer-design.md`](docs/ssh-remote-filer-design.md) | SSH リモートファイラー、SFTP、監視、リモート実行 |
