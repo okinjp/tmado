@@ -15,8 +15,14 @@
   - `text_format = "plain"`: ホスト側の既存 syntect worker でハイライト
   - `text_format = "ansi"`: 外部コマンドの ANSI SGR 出力をホスト側で安全に解析して描画
 - 外部プレビューアの実行は既定で **Preview ペインを能動的に選択したときのみ**
-- `auto_load`（ローカル）と `remote_auto_load`（リモート）は既定 `false`。
-  信頼済みユーザー設定で明示的に有効化した場合のみ自動実行する
+- `auto_load` は `"none"` / `"local"` / `"all"` の 3 値（既定 `"none"`）とし、
+  Local のみ自動実行する `"local"` をサポートする
+  - `"none"`: 常に Preview ペインの能動選択時のみ実行
+  - `"local"`: Local バックエンドのときだけ Explorer 選択で自動実行（SSH / OneDrive / rclone は能動選択時のみ）
+  - `"all"`: Local・リモートともに Explorer 選択で自動実行
+- 各プレビューア定義でも `auto_load = "inherit" | "none" | "local" | "all"` で
+  個別に切り替えられる（既定 `"inherit"` でグローバル設定に従う）
+- 自動実行設定は信頼済みユーザー設定でのみ有効。プロジェクトローカル定義は常に自動実行しない
 - プロジェクトローカル定義の外部プレビューアは既定で無効。
   信頼済みユーザー設定で `allow_project_previewers = true` を指定した場合のみ有効にする
 - プロジェクトローカル定義がユーザー設定の同じプレビューアを上書きする場合のみ、
@@ -38,11 +44,9 @@
 # 信頼済みユーザー設定でのみ有効。プロジェクトローカル設定では無視する
 allow_project_previewers = false
 
-# 外部プレビューアを Explorer の選択変更で自動実行するか
-auto_load = false
-
-# リモートバックエンドでも Explorer の選択変更で自動実行するか
-remote_auto_load = false
+# 自動読み込み: "none" | "local" | "all"（既定は "none"）
+# 信頼済みユーザー設定でのみ有効。プロジェクトローカル設定では無視する
+auto_load = "none"
 
 # 入力・出力の安全上限
 max_input_bytes = 16777216       # 16 MiB
@@ -52,15 +56,22 @@ max_image_bytes = 16777216       # 16 MiB
 timeout_ms = 5000
 ```
 
-- `auto_load` / `remote_auto_load` は独立して判定する
-  - `auto_load = false`: Local でも Preview 能動選択時のみ実行
-  - `auto_load = true`, `remote_auto_load = false`: Local は自動、リモートは能動選択時のみ
-  - `remote_auto_load = true`: リモートも自動
-- プロジェクトローカル設定から `allow_project_previewers` / `auto_load` /
-  `remote_auto_load` を変更できない。読み込み元を信頼区分とともに保持し、
-  信頼済み設定値だけを使用する
-- プロジェクトローカル定義のプレビューアは `auto_load` / `remote_auto_load` の対象外とし、
-  常に能動選択 + Yes 承認後のみ実行する
+- `auto_load` は文字列で指定する。不正な値は設定検証エラーとする
+  - `"none"`: Local でも Preview 能動選択時のみ実行
+  - `"local"`: Local バックエンドのみ Explorer 選択時に自動実行。
+    SSH / OneDrive / rclone などのリモートは Preview 能動選択時のみ実行
+  - `"all"`: Local・リモートともに Explorer 選択時に自動実行
+- 各プレビューアの `auto_load` はグローバル設定を個別に上書きする
+  - `"inherit"`（既定）: グローバル `[preview.external].auto_load` に従う
+  - `"none"`: グローバルが `"local"` / `"all"` でも、このプレビューアは自動実行しない
+  - `"local"`: グローバルが `"none"` でも、このプレビューアは Local のみ自動実行する
+  - `"all"`: グローバルが `"none"` / `"local"` でも、このプレビューアは Local・リモート両方で自動実行する
+- プロジェクトローカル設定から `allow_project_previewers` / `auto_load` を
+  変更できない。読み込み元を信頼区分とともに保持し、信頼済み設定値だけを使用する
+- プロジェクトローカル定義のプレビューアは `auto_load` の対象外（実効値は常に
+  `"none"` 相当）とし、常に能動選択 + Yes 承認後のみ実行する
+  - ユーザー設定の同名プレビューアをプロジェクトローカル定義が上書きした場合も、
+    自動実行設定は引き継がず、能動選択 + Yes 承認を必須とする
 
 ### プレビューア定義
 
@@ -71,6 +82,7 @@ match = ["*.pdf"]
 backends = ["local", "onedrive", "rclone"]  # 省略時は全バックエンド
 input = "path"                              # path のみ（将来 stdin を検討）
 output = "image"                            # text | image
+auto_load = "inherit"                       # inherit | none | local | all
 # text_format = "plain"                     # output = "text" の場合: plain | ansi
 # syntax = "auto"                           # plain の場合: auto | none | syntect 構文名
 # max_input_bytes = 16777216               # 任意でルール別上書き
@@ -148,12 +160,17 @@ Press Tab to focus Preview and review the request.
 
 | 条件 | 動作 |
 |---|---|
-| Explorer でマッチ対象を選択（`auto_load` 無効） | プレースホルダ表示のみ。コマンドは実行しない |
+| Explorer でマッチ対象を選択（実効 `auto_load = "none"`） | プレースホルダ表示のみ。コマンドは実行しない |
 | Preview ペインを `Tab` / クリックで能動選択 | 実行開始（プロジェクトローカルは承認確認を先に表示） |
 | Preview フォーカス中に対象が変化（検索結果の `n/p` 等） | 新しい対象について実行開始 |
-| `auto_load = true`（Local、信頼済み設定） | Explorer 選択時にも実行開始 |
-| `remote_auto_load = true`（信頼済み設定） | リモートでも Explorer 選択時にも実行開始 |
+| Explorer 選択 + 実効 `"local"` + バックエンドが Local | 自動実行開始 |
+| Explorer 選択 + 実効 `"local"` + バックエンドがリモート | 実行しない（能動選択時に実行） |
+| Explorer 選択 + 実効 `"all"` + Local / リモート | 自動実行開始 |
 | プロジェクトローカル定義 | 上記の自動設定では実行しない。能動選択時のみ Yes/No 確認へ進む |
+
+実効値は「プレビューアの `auto_load` が `"inherit"` 以外ならその値、`"inherit"` なら
+グローバル `[preview.external].auto_load`」で決定する。`"local"` の判定は
+`BackendKind::Local` のみを対象とし、SSH はリモート扱いとする。
 
 - 外部プレビューアの先読み（prefetch）は禁止する
 - リモートの外部プレビューアは同時実行 1 件に制限し、選択変更・画面離脱・終了時に
@@ -367,7 +384,8 @@ pub trait StorageBackend {
 - 子プロセスの stdout / stderr はホストで上限付き処理し、生データを端末へ流さない
 - ANSI は許可した SGR のみ解析し、OSC/CSI 制御・制御文字を拒否する
 - 一時ファイルは権限制限・即削除・起動時掃除を行う
-- リモートの自動実行は信頼済み設定の `remote_auto_load = true` がない限り行わない
+- リモートの自動実行は信頼済み設定の実効 `auto_load = "all"` がない限り行わない
+  （`"local"` は Local バックエンドのみが対象）
 
 ## テスト計画（実装時）
 
@@ -379,7 +397,8 @@ pub trait StorageBackend {
   - マッチ順序・同名検証
 - トリガー:
   - 既定は Preview 能動選択時のみ実行
-  - `auto_load` / `remote_auto_load` の独立制御
+  - グローバル `"none"` / `"local"` / `"all"` の制御（`"local"` は Local のみ自動）
+  - プレビューア単位の `"inherit"` / `"none"` / `"local"` / `"all"` 上書き
   - プロジェクトローカルは auto 設定でも自動実行・即時実行しない
 - 承認:
   - Yes/No のキー・マウス操作、既定 No
@@ -414,3 +433,4 @@ pub trait StorageBackend {
 4. プロジェクトローカル previewer を `auto_load` の対象外（常に能動選択 + Yes）とする方針でよいか
 5. プレースホルダへのコマンドテンプレート表示について、秘密情報マスク設定を
    初期実装から入れるか、後回しにするか
+6. `auto_load = "local"` の判定は `BackendKind::Local` のみ（SSH はリモート扱い）でよいか
