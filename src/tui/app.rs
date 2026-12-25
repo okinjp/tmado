@@ -1,6 +1,7 @@
 use anyhow::Result;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
+    buffer::CellDiffOption,
     layout::Rect,
     style::{Color, Style, Stylize},
     widgets::{Block, ListState, Paragraph, TableState},
@@ -10,6 +11,7 @@ use std::io::IsTerminal;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex as StdMutex},
@@ -1662,6 +1664,56 @@ impl App {
             PreviewPaneMode::Edit
         } else {
             PreviewPaneMode::Preview
+        }
+    }
+
+    /// True while a modal or popup is drawn above the normal panes. Image
+    /// previews are suspended in that state so terminal graphics protocols
+    /// cannot cover the popup or leave stale cells behind.
+    pub fn modal_overlay_open(&self) -> bool {
+        self.action_menu_open
+            || self.show_guide_overlay
+            || self.file_info.is_some()
+            || self.waiting_to_quit
+            || self.pending_delete_confirm.is_some()
+            || self.loading_popup_visible()
+            || self.input_mode != InputMode::Normal
+    }
+
+    fn textual_clear_area_sequence(&self, inner: Rect) -> Option<String> {
+        let protocol = self.preview_image.as_deref()?;
+        let is_tmux = match protocol {
+            ratatui_image::protocol::Protocol::Sixel(proto) => proto.is_tmux,
+            ratatui_image::protocol::Protocol::ITerm2(proto) => proto.is_tmux,
+            _ => return None,
+        };
+        Some(image_clear_sequence(inner.width, inner.height, is_tmux))
+    }
+
+    pub fn render_cleared_image_preview_area(&self, f: &mut ratatui::Frame, inner: Rect) {
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let clear_sequence = self.textual_clear_area_sequence(inner);
+        {
+            let buffer = f.buffer_mut();
+            for y in inner.top()..inner.bottom() {
+                for x in inner.left()..inner.right() {
+                    if let Some(cell) = buffer.cell_mut((x, y)) {
+                        cell.reset();
+                    }
+                }
+            }
+        }
+        if let Some(sequence) = clear_sequence {
+            if let Some(cell) = f.buffer_mut().cell_mut((inner.x, inner.y)) {
+                // Keep the erase sequence in one cell while telling ratatui
+                // that the cursor still advances exactly one column.
+                cell.set_symbol(&sequence);
+                if let Some(one) = NonZeroU16::new(1) {
+                    cell.set_diff_option(CellDiffOption::ForcedWidth(one));
+                }
+            }
         }
     }
 
@@ -7631,6 +7683,24 @@ impl App {
         }
         changed
     }
+}
+
+fn image_clear_sequence(width: u16, height: u16, is_tmux: bool) -> String {
+    use std::fmt::Write;
+    let (start, escape, end) = ratatui_image::picker::cap_parser::Parser::escape_tmux(is_tmux);
+    let mut sequence = String::from(start);
+    if height <= 1 {
+        let _ = write!(sequence, "{escape}[{width}X");
+    } else {
+        for _ in 0..height {
+            let _ = write!(sequence, "{escape}[{width}X{escape}[1B");
+        }
+        let _ = write!(sequence, "{escape}[{height}A");
+    }
+    sequence.push_str(end);
+    // Leave the cursor where a normal one-cell print would end.
+    sequence.push(' ');
+    sequence
 }
 
 impl Drop for App {

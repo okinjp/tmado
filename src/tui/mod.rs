@@ -3524,6 +3524,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_action_menu_over_builtin_image_preview_hides_and_restores_image() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let image_path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255])).save(&image_path)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.focus = Focus::Explorer;
+        app.refresh().await?;
+        let image_path = std::fs::canonicalize(&image_path)?;
+        select_path(&mut app, &image_path);
+        app.apply_preview_data(
+            image_path.clone(),
+            crate::tui::events::PreviewData::Image(image::open(&image_path)?),
+        );
+        app.preview_area = Rect::new(0, 0, 60, 20);
+        app.ui_layout.preview = Some(app.preview_area);
+        assert!(app.is_image_preview_active());
+
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        let has_painted_image = |terminal: &ratatui::Terminal<TestBackend>| {
+            terminal.backend().buffer().content().iter().any(|cell| {
+                cell.bg == ratatui::style::Color::Rgb(10, 20, 30)
+                    || cell.fg == ratatui::style::Color::Rgb(10, 20, 30)
+            })
+        };
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(
+            has_painted_image(&terminal),
+            "expected halfblock image output"
+        );
+
+        // Opening the action menu must clear the image from the terminal cell
+        // buffer so terminal graphics cannot obscure the popup.
+        app.action_menu_open = true;
+        app.action_menu_state.select(Some(0));
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(!has_painted_image(&terminal));
+        assert!(app.is_image_preview_active());
+
+        // Closing the modal restores the same image preview state.
+        app.action_menu_open = false;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(has_painted_image(&terminal));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_narrow_screen_popups_stay_windowed_and_clamped() -> Result<()> {
         use crate::core::config::ActionConfig;
         use crate::tui::components::action_form::ActionFormComponent;
