@@ -1752,11 +1752,7 @@ impl SshBackend {
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let line = text.lines().next().unwrap_or("");
-        let raw = if user {
-            line.split(':').nth(2)
-        } else {
-            line.split(':').nth(2)
-        };
+        let raw = line.split(':').nth(2);
         raw.and_then(|v| v.trim().parse::<u32>().ok())
             .ok_or_else(|| {
                 anyhow!(

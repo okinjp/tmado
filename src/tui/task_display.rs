@@ -96,7 +96,7 @@ pub fn summarize_command(command: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    let mut tokens = command.trim().split_whitespace();
+    let mut tokens = command.split_whitespace();
     let Some(first) = tokens.next() else {
         return String::new();
     };
@@ -112,7 +112,7 @@ pub fn summarize_command(command: &str, max_width: usize) -> String {
         .trim_matches(|c| c == '"' || c == '\'')
         .trim_end_matches(';');
     let base = token
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(token);

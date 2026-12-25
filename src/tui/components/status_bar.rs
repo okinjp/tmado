@@ -436,7 +436,7 @@ impl Component for StatusBarComponent {
 
         app.ui_layout.status = area;
         app.ui_layout.status_guide_rect = rect_for("[h] Guide ");
-        app.ui_layout.status_refresh_rect = refresh_text.as_deref().and_then(|text| rect_for(text));
+        app.ui_layout.status_refresh_rect = refresh_text.as_deref().and_then(rect_for);
         app.ui_layout.status_dir_rect = dir_rect;
 
         let status_style = notification_style

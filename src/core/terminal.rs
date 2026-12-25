@@ -146,6 +146,14 @@ impl TerminalSession {
     }
 }
 
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,13 +199,5 @@ mod tests {
         assert!(tail.contains("LEN:6"));
         session.kill()?;
         Ok(())
-    }
-}
-
-impl Drop for TerminalSession {
-    fn drop(&mut self) {
-        if !self.exited {
-            let _ = self.child.kill();
-        }
     }
 }

@@ -1567,7 +1567,7 @@ impl App {
                 }
             }
             let remaining = deadline.saturating_duration_since(now);
-            let slice_ms = remaining.as_millis().min(25).max(1) as i32;
+            let slice_ms = remaining.as_millis().clamp(1, 25) as i32;
             let mut pollfd = libc::pollfd {
                 fd: 0,
                 events: libc::POLLIN,
@@ -5116,21 +5116,20 @@ impl App {
                             if now.duration_since(last_time).as_millis() < 500
                                 && x == last_x
                                 && y == last_y
+                                && self.view_mode == ViewMode::Explorer
                             {
-                                if self.view_mode == ViewMode::Explorer {
-                                    let selected = self.table_state.selected().unwrap_or(0);
-                                    if let Some(entry) = self.entries.get(selected).cloned() {
-                                        if entry.is_dir {
-                                            let previous_dir = self.current_dir.clone();
-                                            self.begin_directory_load_with_presentation(
-                                                entry.path,
-                                                DirectoryLoadMode::Navigate,
-                                                None,
-                                                previous_dir,
-                                                true,
-                                            )
-                                            .await?;
-                                        }
+                                let selected = self.table_state.selected().unwrap_or(0);
+                                if let Some(entry) = self.entries.get(selected).cloned() {
+                                    if entry.is_dir {
+                                        let previous_dir = self.current_dir.clone();
+                                        self.begin_directory_load_with_presentation(
+                                            entry.path,
+                                            DirectoryLoadMode::Navigate,
+                                            None,
+                                            previous_dir,
+                                            true,
+                                        )
+                                        .await?;
                                     }
                                 }
                             }
@@ -5213,8 +5212,8 @@ impl App {
     }
 
     pub fn toggle_focus(&mut self) {
-        let previous_focus = self.focus.clone();
-        let next_focus = match (self.view_mode.clone(), self.focus) {
+        let previous_focus = self.focus;
+        let next_focus = match (self.view_mode, self.focus) {
             (ViewMode::Explorer, Focus::Explorer) => {
                 let selected = self.table_state.selected().unwrap_or(0);
                 if let Some(entry) = self.entries.get(selected) {
@@ -6265,7 +6264,7 @@ impl App {
                 (TaskKind::KeywordSearch { .. }, TaskData::Search(s)) => {
                     self.enter_search_view(s).await;
                 }
-                _ => return,
+                _ => (),
             }
         }
     }
@@ -7247,11 +7246,7 @@ impl App {
         args: &FileOperationArgs,
     ) -> Result<String> {
         let quote = |p: &PathBuf| ssh::shell_quote(&p.to_string_lossy());
-        let quoted_sources = sources
-            .iter()
-            .map(|p| quote(p))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let quoted_sources = sources.iter().map(&quote).collect::<Vec<_>>().join(" ");
         let command = match operation {
             BackendOperationKind::Copy => {
                 let dest =

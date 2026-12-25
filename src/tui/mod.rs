@@ -892,9 +892,9 @@ fn key_to_bytes(key: event::KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Char(c) => {
             if ctrl {
                 let mut b = c as u8;
-                if b >= b'a' && b <= b'z' {
+                if b.is_ascii_lowercase() {
                     b -= b'a' - 1;
-                } else if b >= b'A' && b <= b'Z' {
+                } else if b.is_ascii_uppercase() {
                     b -= b'A' - 1;
                 } else if c == '[' {
                     b = 27;
@@ -1057,7 +1057,7 @@ fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Resu
     let inner = app
         .ui_layout
         .terminal_inner
-        .or_else(|| app.ui_layout.preview)
+        .or(app.ui_layout.preview)
         .map(|r| {
             ratatui::layout::Rect::new(
                 r.x.saturating_add(1),
@@ -1251,7 +1251,7 @@ mod tests {
         let db_path = db_dir.path().join("test.db");
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.refresh().await?;
-        assert_eq!(app.table_state.selected().is_some(), true);
+        assert!(app.table_state.selected().is_some());
         Ok(())
     }
 
@@ -3612,7 +3612,7 @@ mod tests {
 
         let dir = tempdir()?;
         let db_dir = tempdir()?;
-        let mut app = App::new(
+        let app = App::new(
             dir.path().to_path_buf(),
             db_dir.path().join("test.db"),
             None,
@@ -3654,15 +3654,6 @@ mod tests {
         use ratatui_image::protocol::sixel::Sixel;
         use ratatui_image::protocol::Protocol;
 
-        let dir = tempdir()?;
-        let db_dir = tempdir()?;
-        let mut app = App::new(
-            dir.path().to_path_buf(),
-            db_dir.path().join("test.db"),
-            None,
-            false,
-        )
-        .await?;
         let image_rect = Rect::new(1, 1, 4, 3);
         let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             8,
@@ -4745,14 +4736,12 @@ mod tests {
         let err = app
             .navigate_to("ssh://other.example.com/tmp")
             .await
-            .err()
-            .expect("switching SSH hosts must be rejected");
+            .expect_err("switching SSH hosts must be rejected");
         assert!(err.to_string().contains("cannot switch hosts"));
         let err = app
             .navigate_to("od://")
             .await
-            .err()
-            .expect("switching backend in SSH mode must be rejected");
+            .expect_err("switching backend in SSH mode must be rejected");
         assert!(err.to_string().contains("cannot switch"));
         Ok(())
     }
@@ -5461,7 +5450,7 @@ mod tests {
         assert_eq!(
             app.build_privileged_operation_command(
                 BackendOperationKind::Copy,
-                &[src.clone()],
+                std::slice::from_ref(&src),
                 Some(&dest),
                 &args,
             )?,
@@ -5471,7 +5460,7 @@ mod tests {
         assert_eq!(
             app.build_privileged_operation_command(
                 BackendOperationKind::Move,
-                &[src.clone()],
+                std::slice::from_ref(&src),
                 Some(&dest),
                 &args,
             )?,
@@ -5481,7 +5470,7 @@ mod tests {
         assert_eq!(
             app.build_privileged_operation_command(
                 BackendOperationKind::Delete,
-                &[src.clone()],
+                std::slice::from_ref(&src),
                 None,
                 &args,
             )?,
@@ -5491,7 +5480,7 @@ mod tests {
         assert_eq!(
             app.build_privileged_operation_command(
                 BackendOperationKind::Chmod,
-                &[src.clone()],
+                std::slice::from_ref(&src),
                 None,
                 &args,
             )?,
@@ -5502,7 +5491,7 @@ mod tests {
         assert_eq!(
             app.build_privileged_operation_command(
                 BackendOperationKind::Chown,
-                &[src.clone()],
+                std::slice::from_ref(&src),
                 None,
                 &args,
             )?,
@@ -6250,7 +6239,6 @@ mod tests {
 
         // Virtual backends do not offer the current-directory shell.
         use crate::core::onedrive::{auth, OneDriveBackend, TokenData};
-        use crate::core::StorageBackend;
         let token = TokenData {
             access_token: "token".to_string(),
             refresh_token: None,

@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(center.current_message(), Some("error"));
         center.push_at(NotificationLevel::Error, "new error", now, None);
         assert_eq!(center.current_message(), Some("new error"));
-        assert_eq!(center.dismiss_all(), true);
+        assert!(center.dismiss_all());
         assert!(center.current().is_none());
     }
 
