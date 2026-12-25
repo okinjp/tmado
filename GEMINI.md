@@ -130,11 +130,11 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 - tmado はローカルで動作し、OpenSSH の `ssh` バイナリと SFTP サブシステム経由でリモートを操作する。リモートに tmado は不要。
 - 起動: `tmado ssh://[user@]host[:port]/path` または `tmado --ssh [user@]host[:port] [--path PATH]`。`App::new_with_options` に `SshCliOptions` を渡し、`run_tui` は接続検証を alternate screen 前に済ませる。
 - ファイル操作 (`SshBackend`): `ssh -T ... -s <dest> sftp` 上の最小 SFTP v3 クライアント。`SftpPool` は `pool_size`（既定2）の永続セッションを持ち、冪等操作は transport error 時に1回再接続、write/delete は自動再試行しない。attrs から `FileMetadata` を生成し、symlink のみ `stat` を追加。`preview_policy=Remote`, `supports_local_watch=false`, `scope_id=ssh://user@host:port`。
-- SSHオプション: `--ssh-option KEY=VALUE`（`-o`）、`--ssh-arg ARG`（`-`始まりの1トークン）、`--ssh-config`/`--ssh-identity`/`--ssh-jump`（`-F`/`-i`/`-J`）。優先順位は CLI → `[storage.ssh].options` → 既定値（OpenSSHの先勝ちを利用）。全サブプロセスで同じ解決済み引数を使う。ControlMasterは必須・自動管理せず、ユーザー設定を尊重。
+- SSHオプション: `--ssh-option KEY=VALUE`（`-o`）、`--ssh-arg ARG`（`-`始まりの1トークン）、`--ssh-config`/`--ssh-identity`/`--ssh-jump`（`-F`/`-i`/`-J`）。優先順位は CLI → `[storage.ssh].options` → 既定値（OpenSSHの先勝ちを利用）。`connect_timeout_ms` は秒単位に切り上げ、0 は1秒、2147483647000ms 超はエラー。全サブプロセスで同じ解決済み引数を使う。ControlMasterは必須・自動管理せず、ユーザー設定を尊重。
 - パス: SSHモードでは相対/`~`/絶対をリモート基準で解決し `std::fs` を使わない。`Go to Path` は同一接続先のリモートパスのみ許可（別ホスト/別スキームはエラー）。ローカルモードから `ssh://` への切替は可。Go to Path は候補一覧・カーソル編集・ブラケットペースト・Local/現バックエンド（SSH等）の非同期補完・`ssh://` Host 補完・ファイルパス指定時の親ディレクトリ選択に対応する（`docs/path-jump-design.md`）。
 - Preview: `[preview.remote]` を使用。画像は `[storage.ssh].max_preview_download_bytes` 超過時にダウンロードせずエラー表示。画像キャッシュキーと重複ハッシュキャッシュは `scope_id` で分離。
 - 編集/端末/アクション/BulkAction: SSHモードではローカル `sh` を直接使わず、`ssh -tt` または `ssh -T` で `cd -- '<remote_cwd>' && <cmd>` をリモート実行する。ローカルPTYのcwdにはリモートパスを設定しない。パス・引数は `shell_quote` でエスケープ。BulkActionはキャンセル時にローカル `ssh` 子プロセスを kill する。トップレベル `editor_command` は使わず `[storage.ssh].editor_command` またはリモート `$EDITOR` を使う。
-- 監視: ローカル `notify` は `supports_local_watch` が true のバックエンドのみ。SSHでは任意で `SshWatcher` が現在ディレクトリのみ監視する（`watch_mode=off|auto|inotify|python|poll`, 既定 off）。固定スクリプトを `ssh -T ... -- sh -s` の stdin で実行し、イベントをデバウンスして既存 `BackendEvent::FileChanged` に流す。
+- 監視: ローカル `notify` は `supports_local_watch` が true のバックエンドのみ。SSHでは任意で `SshWatcher` が現在ディレクトリのみ監視する（`watch_mode=off|auto|inotify|python|poll`, 既定 off）。固定スクリプトを `ssh -T ... -- sh -s` の stdin で実行し、イベントをデバウンスして既存 `BackendEvent::FileChanged` に流す。予期しない停止は世代を照合して一度だけ警告し、自動再接続しない。
 - 検索: `SearchEngine` は `StorageBackend::max_search_file_bytes` を超えるファイルを読み飛ばす（SSH既定1MiB、0で無制限）。重複検索はスコープ付きキャッシュを使う。
 - Guide Information の `Backend` に `SSH user@host:port` を表示。
 
@@ -189,6 +189,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
   - プレビュータイトルに選択中プロトコルとズーム率を表示する。
   - 画像サイズはメモリ上限（総メモリの1%、1MB〜64MBにクランプ）で制限する。
 - テキストプレビュー: syntect の `SyntaxSet` / `ThemeSet` を遅延ロードし、行ごとのスタイル付き `Line` を描画する。256KBを超えるテキストはハイライトを省略して応答性を維持する。
+- ハイライト worker の異常終了時は debug ログを出し、元テキストを表示する。リリースビルドは `panic = "abort"` のため panic 後のフォールバックはできない。
 - アーカイブプレビュー: `zip` は EOCD/Central Directory を `read_range` で読み、`tar` / 圧縮 TAR（gzip / zstd / xz / bzip2）は先頭部分から一覧を生成する。圧縮 TAR は worker で展開し、zstd window / xz デコーダーメモリを各 32 MiB に制限する。外部プレビューの優先順位は変更しない。
 - 画像プレビューの操作: `+`/`-`（および `z`/`x`）でズーム、矢印でパン、`m` でスケールモード、`b` で背景、`n`/`p` で前後画像、`s` でスライドショー。
 - `Picker` は `[preview] protocol` で固定可能。`auto` 時は端末クエリを使用する。tmux/screen では `Picker::halfblocks()` にフォールバックし、クエリタイムアウトによる初回キー入力消費を避ける。

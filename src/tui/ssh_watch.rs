@@ -12,6 +12,17 @@ use tokio::task::JoinHandle;
 
 const WATCH_DEBOUNCE_MS: u64 = 200;
 
+pub fn should_report_stop(
+    generation: u64,
+    active_generation: Option<u64>,
+    watch_key: Option<&(PathBuf, SshConnectionSpec)>,
+    current_dir: &Path,
+    current_spec: Option<&SshConnectionSpec>,
+) -> bool {
+    active_generation == Some(generation)
+        && watch_key.is_some_and(|(dir, spec)| dir == current_dir && Some(spec) == current_spec)
+}
+
 pub struct SshWatcher {
     handle: JoinHandle<()>,
 }
@@ -23,6 +34,7 @@ impl SshWatcher {
         interval_ms: u64,
         watch_dir: &Path,
         tx: mpsc::Sender<TuiEvent>,
+        generation: u64,
     ) -> Result<Self> {
         let (args, script) = build_ssh_watch_command(&spec, mode, watch_dir, interval_ms)?;
         let mut command = Command::new("ssh");
@@ -33,6 +45,7 @@ impl SshWatcher {
             watch_dir.to_path_buf(),
             tx,
             WATCH_DEBOUNCE_MS,
+            generation,
         )
         .await
     }
@@ -43,6 +56,7 @@ impl SshWatcher {
         watch_dir: PathBuf,
         tx: mpsc::Sender<TuiEvent>,
         debounce_ms: u64,
+        generation: u64,
     ) -> Result<Self> {
         command
             .stdin(Stdio::piped())
@@ -97,7 +111,11 @@ impl SshWatcher {
                             }
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::debug!("ssh watcher stdout failed: {}", error);
+                        break;
+                    }
                 }
             }
         });
@@ -142,6 +160,11 @@ impl SshWatcher {
                     .send(TuiEvent::Backend(BackendEvent::FileChanged(path)))
                     .await;
             }
+            let _ = tx
+                .send(TuiEvent::Backend(BackendEvent::SshWatcherStopped {
+                    generation,
+                }))
+                .await;
         });
         Ok(Self { handle })
     }
@@ -152,8 +175,9 @@ impl SshWatcher {
         watch_dir: PathBuf,
         tx: mpsc::Sender<TuiEvent>,
         debounce_ms: u64,
+        generation: u64,
     ) -> Result<Self> {
-        Self::spawn_command(command, None, watch_dir, tx, debounce_ms).await
+        Self::spawn_command(command, None, watch_dir, tx, debounce_ms, generation).await
     }
 }
 
@@ -178,7 +202,7 @@ mod tests {
             "printf 'C\\tfirst.txt\\nC\\tsecond.txt\\n'; sleep 0.05; printf 'MODIFY\\t/tmp/abs.txt\\n'",
         );
         let (tx, mut rx) = mpsc::channel(16);
-        let watcher = SshWatcher::start_test_command(command, watch_dir.clone(), tx, 30).await?;
+        let watcher = SshWatcher::start_test_command(command, watch_dir.clone(), tx, 30, 1).await?;
         let mut seen = HashSet::new();
         for _ in 0..3 {
             let event = timeout(Duration::from_secs(3), rx.recv())
@@ -195,6 +219,92 @@ mod tests {
         assert!(seen.contains(&watch_dir.join("second.txt")));
         assert!(seen.contains(&PathBuf::from("/tmp/abs.txt")));
         drop(watcher);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unexpected_exit_reports_once_after_pending_changes() -> Result<()> {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("printf 'C\\tfile.txt\\n'; exit 1");
+        let (tx, mut rx) = mpsc::channel(16);
+        let _watcher =
+            SshWatcher::start_test_command(command, PathBuf::from("/remote"), tx.clone(), 200, 42)
+                .await?;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await?,
+            Some(TuiEvent::Backend(BackendEvent::FileChanged(path))) if path == Path::new("/remote/file.txt")
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await?,
+            Some(TuiEvent::Backend(BackendEvent::SshWatcherStopped {
+                generation: 42
+            }))
+        ));
+        assert!(timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intentional_stop_does_not_report_failure() -> Result<()> {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exec sleep 30");
+        let (tx, mut rx) = mpsc::channel(16);
+        let watcher =
+            SshWatcher::start_test_command(command, PathBuf::from("/remote"), tx.clone(), 30, 1)
+                .await?;
+        drop(watcher);
+        assert!(timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stop_notification_requires_current_watcher() -> Result<()> {
+        let dest = crate::core::ssh::parse_ssh_destination("host")?;
+        let spec = SshConnectionSpec::from_destination(
+            dest,
+            &crate::core::ssh::SshCliOptions::default(),
+            &crate::core::config::SshConfig::default(),
+        )?;
+        let key = (PathBuf::from("/remote"), spec);
+        assert!(should_report_stop(
+            2,
+            Some(2),
+            Some(&key),
+            Path::new("/remote"),
+            Some(&key.1)
+        ));
+        assert!(!should_report_stop(
+            1,
+            Some(2),
+            Some(&key),
+            Path::new("/remote"),
+            Some(&key.1)
+        ));
+        assert!(!should_report_stop(
+            2,
+            None,
+            Some(&key),
+            Path::new("/remote"),
+            Some(&key.1)
+        ));
+        assert!(!should_report_stop(
+            2,
+            Some(2),
+            Some(&key),
+            Path::new("/other"),
+            Some(&key.1)
+        ));
+        assert!(!should_report_stop(
+            2,
+            Some(2),
+            Some(&key),
+            Path::new("/remote"),
+            None
+        ));
         Ok(())
     }
 }

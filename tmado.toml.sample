@@ -38,6 +38,7 @@ tenant_id = "common"
 [storage.ssh]
 # Starting remote path for --ssh without an explicit path ("." = remote home)
 default_path = "."
+# Rounded up to seconds; 0 means 1 second. Maximum: 2147483647000 ms.
 connect_timeout_ms = 10000
 keepalive_interval_sec = 15
 keepalive_count_max = 3

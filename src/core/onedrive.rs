@@ -226,16 +226,6 @@ impl OneDriveBackend {
         self
     }
 
-    fn normalize_remote_path(path: &Path) -> String {
-        let path_str = path.to_string_lossy();
-        let trimmed = path_str.trim_matches('/');
-        if trimmed.is_empty() {
-            String::new()
-        } else {
-            format!("/{}", trimmed)
-        }
-    }
-
     fn child_path(base: &Path, name: &str) -> PathBuf {
         if base.as_os_str().is_empty() || base == Path::new("/") {
             PathBuf::from(name)
@@ -481,16 +471,6 @@ impl OneDriveBackend {
         Ok(entries)
     }
 
-    async fn get_sites(&self, token: &str, force_refresh: bool) -> Result<Vec<SiteEntry>> {
-        if !force_refresh {
-            let cached = self.sites.read().unwrap().clone();
-            if !cached.is_empty() {
-                return Ok(cached);
-            }
-        }
-        self.fetch_sites(token).await
-    }
-
     async fn fetch_site_drives(&self, token: &str, site_id: &str) -> Result<Vec<DriveEntry>> {
         let url = format!(
             "{}/sites/{}/drives",
@@ -550,14 +530,6 @@ impl OneDriveBackend {
             .unwrap()
             .insert(site_id.to_string(), entries.clone());
         Ok(entries)
-    }
-
-    async fn get_site_drives(&self, token: &str, site: &SiteEntry) -> Result<Vec<DriveEntry>> {
-        let cached = self.site_drives.read().unwrap().get(&site.id).cloned();
-        if let Some(drives) = cached.filter(|drives| !drives.is_empty()) {
-            return Ok(drives);
-        }
-        self.fetch_site_drives(token, &site.id).await
     }
 
     async fn resolve_site(&self, token: &str, slug: &str) -> Result<SiteEntry> {

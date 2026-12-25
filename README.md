@@ -168,6 +168,7 @@ tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 - ControlMaster は必須ではなく、自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
 - ファイル操作は永続 SFTP、編集・端末・アクションは `ssh -tt` でリモート実行されます
 - リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
+- 監視が予期せず停止した場合は警告します。自動再接続はせず、`R` で手動更新できます。ディレクトリ移動時には新しい監視を開始します
 - SSH モード中の `Go to Path` は同じ接続先のリモートパスのみ指定できます。別ホスト・別バックエンドへは新しい tmado を起動してください
 
 #### OneDrive
@@ -517,7 +518,7 @@ marquee_max_cycles = 2
 | `storage.onedrive.tenant_id` | `"common"` | Azure AD テナント ID |
 | `storage.onedrive.redirect_uri` | なし | 任意。`device_flow` では未使用（将来のブラウザ認可フロー用） |
 | `storage.ssh.default_path` | `"."` | `--ssh` でパス省略時のリモート開始パス |
-| `storage.ssh.connect_timeout_ms` | `10000` | SSH 接続タイムアウト（ミリ秒） |
+| `storage.ssh.connect_timeout_ms` | `10000` | SSH 接続タイムアウト（ミリ秒、秒単位に切り上げ、0 は1秒、上限 2147483647000） |
 | `storage.ssh.keepalive_interval_sec` | `15` | keepalive 間隔（秒、0 で無効） |
 | `storage.ssh.keepalive_count_max` | `3` | keepalive 失敗許容回数 |
 | `storage.ssh.pool_size` | `2` | 永続 SFTP セッション数 |

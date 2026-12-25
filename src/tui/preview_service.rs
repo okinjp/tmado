@@ -614,7 +614,10 @@ async fn run_highlight_worker(inner: Arc<Inner>) {
         .await
         {
             Ok(lines) => lines,
-            Err(_) => Vec::new(),
+            Err(error) => {
+                log::debug!("Syntax highlight worker failed: {}", error);
+                Vec::new()
+            }
         };
         let superseded = inner
             .highlight_state

@@ -102,6 +102,7 @@
 #
 # [storage.ssh]
 # default_path = "."
+# # 秒単位に切り上げ。0 は1秒、上限は 2147483647000ms
 # connect_timeout_ms = 10000
 # keepalive_interval_sec = 15
 # keepalive_count_max = 3
