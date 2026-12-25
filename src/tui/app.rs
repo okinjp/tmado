@@ -4665,7 +4665,7 @@ impl App {
                                     }
                                 }
                             }
-                        } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
+                        } else if crate::core::archive::is_archive_preview(&path) {
                             match crate::core::archive::list_archive_contents_cancellable(
                                 backend.as_ref(),
                                 &path,
@@ -5258,12 +5258,7 @@ impl App {
     }
 
     pub fn is_archive_file(&self, path: &Path) -> bool {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        ["zip", "tar", "gz", "tgz"].contains(&ext.as_str())
+        crate::core::archive::is_archive_preview(path)
     }
 
     pub async fn next_image(&mut self) -> Result<()> {
