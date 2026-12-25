@@ -221,6 +221,7 @@ async fn run_app(mut app: App) -> Result<()> {
 
     let mut should_redraw = true;
     let mut motion_capture_enabled = true;
+    let mut last_drawn_popup_rects: Vec<ratatui::layout::Rect> = Vec::new();
 
     let run_result: Result<()> = async {
     loop {
@@ -241,20 +242,19 @@ async fn run_app(mut app: App) -> Result<()> {
         if should_redraw {
             let io_lock = Arc::clone(&app.terminal_io_lock);
             let _io_guard = io_lock.lock().unwrap();
-            // When the image preview is hidden or restored under a popup, the
-            // graphics-protocol cells use skip flags that would otherwise keep
-            // stale text. Clear and redraw in the same frame so the screen is
-            // never left blank waiting for the next input.
+            // Track image visibility so a later restore can force a redraw of
+            // the graphics-protocol cells and clear stale popup text without
+            // clearing the whole terminal.
             let hiding_image = app.modal_overlay_hides_image_preview()
                 && (app.has_image_preview() || app.preview_image.is_some());
+            let restoring_image = app.image_preview_hidden && !hiding_image;
             if app.image_preview_hidden != hiding_image {
                 app.image_preview_hidden = hiding_image;
-                app.force_terminal_clear = true;
             }
-            if app.force_terminal_clear {
-                let _ = terminal.clear();
-                app.force_terminal_clear = false;
+            if restoring_image {
+                app.force_image_redraw = true;
             }
+            let previous_popup_rects = &last_drawn_popup_rects;
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
@@ -297,7 +297,28 @@ async fn run_app(mut app: App) -> Result<()> {
                 quit_confirm.draw(f, f.area(), &mut app);
                 delete_confirm.draw(f, f.area(), &mut app);
                 loading_popup.draw(f, f.area(), &mut app);
+                if restoring_image {
+                    // Re-emit the previous popup rectangle as well as the
+                    // graphics-protocol cells so closing the popup cannot leave
+                    // stale text behind in cells that Ratatui would skip.
+                    for rect in previous_popup_rects {
+                        app.force_redraw_region(f, *rect);
+                    }
+                }
             })?;
+            last_drawn_popup_rects = [
+                action_menu.last_area(),
+                action_form.last_full_area(),
+                input_box.last_area(),
+                guide_overlay.last_area(),
+                file_info.last_area(),
+                quit_confirm.area(),
+                delete_confirm.area(),
+                loading_popup.last_area(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             drop(_io_guard);
             should_redraw = false;
         }
@@ -3599,6 +3620,124 @@ mod tests {
         app.action_menu_open = false;
         terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
         assert!(has_painted_image(&terminal));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_force_redraw_region_keeps_graphics_skip_cells() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::CellDiffOption;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(4, 1))?;
+        terminal.draw(|f| {
+            f.buffer_mut().cell_mut((0, 0)).unwrap().set_symbol("A");
+            #[allow(deprecated)]
+            f.buffer_mut().cell_mut((1, 0)).unwrap().set_skip(true);
+            f.buffer_mut().cell_mut((2, 0)).unwrap().set_symbol("C");
+            app.force_redraw_region(f, Rect::new(0, 0, 3, 1));
+            assert_eq!(
+                f.buffer_mut().cell_mut((0, 0)).unwrap().diff_option,
+                CellDiffOption::AlwaysUpdate
+            );
+            assert_eq!(
+                f.buffer_mut().cell_mut((1, 0)).unwrap().diff_option,
+                CellDiffOption::None
+            );
+            assert_eq!(
+                f.buffer_mut().cell_mut((2, 0)).unwrap().diff_option,
+                CellDiffOption::AlwaysUpdate
+            );
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_force_image_protocol_cells_targets_graphics_anchors() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::CellDiffOption;
+        use ratatui_image::protocol::kitty::Kitty;
+        use ratatui_image::protocol::sixel::Sixel;
+        use ratatui_image::protocol::Protocol;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let image_rect = Rect::new(1, 1, 4, 3);
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+
+        let sixel = Protocol::Sixel(Sixel {
+            data: "sixel".to_string(),
+            area: image_rect,
+            is_tmux: false,
+        });
+        let kitty = Protocol::Kitty(Kitty::new(image.clone(), image_rect, 7, false)?);
+        for (protocol, expect_row_anchors) in [
+            (sixel, false),
+            (
+                Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 {
+                    data: "iterm".to_string(),
+                    area: image_rect,
+                    is_tmux: false,
+                }),
+                false,
+            ),
+            (kitty, true),
+        ] {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(8, 6))?;
+            terminal.draw(|f| {
+                App::force_image_protocol_cells(f, &protocol, image_rect);
+                let buffer = f.buffer_mut();
+                assert_eq!(
+                    buffer
+                        .cell_mut((image_rect.x, image_rect.y))
+                        .unwrap()
+                        .diff_option,
+                    CellDiffOption::AlwaysUpdate
+                );
+                if expect_row_anchors {
+                    for y in image_rect.top()..image_rect.bottom() {
+                        assert_eq!(
+                            buffer.cell_mut((image_rect.x, y)).unwrap().diff_option,
+                            CellDiffOption::AlwaysUpdate
+                        );
+                    }
+                    assert_eq!(
+                        buffer
+                            .cell_mut((image_rect.x + 1, image_rect.y))
+                            .unwrap()
+                            .diff_option,
+                        CellDiffOption::None
+                    );
+                } else {
+                    assert_eq!(
+                        buffer
+                            .cell_mut((image_rect.x + 1, image_rect.y))
+                            .unwrap()
+                            .diff_option,
+                        CellDiffOption::None
+                    );
+                }
+            })?;
+        }
         Ok(())
     }
 

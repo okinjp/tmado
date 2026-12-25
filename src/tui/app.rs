@@ -229,7 +229,7 @@ pub struct App {
     pub original_image: Option<Arc<PreviewImage>>,
     pub preview_image: Option<Arc<ratatui_image::protocol::Protocol>>,
     pub image_preview_hidden: bool,
-    pub force_terminal_clear: bool,
+    pub force_image_redraw: bool,
     pub preview_render_key: Option<PreviewRenderKey>,
     pub preview_pending_key: Option<PreviewRenderKey>,
     pub preview_encoded_cache: VecDeque<(PreviewRenderKey, Arc<ratatui_image::protocol::Protocol>)>,
@@ -881,7 +881,7 @@ impl App {
             original_image: None,
             preview_image: None,
             image_preview_hidden: false,
-            force_terminal_clear: false,
+            force_image_redraw: false,
             preview_render_key: None,
             preview_pending_key: None,
             preview_encoded_cache: VecDeque::new(),
@@ -2551,6 +2551,78 @@ impl App {
                 ratatui_image::Image::new(protocol.as_ref()),
                 Rect::new(x, y, w, h),
             );
+        }
+
+        // After restoring a previously-hidden image, make sure the terminal
+        // protocol cells are emitted again. Sixel/iTerm2 carry their own
+        // clear-area sequence in the origin cell, while Kitty rewrites each
+        // image row from the leftmost placeholder cell.
+        if self.force_image_redraw {
+            if let Some(protocol) = self.preview_image.as_deref() {
+                let pa = protocol.area();
+                let w = pa.width.min(inner.width);
+                let h = pa.height.min(inner.height);
+                let x = inner.x + inner.width.saturating_sub(w) / 2;
+                let y = inner.y + inner.height.saturating_sub(h) / 2;
+                Self::force_image_protocol_cells(f, protocol, Rect::new(x, y, w, h));
+            }
+            self.force_image_redraw = false;
+        }
+    }
+
+    pub(crate) fn force_image_protocol_cells(
+        f: &mut ratatui::Frame,
+        protocol: &ratatui_image::protocol::Protocol,
+        image_rect: Rect,
+    ) {
+        use ratatui_image::protocol::Protocol;
+        if image_rect.width == 0 || image_rect.height == 0 {
+            return;
+        }
+        let buffer = f.buffer_mut();
+        match protocol {
+            Protocol::Halfblocks(_) => {
+                for y in image_rect.top()..image_rect.bottom() {
+                    for x in image_rect.left()..image_rect.right() {
+                        if let Some(cell) = buffer.cell_mut((x, y)) {
+                            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                        }
+                    }
+                }
+            }
+            Protocol::Sixel(_) | Protocol::ITerm2(_) => {
+                if let Some(cell) = buffer.cell_mut((image_rect.x, image_rect.y)) {
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                }
+            }
+            Protocol::Kitty(_) => {
+                for y in image_rect.top()..image_rect.bottom() {
+                    if let Some(cell) = buffer.cell_mut((image_rect.x, y)) {
+                        cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Force the next diff to emit every normal text cell in `area`. Cells
+    /// covered by a graphics protocol keep their skip flag so the protocol's
+    /// own image redraw can clear them without punching holes in the image.
+    #[allow(deprecated)]
+    pub fn force_redraw_region(&self, f: &mut ratatui::Frame, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let buffer = f.buffer_mut();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buffer.cell_mut((x, y)) {
+                    if matches!(cell.diff_option, CellDiffOption::Skip) || cell.skip {
+                        continue;
+                    }
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                }
+            }
         }
     }
 
