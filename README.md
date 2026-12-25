@@ -59,16 +59,6 @@ crates.io からソースを取得してビルドします。Linux の配布バ�
 cargo install tmado
 ```
 
-### ソースからビルド
-
-```bash
-git clone https://github.com/okinjp/tmado.git
-cd tmado
-cargo build --release
-```
-
-生成されたバイナリは `target/release/tmado` です。
-
 ### GitHub Release のバイナリ
 
 `v*` タグのリリース時に CI が Linux 向けのビルド済みバイナリを生成し、GitHub Release に添付します。
@@ -90,7 +80,17 @@ tar -xzf "tmado-${VERSION}-linux-${ARCH}.tar.gz"
 install -m 0755 "tmado-${VERSION}-linux-${ARCH}/tmado" ~/.local/bin/
 ```
 
-### 補助スクリプトでインストール
+### ソースからビルド・インストール
+
+```bash
+git clone https://github.com/okinjp/tmado.git
+cd tmado
+cargo build --release
+```
+
+生成されたバイナリは `target/release/tmado` です。
+
+補助スクリプトを使ってビルドから配置までまとめて行うこともできます。
 
 ```bash
 # ~/.local/bin へインストール
