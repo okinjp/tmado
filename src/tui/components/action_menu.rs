@@ -442,8 +442,7 @@ impl Component for ActionMenuComponent {
         }
         self.sync_items(app);
         let frame_area = f.area();
-        let popup_area = app.action_menu_left_pane_rect().unwrap_or(frame_area);
-        let bounds = popup_bounds(popup_area);
+        let bounds = popup_bounds(frame_area);
         let content_width_available = bounds.width.saturating_sub(4).max(1) as usize;
 
         let max_label_width = self

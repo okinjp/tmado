@@ -3572,11 +3572,13 @@ mod tests {
         );
 
         // Opening the action menu must clear the image from the terminal cell
-        // buffer so terminal graphics cannot obscure the popup.
+        // buffer so terminal graphics cannot obscure the popup, and show a
+        // placeholder explaining the image is hidden.
         app.action_menu_open = true;
         app.action_menu_state.select(Some(0));
         terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
         assert!(!has_painted_image(&terminal));
+        assert!(rendered_text(&terminal).contains("Image preview hidden"));
         assert!(app.is_image_preview_active());
 
         // Closing the modal restores the same image preview state.
@@ -3587,7 +3589,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_action_menu_over_image_stays_in_left_pane_on_wide_layout() -> Result<()> {
+    async fn test_action_menu_over_image_hides_preview_and_draws_menu() -> Result<()> {
         use crate::tui::components::action_menu::ActionMenuComponent;
         use crate::tui::components::preview::PreviewComponent;
         use crate::tui::components::Component;
@@ -3613,15 +3615,14 @@ mod tests {
             image_path.clone(),
             crate::tui::events::PreviewData::Image(image::open(&image_path)?),
         );
-        let left_pane = Rect::new(0, 0, 28, 29);
-        let preview_pane = Rect::new(28, 0, 72, 29);
+        let left_pane = Rect::new(0, 0, 40, 29);
+        let preview_pane = Rect::new(40, 0, 60, 29);
         app.explorer_area = left_pane;
         app.preview_area = preview_pane;
         app.ui_layout.list = left_pane;
         app.ui_layout.preview = Some(preview_pane);
         app.action_menu_open = true;
         app.action_menu_state.select(Some(0));
-        assert!(app.action_menu_in_left_pane());
 
         let mut preview = PreviewComponent::new();
         let mut menu = ActionMenuComponent::new();
@@ -3631,19 +3632,15 @@ mod tests {
             menu.draw(f, f.area(), &mut app);
         })?;
 
-        let menu_area = menu.last_area().expect("menu area");
-        assert!(menu_area.x >= left_pane.x);
-        assert!(menu_area.right() <= left_pane.right());
-        assert!(menu_area.width >= 22);
-        let buffer = terminal.backend().buffer();
-        let painted = buffer.content().iter().any(|cell| {
+        let painted = terminal.backend().buffer().content().iter().any(|cell| {
             cell.bg == ratatui::style::Color::Rgb(10, 20, 30)
                 || cell.fg == ratatui::style::Color::Rgb(10, 20, 30)
         });
-        assert!(painted, "image preview should remain visible");
+        assert!(!painted, "image preview should be hidden");
         let text = rendered_text(&terminal);
+        assert!(text.contains("Image preview hidden"));
         assert!(text.contains("Actions & Shortcuts"));
-        assert!(text.contains("Edit (image preview)"));
+        assert!(app.is_image_preview_active());
         Ok(())
     }
 
@@ -6881,10 +6878,10 @@ auto_load = "none"
             .await?;
         assert!(app.action_menu_open);
         assert_eq!(app.focus, Focus::Explorer);
-        // Opening the menu on the already-selected row keeps the image preview
-        // alive instead of clearing/reloading it first.
+        // Opening the menu keeps the image preview state but hides it behind a
+        // placeholder while the modal is open.
         assert!(app.has_image_preview());
-        assert!(app.action_menu_in_left_pane());
+        assert!(app.modal_overlay_hides_image_preview());
         let expected_key_position = (left_pane.x + 1, left_pane.y + 2 + selected_before as u16);
         assert_eq!(app.menu_position, Some(expected_key_position));
 

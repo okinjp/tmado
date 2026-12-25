@@ -52,7 +52,7 @@ use crate::tui::tasks::{
     spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskFailure, TaskId, TaskKind,
     TaskManager, TaskProgress, TaskStatus, TaskUpdate,
 };
-use crate::tui::ui::{rect_contains, KeySpec, UiLayout};
+use crate::tui::ui::{rect_contains, truncate_end_width, KeySpec, UiLayout};
 
 #[derive(Clone, Debug)]
 pub enum ExternalPreviewPaneState {
@@ -1671,11 +1671,8 @@ impl App {
     /// previews are suspended in that state so terminal graphics protocols
     /// cannot cover the popup or leave stale cells behind.
     pub fn modal_overlay_open(&self) -> bool {
-        self.action_menu_open || self.other_modal_overlay_open()
-    }
-
-    fn other_modal_overlay_open(&self) -> bool {
-        self.show_guide_overlay
+        self.action_menu_open
+            || self.show_guide_overlay
             || self.file_info.is_some()
             || self.waiting_to_quit
             || self.pending_delete_confirm.is_some()
@@ -1683,38 +1680,10 @@ impl App {
             || self.input_mode != InputMode::Normal
     }
 
-    /// While an image is displayed, confine the action menu to the left list
-    /// pane when it is wide enough. This keeps the preview visible and avoids
-    /// terminal graphics covering the menu.
-    pub fn action_menu_left_pane_rect(&self) -> Option<Rect> {
-        const MIN_LEFT_PANE_POPUP_WIDTH: u16 = 8;
-        const MIN_LEFT_PANE_POPUP_HEIGHT: u16 = 4;
-        if !self.action_menu_open || !self.is_image_preview_active() {
-            return None;
-        }
-        let pane = if self.ui_layout.list.width > 0 {
-            self.ui_layout.list
-        } else {
-            self.explorer_area
-        };
-        (pane.width >= MIN_LEFT_PANE_POPUP_WIDTH && pane.height >= MIN_LEFT_PANE_POPUP_HEIGHT)
-            .then_some(pane)
-    }
-
-    pub fn action_menu_in_left_pane(&self) -> bool {
-        self.action_menu_left_pane_rect().is_some()
-    }
-
     /// Whether the active overlay overlaps the image preview area and needs
     /// the image temporarily suspended.
     pub fn modal_overlay_hides_image_preview(&self) -> bool {
-        if !self.modal_overlay_open() {
-            return false;
-        }
-        if self.action_menu_in_left_pane() && !self.other_modal_overlay_open() {
-            return false;
-        }
-        true
+        self.modal_overlay_open()
     }
 
     fn textual_clear_area_sequence(&self, inner: Rect) -> Option<String> {
@@ -1727,7 +1696,9 @@ impl App {
         Some(image_clear_sequence(inner.width, inner.height, is_tmux))
     }
 
-    pub fn render_cleared_image_preview_area(&self, f: &mut ratatui::Frame, inner: Rect) {
+    /// Clear the terminal image and show a placeholder explaining that the
+    /// preview is temporarily hidden while a modal/popup is open.
+    pub fn render_hidden_image_preview(&self, f: &mut ratatui::Frame, inner: Rect) {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
@@ -1741,6 +1712,26 @@ impl App {
                     }
                 }
             }
+        }
+        let line1 = "Image preview hidden";
+        let line2 = "(menu open)";
+        // Keep the notice in the bottom of the preview pane so a centered
+        // popup over the full frame does not cover it.
+        let base_y = inner.bottom().saturating_sub(2);
+        let style = Style::default().fg(Color::Gray);
+        f.render_widget(
+            Paragraph::new(truncate_end_width(line1, inner.width as usize))
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(style),
+            Rect::new(inner.x, base_y, inner.width, 1),
+        );
+        if inner.height >= 3 {
+            f.render_widget(
+                Paragraph::new(truncate_end_width(line2, inner.width as usize))
+                    .alignment(ratatui::layout::Alignment::Center)
+                    .style(style),
+                Rect::new(inner.x, base_y.saturating_add(1), inner.width, 1),
+            );
         }
         if let Some(sequence) = clear_sequence {
             if let Some(cell) = f.buffer_mut().cell_mut((inner.x, inner.y)) {
