@@ -115,7 +115,9 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
     }
 
     // Priority 3: Image Preview / loading placeholder
-    if app.modal_overlay_open() && (app.has_image_preview() || app.preview_image.is_some()) {
+    if app.modal_overlay_hides_image_preview()
+        && (app.has_image_preview() || app.preview_image.is_some())
+    {
         f.render_widget(block, area);
         app.render_cleared_image_preview_area(f, inner_area);
         return;

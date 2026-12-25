@@ -1671,13 +1671,50 @@ impl App {
     /// previews are suspended in that state so terminal graphics protocols
     /// cannot cover the popup or leave stale cells behind.
     pub fn modal_overlay_open(&self) -> bool {
-        self.action_menu_open
-            || self.show_guide_overlay
+        self.action_menu_open || self.other_modal_overlay_open()
+    }
+
+    fn other_modal_overlay_open(&self) -> bool {
+        self.show_guide_overlay
             || self.file_info.is_some()
             || self.waiting_to_quit
             || self.pending_delete_confirm.is_some()
             || self.loading_popup_visible()
             || self.input_mode != InputMode::Normal
+    }
+
+    /// While an image is displayed, confine the action menu to the left list
+    /// pane when it is wide enough. This keeps the preview visible and avoids
+    /// terminal graphics covering the menu.
+    pub fn action_menu_left_pane_rect(&self) -> Option<Rect> {
+        const MIN_LEFT_PANE_POPUP_WIDTH: u16 = 32;
+        const MIN_LEFT_PANE_POPUP_HEIGHT: u16 = 6;
+        if !self.action_menu_open || !(self.has_image_preview() || self.preview_image.is_some()) {
+            return None;
+        }
+        let pane = if self.ui_layout.list.width > 0 {
+            self.ui_layout.list
+        } else {
+            self.explorer_area
+        };
+        (pane.width >= MIN_LEFT_PANE_POPUP_WIDTH && pane.height >= MIN_LEFT_PANE_POPUP_HEIGHT)
+            .then_some(pane)
+    }
+
+    pub fn action_menu_in_left_pane(&self) -> bool {
+        self.action_menu_left_pane_rect().is_some()
+    }
+
+    /// Whether the active overlay overlaps the image preview area and needs
+    /// the image temporarily suspended.
+    pub fn modal_overlay_hides_image_preview(&self) -> bool {
+        if !self.modal_overlay_open() {
+            return false;
+        }
+        if self.action_menu_in_left_pane() && !self.other_modal_overlay_open() {
+            return false;
+        }
+        true
     }
 
     fn textual_clear_area_sequence(&self, inner: Rect) -> Option<String> {
