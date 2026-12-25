@@ -646,6 +646,20 @@ impl Component for ActionMenuComponent {
             },
             Event::Mouse(mouse) => {
                 let (x, y) = (mouse.column, mouse.row);
+                // The action menu is modal: wheel events adjust the selection
+                // regardless of where the pointer is, so keyboard-opened menus
+                // can also be navigated with the mouse wheel.
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.move_selection(app, -1);
+                        return Ok(Message::Consume);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.move_selection(app, 1);
+                        return Ok(Message::Consume);
+                    }
+                    _ => {}
+                }
                 if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                     if let Some(rect) = self.last_close_rect {
                         if rect_contains(rect, x, y) {
@@ -658,32 +672,23 @@ impl Component for ActionMenuComponent {
                 }
                 if let Some(area) = self.last_area {
                     if rect_contains(area, x, y) {
-                        match mouse.kind {
-                            MouseEventKind::Down(MouseButton::Left) => {
-                                let offset = self.last_window.map(|w| w.offset).unwrap_or(0);
-                                let inner_y = area.y.saturating_add(1);
-                                if y >= inner_y {
-                                    let row_idx = offset + y.saturating_sub(inner_y) as usize;
-                                    if let Some(MenuRow::Item(item_idx)) =
-                                        self.last_rows.get(row_idx)
-                                    {
-                                        let item = &self.items[*item_idx];
-                                        if item.enabled {
-                                            if let Some(selectable) = self
-                                                .selectable_rows
-                                                .iter()
-                                                .position(|r| *r == row_idx)
-                                            {
-                                                app.action_menu_state.select(Some(selectable));
-                                                return self.execute_selected(app).await;
-                                            }
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                            let offset = self.last_window.map(|w| w.offset).unwrap_or(0);
+                            let inner_y = area.y.saturating_add(1);
+                            if y >= inner_y {
+                                let row_idx = offset + y.saturating_sub(inner_y) as usize;
+                                if let Some(MenuRow::Item(item_idx)) = self.last_rows.get(row_idx) {
+                                    let item = &self.items[*item_idx];
+                                    if item.enabled {
+                                        if let Some(selectable) =
+                                            self.selectable_rows.iter().position(|r| *r == row_idx)
+                                        {
+                                            app.action_menu_state.select(Some(selectable));
+                                            return self.execute_selected(app).await;
                                         }
                                     }
                                 }
                             }
-                            MouseEventKind::ScrollUp => self.move_selection(app, -1),
-                            MouseEventKind::ScrollDown => self.move_selection(app, 1),
-                            _ => {}
                         }
                     }
                 }

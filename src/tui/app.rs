@@ -1763,6 +1763,12 @@ impl App {
         }
     }
 
+    pub fn open_action_menu(&mut self) {
+        self.action_menu_open = true;
+        self.action_menu_state.select(Some(0));
+        self.menu_position = None;
+    }
+
     pub fn focus_list_pane(&mut self) {
         self.focus = match self.view_mode {
             ViewMode::Duplicates => Focus::DuplicateGroups,

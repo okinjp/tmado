@@ -6833,4 +6833,76 @@ auto_load = "none"
         let _ = &mut terminal;
         Ok(())
     }
+    #[tokio::test]
+    async fn test_action_menu_key_from_preview_focus_and_wheel_outside_menu() -> Result<()> {
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
+        };
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello")?;
+        let image = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255])).save(&image)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        let image = std::fs::canonicalize(&image)?;
+        select_path(&mut app, &image);
+        app.apply_preview_data(
+            image.clone(),
+            crate::tui::events::PreviewData::Image(image::open(&image)?),
+        );
+        app.focus = Focus::Preview;
+        let mut preview = PreviewComponent::new();
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(app.action_menu_open);
+
+        let left_pane = Rect::new(0, 0, 40, 29);
+        let preview_pane = Rect::new(40, 0, 60, 29);
+        app.explorer_area = left_pane;
+        app.preview_area = preview_pane;
+        app.ui_layout.list = left_pane;
+        app.ui_layout.preview = Some(preview_pane);
+        let mut menu = ActionMenuComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let before = app.action_menu_state.selected();
+        // Wheel events anywhere while the modal menu is open must move the
+        // selection and redraw the highlight.
+        menu.handle_event(
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 95,
+                row: 25,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(
+            app.action_menu_state.selected(),
+            Some(before.unwrap_or(0) + 1)
+        );
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Actions & Shortcuts"));
+        Ok(())
+    }
 }

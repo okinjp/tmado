@@ -7,7 +7,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::tui::app::{App, ExternalPreviewPaneState, Focus};
+use crate::tui::app::{App, ExternalPreviewPaneState, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
 
 /// Render the shared file Preview/Edit pane used by Explorer, Search and
@@ -249,6 +249,10 @@ impl Component for PreviewComponent {
                             return Ok(Message::Error(e.to_string()));
                         }
                     }
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('a') if app.view_mode == ViewMode::Explorer => {
+                    app.open_action_menu();
                     return Ok(Message::Consume);
                 }
 

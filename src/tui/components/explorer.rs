@@ -341,9 +341,7 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('a') => {
-                    app.action_menu_open = true;
-                    app.action_menu_state.select(Some(0));
-                    app.menu_position = None;
+                    app.open_action_menu();
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('s') => {
