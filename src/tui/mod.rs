@@ -218,6 +218,7 @@ async fn run_app(mut app: App) -> Result<()> {
 
     let mut ssh_watcher: Option<SshWatcher> = None;
     let mut ssh_watch_key: Option<(PathBuf, SshConnectionSpec)> = None;
+    let mut ssh_watch_generation = 0u64;
 
     let mut should_redraw = true;
     let mut motion_capture_enabled = true;
@@ -550,6 +551,21 @@ async fn run_app(mut app: App) -> Result<()> {
                 TuiEvent::Backend(backend_event) => {
                     should_redraw = true;
                     match backend_event {
+                        BackendEvent::SshWatcherStopped { generation } => {
+                            if ssh_watch::should_report_stop(
+                                generation,
+                                ssh_watcher.as_ref().map(|_| ssh_watch_generation),
+                                ssh_watch_key.as_ref(),
+                                &app.current_dir,
+                                app.ssh_connection.as_ref(),
+                            ) {
+                                ssh_watcher = None;
+                                app.notify(
+                                    crate::tui::notifications::NotificationLevel::Warning,
+                                    "Remote watcher stopped; use R to refresh manually",
+                                );
+                            }
+                        }
                         BackendEvent::FileChanged(path) => {
                             app.invalidate_preview_cache_for(&path);
                             if let Some(parent) = path.parent() {
@@ -661,6 +677,7 @@ async fn run_app(mut app: App) -> Result<()> {
         };
         if desired_ssh_watch != ssh_watch_key {
             ssh_watcher = None;
+            ssh_watch_generation = ssh_watch_generation.wrapping_add(1);
             ssh_watch_key = desired_ssh_watch.clone();
             if let Some((dir, spec)) = desired_ssh_watch {
                 match SshWatcher::start(
@@ -669,6 +686,7 @@ async fn run_app(mut app: App) -> Result<()> {
                     app.config.storage.ssh.watch_interval_ms,
                     &dir,
                     event_handler.tx.clone(),
+                    ssh_watch_generation,
                 )
                 .await
                 {
@@ -1909,7 +1927,7 @@ mod tests {
             } => {
                 app.apply_highlighted(request_id, path, lines);
             }
-            BackendEvent::FileChanged(_) => {}
+            BackendEvent::FileChanged(_) | BackendEvent::SshWatcherStopped { .. } => {}
             BackendEvent::FileInfoLoaded { .. } => {}
             BackendEvent::DirectoryLoaded {
                 request_id,

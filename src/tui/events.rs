@@ -22,6 +22,9 @@ pub struct OpenedBackend {
 
 pub enum BackendEvent {
     FileChanged(PathBuf),
+    SshWatcherStopped {
+        generation: u64,
+    },
     /// Non-image preview result (text, binary, directory, archive, error text).
     PreviewLoaded {
         request_id: u64,

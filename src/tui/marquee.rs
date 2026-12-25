@@ -81,10 +81,6 @@ impl MarqueeState {
         self.completed_cycles
     }
 
-    pub fn key(&self) -> Option<&str> {
-        self.key.as_deref()
-    }
-
     pub fn is_animating(&self) -> bool {
         self.key.is_some() && self.phase != MarqueePhase::Stopped
     }

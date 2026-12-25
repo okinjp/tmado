@@ -36,14 +36,6 @@ impl GuideSection {
             GuideSection::Information => 2,
         }
     }
-
-    fn label(self) -> &'static str {
-        match self {
-            GuideSection::Files => "Files",
-            GuideSection::PreviewEdit => "Preview/Edit",
-            GuideSection::Information => "Information",
-        }
-    }
 }
 
 pub struct GuideOverlayComponent {

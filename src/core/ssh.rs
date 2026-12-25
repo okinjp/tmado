@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 const SFTP_VERSION: u32 = 3;
 const SFTP_READ_CHUNK: usize = 32 * 1024;
 const MAX_SFTP_PACKET: usize = 32 * 1024 * 1024;
+const MAX_SSH_CONNECT_TIMEOUT_MS: u64 = i32::MAX as u64 * 1000;
 
 // SFTP v3 packet types
 const FXP_INIT: u8 = 1;
@@ -149,7 +150,13 @@ impl SshConnectionSpec {
         // appended after user/config options and only take effect if unset.
         extra_args.push("-o".to_string());
         extra_args.push("BatchMode=yes".to_string());
-        let connect_secs = ((config.connect_timeout_ms.max(1) + 999) / 1000).max(1);
+        if config.connect_timeout_ms > MAX_SSH_CONNECT_TIMEOUT_MS {
+            anyhow::bail!(
+                "storage.ssh.connect_timeout_ms exceeds the maximum of {} ms",
+                MAX_SSH_CONNECT_TIMEOUT_MS
+            );
+        }
+        let connect_secs = config.connect_timeout_ms.div_ceil(1000).max(1);
         extra_args.push("-o".to_string());
         extra_args.push(format!("ConnectTimeout={}", connect_secs));
         if config.keepalive_interval_sec > 0 {
@@ -2617,6 +2624,51 @@ mod tests {
         assert_eq!(spec.destination(), "alice@example.com");
         assert_eq!(spec.display_destination(), "alice@example.com:2222");
         assert_eq!(spec.scope_id(), "ssh://alice@example.com:2222");
+    }
+
+    #[test]
+    fn test_ssh_connect_timeout_boundaries() -> Result<()> {
+        let dest = parse_ssh_destination("example.com")?;
+        let cli = SshCliOptions {
+            options: vec!["ConnectTimeout=5".to_string()],
+            ..Default::default()
+        };
+        for (millis, expected) in [
+            (0, 1),
+            (1, 1),
+            (1000, 1),
+            (1001, 2),
+            (MAX_SSH_CONNECT_TIMEOUT_MS - 1, i32::MAX as u64),
+            (MAX_SSH_CONNECT_TIMEOUT_MS, i32::MAX as u64),
+        ] {
+            let config = SshConfig {
+                connect_timeout_ms: millis,
+                ..Default::default()
+            };
+            let spec = SshConnectionSpec::from_destination(dest.clone(), &cli, &config)?;
+            let override_pos = spec
+                .extra_args
+                .iter()
+                .position(|v| v == "ConnectTimeout=5")
+                .expect("CLI timeout missing");
+            let expected_option = format!("ConnectTimeout={expected}");
+            let default_pos = spec
+                .extra_args
+                .iter()
+                .rposition(|v| v == &expected_option)
+                .expect("default timeout missing");
+            assert!(override_pos < default_pos, "timeout {millis}");
+        }
+        for millis in [MAX_SSH_CONNECT_TIMEOUT_MS + 1, u64::MAX] {
+            let config = SshConfig {
+                connect_timeout_ms: millis,
+                ..Default::default()
+            };
+            let error = SshConnectionSpec::from_destination(dest.clone(), &cli, &config)
+                .expect_err("out-of-range timeout must be rejected");
+            assert!(error.to_string().contains("connect_timeout_ms"));
+        }
+        Ok(())
     }
 
     #[test]
