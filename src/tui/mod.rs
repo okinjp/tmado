@@ -3613,8 +3613,8 @@ mod tests {
             image_path.clone(),
             crate::tui::events::PreviewData::Image(image::open(&image_path)?),
         );
-        let left_pane = Rect::new(0, 0, 40, 29);
-        let preview_pane = Rect::new(40, 0, 60, 29);
+        let left_pane = Rect::new(0, 0, 28, 29);
+        let preview_pane = Rect::new(28, 0, 72, 29);
         app.explorer_area = left_pane;
         app.preview_area = preview_pane;
         app.ui_layout.list = left_pane;
@@ -3634,7 +3634,7 @@ mod tests {
         let menu_area = menu.last_area().expect("menu area");
         assert!(menu_area.x >= left_pane.x);
         assert!(menu_area.right() <= left_pane.right());
-        assert!(menu_area.width >= 30);
+        assert!(menu_area.width >= 22);
         let buffer = terminal.backend().buffer();
         let painted = buffer.content().iter().any(|cell| {
             cell.bg == ratatui::style::Color::Rgb(10, 20, 30)
