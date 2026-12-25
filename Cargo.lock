@@ -4058,6 +4058,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "blake3",
+ "bzip2",
  "chrono",
  "clap",
  "crossterm 0.27.0",
@@ -4066,6 +4067,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "lzma-rust2",
  "mockall",
  "notify",
  "oauth2",
@@ -4089,6 +4091,7 @@ dependencies = [
  "walkdir",
  "wiremock",
  "zip",
+ "zstd",
 ]
 
 [[package]]

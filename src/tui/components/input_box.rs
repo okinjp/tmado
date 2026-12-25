@@ -30,7 +30,6 @@ impl InputBoxComponent {
         }
     }
 
-    #[cfg(test)]
     pub fn last_area(&self) -> Option<Rect> {
         self.last_area
     }

@@ -31,7 +31,6 @@ impl DeleteConfirmComponent {
         }
     }
 
-    #[cfg(test)]
     pub fn area(&self) -> Option<Rect> {
         self.area
     }

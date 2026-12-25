@@ -7,7 +7,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::tui::app::{App, Focus};
+use crate::tui::app::{App, ExternalPreviewPaneState, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
 
 /// Render the shared file Preview/Edit pane used by Explorer, Search and
@@ -107,7 +107,21 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
         }
     }
 
-    // Priority 2: Image Preview / loading placeholder
+    // Priority 2: External previewer placeholder or project-local approval prompt
+    if app.external_preview_state.is_some() {
+        f.render_widget(block, area);
+        app.render_external_preview_view(f, inner_area);
+        return;
+    }
+
+    // Priority 3: Image Preview / loading placeholder
+    if app.modal_overlay_hides_image_preview()
+        && (app.has_image_preview() || app.preview_image.is_some())
+    {
+        f.render_widget(block, area);
+        app.render_hidden_image_preview(f, inner_area);
+        return;
+    }
     if app.has_image_preview() || app.preview_loading.is_some() {
         app.render_image_preview(f, area, block);
     } else {
@@ -143,6 +157,43 @@ impl Component for PreviewComponent {
     }
 
     async fn handle_event(&mut self, event: &Event, app: &mut App) -> Result<Message> {
+        if matches!(
+            app.external_preview_state,
+            Some(ExternalPreviewPaneState::Prompt { .. })
+        ) {
+            if let Event::Key(key) = event {
+                let selected_yes = matches!(
+                    app.external_preview_state,
+                    Some(ExternalPreviewPaneState::Prompt { selected_yes: true })
+                );
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        if let Err(error) = app.approve_external_preview().await {
+                            return Ok(Message::Error(error.to_string()));
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        if let Err(error) = app.decline_external_preview().await {
+                            return Ok(Message::Error(error.to_string()));
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                        app.toggle_external_prompt_selection();
+                    }
+                    KeyCode::Enter => {
+                        if selected_yes {
+                            if let Err(error) = app.approve_external_preview().await {
+                                return Ok(Message::Error(error.to_string()));
+                            }
+                        } else if let Err(error) = app.decline_external_preview().await {
+                            return Ok(Message::Error(error.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(Message::Consume);
+            }
+        }
         match event {
             Event::Key(key) => match key.code {
                 KeyCode::Char('+') | KeyCode::Char('=') => {
@@ -200,6 +251,10 @@ impl Component for PreviewComponent {
                     }
                     return Ok(Message::Consume);
                 }
+                KeyCode::Char('a') if app.view_mode == ViewMode::Explorer => {
+                    app.open_action_menu_for_selected_row().await;
+                    return Ok(Message::Consume);
+                }
 
                 KeyCode::Up => {
                     app.move_selection(-1);
@@ -219,7 +274,11 @@ impl Component for PreviewComponent {
                 }
 
                 KeyCode::Tab => {
+                    let was_preview = app.focus == Focus::Preview;
                     app.toggle_focus();
+                    if !was_preview && app.focus == Focus::Preview {
+                        app.activate_external_preview_on_focus();
+                    }
                     return Ok(Message::Consume);
                 }
                 KeyCode::Esc => {

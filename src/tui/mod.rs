@@ -13,6 +13,7 @@ use std::{io, path::PathBuf};
 mod app;
 mod components;
 mod events;
+mod external_preview;
 mod handler;
 mod marquee;
 mod notifications;
@@ -240,6 +241,18 @@ async fn run_app(mut app: App) -> Result<()> {
         if should_redraw {
             let io_lock = Arc::clone(&app.terminal_io_lock);
             let _io_guard = io_lock.lock().unwrap();
+            // Track image visibility so a later restore can force a redraw of
+            // the graphics-protocol cells and clear stale popup text without
+            // clearing the whole terminal.
+            let hiding_image = app.modal_overlay_hides_image_preview()
+                && (app.has_image_preview() || app.preview_image.is_some());
+            let restoring_image = app.image_preview_hidden && !hiding_image;
+            if app.image_preview_hidden != hiding_image {
+                app.image_preview_hidden = hiding_image;
+            }
+            if restoring_image {
+                app.force_image_redraw = true;
+            }
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
@@ -282,6 +295,11 @@ async fn run_app(mut app: App) -> Result<()> {
                 quit_confirm.draw(f, f.area(), &mut app);
                 delete_confirm.draw(f, f.area(), &mut app);
                 loading_popup.draw(f, f.area(), &mut app);
+                if restoring_image {
+                    // Re-emit normal cells across the frame after restoring
+                    // the image, without clearing the terminal first.
+                    app.force_redraw_region(f, f.area());
+                }
             })?;
             drop(_io_guard);
             should_redraw = false;
@@ -587,6 +605,12 @@ async fn run_app(mut app: App) -> Result<()> {
                         }
                         BackendEvent::PathSuggestions { request_id, result } => {
                             app.apply_path_suggestions_event(request_id, result);
+                        }
+                        BackendEvent::PreviewStage { request_id, path, stage } => {
+                            app.apply_preview_stage_event(request_id, path, stage);
+                        }
+                        BackendEvent::ExternalPreviewFailed { request_id, path, error } => {
+                            app.handle_external_preview_failed(request_id, path, error).await;
                         }
                         BackendEvent::ProtocolChallengeDone {
                             version,
@@ -1908,6 +1932,21 @@ mod tests {
             BackendEvent::PathSuggestions { request_id, result } => {
                 app.apply_path_suggestions_event(request_id, result);
             }
+            BackendEvent::PreviewStage {
+                request_id,
+                path,
+                stage,
+            } => {
+                app.apply_preview_stage_event(request_id, path, stage);
+            }
+            BackendEvent::ExternalPreviewFailed {
+                request_id,
+                path,
+                error,
+            } => {
+                app.handle_external_preview_failed(request_id, path, error)
+                    .await;
+            }
             BackendEvent::ProtocolChallengeDone {
                 version,
                 elapsed_ms,
@@ -2544,6 +2583,7 @@ mod tests {
             request_id: 10,
             path: PathBuf::from("big.rs"),
             content,
+            syntax: None,
         });
         let async_highlight_request = start.elapsed();
         let start_wait = Instant::now();
@@ -3497,6 +3537,249 @@ mod tests {
             .unwrap_or("")
             .contains("image"));
         app.action_menu_open = false;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_action_menu_over_builtin_image_preview_hides_and_restores_image() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let image_path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255])).save(&image_path)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.focus = Focus::Explorer;
+        app.refresh().await?;
+        let image_path = std::fs::canonicalize(&image_path)?;
+        select_path(&mut app, &image_path);
+        app.apply_preview_data(
+            image_path.clone(),
+            crate::tui::events::PreviewData::Image(image::open(&image_path)?),
+        );
+        app.preview_area = Rect::new(0, 0, 60, 20);
+        app.ui_layout.preview = Some(app.preview_area);
+        // Extremely narrow list pane: popup cannot fit on the left, so fall
+        // back to suspending the image.
+        app.explorer_area = Rect::new(0, 0, 6, 20);
+        app.ui_layout.list = app.explorer_area;
+        assert!(app.is_image_preview_active());
+
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        let has_painted_image = |terminal: &ratatui::Terminal<TestBackend>| {
+            terminal.backend().buffer().content().iter().any(|cell| {
+                cell.bg == ratatui::style::Color::Rgb(10, 20, 30)
+                    || cell.fg == ratatui::style::Color::Rgb(10, 20, 30)
+            })
+        };
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(
+            has_painted_image(&terminal),
+            "expected halfblock image output"
+        );
+
+        // Opening the action menu must clear the image from the terminal cell
+        // buffer so terminal graphics cannot obscure the popup, and show a
+        // placeholder explaining the image is hidden.
+        app.action_menu_open = true;
+        app.action_menu_state.select(Some(0));
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(!has_painted_image(&terminal));
+        assert!(rendered_text(&terminal).contains("Image preview hidden"));
+        assert!(app.is_image_preview_active());
+
+        // Closing the modal restores the same image preview state.
+        app.action_menu_open = false;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert!(has_painted_image(&terminal));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_force_redraw_region_keeps_graphics_skip_cells() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::CellDiffOption;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(4, 1))?;
+        terminal.draw(|f| {
+            f.buffer_mut().cell_mut((0, 0)).unwrap().set_symbol("A");
+            #[allow(deprecated)]
+            f.buffer_mut().cell_mut((1, 0)).unwrap().set_skip(true);
+            f.buffer_mut().cell_mut((2, 0)).unwrap().set_symbol("C");
+            app.force_redraw_region(f, f.area());
+            assert_eq!(
+                f.buffer_mut().cell_mut((0, 0)).unwrap().diff_option,
+                CellDiffOption::AlwaysUpdate
+            );
+            assert_eq!(
+                f.buffer_mut().cell_mut((1, 0)).unwrap().diff_option,
+                CellDiffOption::None
+            );
+            assert_eq!(
+                f.buffer_mut().cell_mut((2, 0)).unwrap().diff_option,
+                CellDiffOption::AlwaysUpdate
+            );
+            assert_eq!(
+                f.buffer_mut().cell_mut((3, 0)).unwrap().diff_option,
+                CellDiffOption::AlwaysUpdate
+            );
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_force_image_protocol_cells_targets_graphics_anchors() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::CellDiffOption;
+        use ratatui_image::protocol::kitty::Kitty;
+        use ratatui_image::protocol::sixel::Sixel;
+        use ratatui_image::protocol::Protocol;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let image_rect = Rect::new(1, 1, 4, 3);
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+
+        let sixel = Protocol::Sixel(Sixel {
+            data: "sixel".to_string(),
+            area: image_rect,
+            is_tmux: false,
+        });
+        let kitty = Protocol::Kitty(Kitty::new(image.clone(), image_rect, 7, false)?);
+        for (protocol, expect_row_anchors) in [
+            (sixel, false),
+            (
+                Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 {
+                    data: "iterm".to_string(),
+                    area: image_rect,
+                    is_tmux: false,
+                }),
+                false,
+            ),
+            (kitty, true),
+        ] {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(8, 6))?;
+            terminal.draw(|f| {
+                App::force_image_protocol_cells(f, &protocol, image_rect);
+                let buffer = f.buffer_mut();
+                assert_eq!(
+                    buffer
+                        .cell_mut((image_rect.x, image_rect.y))
+                        .unwrap()
+                        .diff_option,
+                    CellDiffOption::AlwaysUpdate
+                );
+                if expect_row_anchors {
+                    for y in image_rect.top()..image_rect.bottom() {
+                        assert_eq!(
+                            buffer.cell_mut((image_rect.x, y)).unwrap().diff_option,
+                            CellDiffOption::AlwaysUpdate
+                        );
+                    }
+                    assert_eq!(
+                        buffer
+                            .cell_mut((image_rect.x + 1, image_rect.y))
+                            .unwrap()
+                            .diff_option,
+                        CellDiffOption::None
+                    );
+                } else {
+                    assert_eq!(
+                        buffer
+                            .cell_mut((image_rect.x + 1, image_rect.y))
+                            .unwrap()
+                            .diff_option,
+                        CellDiffOption::None
+                    );
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_action_menu_over_image_hides_preview_and_draws_menu() -> Result<()> {
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let image_path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255])).save(&image_path)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.focus = Focus::Explorer;
+        app.refresh().await?;
+        let image_path = std::fs::canonicalize(&image_path)?;
+        select_path(&mut app, &image_path);
+        app.apply_preview_data(
+            image_path.clone(),
+            crate::tui::events::PreviewData::Image(image::open(&image_path)?),
+        );
+        let left_pane = Rect::new(0, 0, 40, 29);
+        let preview_pane = Rect::new(40, 0, 60, 29);
+        app.explorer_area = left_pane;
+        app.preview_area = preview_pane;
+        app.ui_layout.list = left_pane;
+        app.ui_layout.preview = Some(preview_pane);
+        app.action_menu_open = true;
+        app.action_menu_state.select(Some(0));
+
+        let mut preview = PreviewComponent::new();
+        let mut menu = ActionMenuComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| {
+            preview.draw(f, preview_pane, &mut app);
+            menu.draw(f, f.area(), &mut app);
+        })?;
+
+        let painted = terminal.backend().buffer().content().iter().any(|cell| {
+            cell.bg == ratatui::style::Color::Rgb(10, 20, 30)
+                || cell.fg == ratatui::style::Color::Rgb(10, 20, 30)
+        });
+        assert!(!painted, "image preview should be hidden");
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Image preview hidden"));
+        assert!(text.contains("Actions & Shortcuts"));
+        assert!(app.is_image_preview_active());
         Ok(())
     }
 
@@ -6390,6 +6673,402 @@ mod tests {
         let (parent, select) = App::resolve_backend_jump_target(&backend, file.clone()).await;
         assert_eq!(parent, file.parent().unwrap());
         assert_eq!(select, Some(file));
+        Ok(())
+    }
+
+    async fn drain_external_preview(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::Receiver<TuiEvent>,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if app.preview_loading.is_none() && app.external_preview_state.is_none() {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("timed out waiting for external preview");
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(TuiEvent::Backend(event))) => {
+                    dispatch_preview_event(app, event).await;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => anyhow::bail!("preview channel closed"),
+                Err(_) => anyhow::bail!("timed out waiting for external preview event"),
+            }
+        }
+    }
+
+    fn rendered_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_external_preview_project_prompt_badge_and_session_approval() -> Result<()> {
+        use crate::core::previewer::PreviewerRegistry;
+        use crate::core::ssh::SshCliOptions;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("doc.pdf");
+        std::fs::write(&file, "raw pdf bytes")?;
+        let file = std::fs::canonicalize(&file)?;
+        let user_config = db_dir.path().join("user.toml");
+        let project_config = dir.path().join("tmado.toml");
+        std::fs::write(
+            &user_config,
+            r#"
+[preview.external]
+allow_project_previewers = true
+auto_load = "none"
+
+[[previewers]]
+name = "userpdf"
+match = ["*.pdf"]
+command = "printf 'user'"
+output = "text"
+syntax = "none"
+"#,
+        )?;
+        std::fs::write(
+            &project_config,
+            r#"
+[preview.external]
+allow_project_previewers = false
+
+[[previewers]]
+name = "pdf"
+match = ["*.pdf"]
+command = "printf 'project pdf'"
+output = "text"
+text_format = "plain"
+syntax = "none"
+"#,
+        )?;
+        let registry =
+            PreviewerRegistry::load_from_paths(Some(&user_config), Some(&project_config));
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            Some(db_dir.path().join("test.db")),
+            Some(user_config.clone()),
+            false,
+            SshCliOptions::default(),
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.previewer_registry = registry;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(50);
+        app.event_tx = Some(tx);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.refresh().await?;
+
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Placeholder)
+        ));
+        assert!(app.matched_previewer.is_some());
+        assert!(app.project_preview_badge);
+        assert!(app.preview_title().contains("[Project]"));
+        assert!(app.config.preview.external.allow_project_previewers);
+        assert_eq!(
+            app.config.preview.external.auto_load,
+            crate::core::previewer::AutoLoadMode::None
+        );
+
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Source : "));
+        assert!(text.contains("(project-local)"));
+        assert!(text.contains("Match  : *.pdf"));
+        assert!(text.contains("[Notice]"));
+        assert!(text.contains("[Project]"));
+
+        app.focus = Focus::Preview;
+        app.update_preview().await?;
+        let selected_yes = match app.external_preview_state {
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { selected_yes }) => {
+                selected_yes
+            }
+            _ => anyhow::bail!("expected project-local approval prompt"),
+        };
+        assert!(!selected_yes);
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Source : "));
+        assert!(text.contains("(project-local)"));
+        assert!(text.contains("Match  : *.pdf"));
+        assert!(text.contains("[ Yes ]"));
+        assert!(text.contains("[ No ]"));
+
+        // Narrow title drops the badge, so the status bar must show it.
+        let mut narrow_terminal = ratatui::Terminal::new(TestBackend::new(80, 20))?;
+        let mut status_bar = crate::tui::components::status_bar::StatusBarComponent::new();
+        app.preview_area = Rect::new(0, 0, 10, 10);
+        narrow_terminal.draw(|f| {
+            use crate::tui::components::Component;
+            status_bar.draw(f, Rect::new(0, 19, 80, 1), &mut app);
+        })?;
+        assert!(rendered_text(&narrow_terminal).contains("[Project]"));
+        app.preview_area = Rect::new(0, 0, 50, 20);
+
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { selected_yes: true })
+        ));
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        let fingerprint = app.matched_previewer.as_ref().unwrap().rule.fingerprint;
+        assert!(app.previewer_approvals.contains(&fingerprint));
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "project pdf");
+        assert!(app.project_preview_badge);
+
+        // Same fingerprint is approved for the session: no prompt again.
+        app.update_preview().await?;
+        assert!(!matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { .. })
+        ));
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "project pdf");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_external_preview_trusted_placeholder_focus_run_and_decline_fallback() -> Result<()>
+    {
+        use crate::core::previewer::PreviewerRegistry;
+        use crate::core::ssh::SshCliOptions;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.foo");
+        std::fs::write(&file, "original text")?;
+        let file = std::fs::canonicalize(&file)?;
+        let user_config = db_dir.path().join("user.toml");
+        let project_config = dir.path().join("project.toml");
+        std::fs::write(
+            &user_config,
+            r#"
+[preview.external]
+auto_load = "none"
+
+[[previewers]]
+name = "foo"
+match = ["*.foo"]
+command = "printf 'plugin text'"
+output = "text"
+text_format = "plain"
+syntax = "none"
+"#,
+        )?;
+        std::fs::write(&project_config, "")?;
+        let registry =
+            PreviewerRegistry::load_from_paths(Some(&user_config), Some(&project_config));
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            Some(db_dir.path().join("test.db")),
+            Some(user_config),
+            false,
+            SshCliOptions::default(),
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.previewer_registry = registry;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(50);
+        app.event_tx = Some(tx);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.refresh().await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Placeholder)
+        ));
+        assert!(!app.project_preview_badge);
+        assert!(!app.preview_title().contains("[Project]"));
+
+        app.focus = Focus::Preview;
+        app.activate_external_preview_on_focus();
+        assert!(app.preview_loading.is_some());
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "plugin text");
+        assert!(!app.project_preview_badge);
+
+        // Project-local previewer prompted and declined falls back to built-in.
+        let project_config = dir.path().join("project2.toml");
+        std::fs::write(
+            &project_config,
+            r#"
+[[previewers]]
+name = "project-foo"
+match = ["*.foo"]
+command = "printf 'should not run'"
+output = "text"
+syntax = "none"
+"#,
+        )?;
+        let allow_config = db_dir.path().join("allow.toml");
+        std::fs::write(
+            &allow_config,
+            r#"
+[preview.external]
+allow_project_previewers = true
+auto_load = "none"
+"#,
+        )?;
+        app.previewer_registry =
+            PreviewerRegistry::load_from_paths(Some(&allow_config), Some(&project_config));
+        app.config.preview.external.allow_project_previewers = true;
+        app.focus = Focus::Preview;
+        app.update_preview().await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt {
+                selected_yes: false
+            })
+        ));
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert!(app.previewer_approvals.is_empty());
+        assert!(!app.project_preview_badge);
+        assert!(app.preview_content.contains("original text"));
+        // Avoid unused import warning for TestBackend when this branch only uses it in other tests.
+        let _ = &mut terminal;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn test_action_menu_key_from_preview_focus_and_wheel_outside_menu() -> Result<()> {
+        use crate::tui::components::action_menu::ActionMenuComponent;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello")?;
+        let image = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255])).save(&image)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        let image = std::fs::canonicalize(&image)?;
+        select_path(&mut app, &image);
+        app.apply_preview_data(
+            image.clone(),
+            crate::tui::events::PreviewData::Image(image::open(&image)?),
+        );
+        let left_pane = Rect::new(0, 0, 40, 29);
+        let preview_pane = Rect::new(40, 0, 60, 29);
+        app.explorer_area = left_pane;
+        app.preview_area = preview_pane;
+        app.ui_layout.list = left_pane;
+        app.ui_layout.preview = Some(preview_pane);
+        let selected_before = app.table_state.selected().unwrap_or(0);
+        app.focus = Focus::Preview;
+        let mut preview = PreviewComponent::new();
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(app.action_menu_open);
+        assert_eq!(app.focus, Focus::Explorer);
+        // Opening the menu keeps the image preview state but hides it behind a
+        // placeholder while the modal is open.
+        assert!(app.has_image_preview());
+        assert!(app.modal_overlay_hides_image_preview());
+        let expected_key_position = (left_pane.x + 1, left_pane.y + 2 + selected_before as u16);
+        assert_eq!(app.menu_position, Some(expected_key_position));
+
+        // Right-click uses the same selection-first path. Clicking another
+        // row moves the selection before opening the menu.
+        app.action_menu_open = false;
+        app.menu_position = None;
+        let note_path = std::fs::canonicalize(&file)?;
+        let note_idx = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == note_path)
+            .expect("note entry");
+        let click_pos = (left_pane.x + 1, left_pane.y + 2 + note_idx as u16);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: click_pos.0,
+            row: click_pos.1,
+            modifiers: KeyModifiers::NONE,
+        })
+        .await?;
+        assert!(app.action_menu_open);
+        assert_eq!(app.table_state.selected(), Some(note_idx));
+        assert_eq!(app.menu_position, Some(click_pos));
+
+        let mut menu = ActionMenuComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let before = app.action_menu_state.selected();
+        // Wheel events anywhere while the modal menu is open must move the
+        // selection and redraw the highlight.
+        menu.handle_event(
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 95,
+                row: 25,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut app,
+        )
+        .await?;
+        assert_eq!(
+            app.action_menu_state.selected(),
+            Some(before.unwrap_or(0) + 1)
+        );
+        terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Actions & Shortcuts"));
         Ok(())
     }
 }

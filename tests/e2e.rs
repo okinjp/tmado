@@ -311,6 +311,78 @@ fn e2e_archive_preview() -> Result<()> {
 }
 
 #[test]
+fn e2e_compressed_tar_previews() -> Result<()> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_path("docs/inside.txt")?;
+    header.set_size(5);
+    header.set_cksum();
+    builder.append(&header, b"hello".as_slice())?;
+    builder.finish()?;
+    let tar = builder.into_inner()?;
+
+    for extension in ["tar.zst", "tar.xz", "tar.bz2"] {
+        let compressed = match extension {
+            "tar.zst" => zstd::stream::encode_all(tar.as_slice(), 0)?,
+            "tar.xz" => {
+                let mut writer =
+                    lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6))?;
+                writer.write_all(&tar)?;
+                writer.finish()?
+            }
+            _ => {
+                let mut writer =
+                    bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+                writer.write_all(&tar)?;
+                writer.finish()?
+            }
+        };
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("cwd");
+        fs::create_dir_all(&cwd)?;
+        fs::write(cwd.join(format!("archive.{extension}")), compressed)?;
+        let session = TuiSession::spawn(root, &cwd, None)?;
+        session.wait_for(Duration::from_secs(5), |s| s.contains("docs/inside.txt"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn e2e_external_previewer_overrides_and_falls_back_to_compressed_tar() -> Result<()> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_path("builtin-entry.txt")?;
+    header.set_size(5);
+    header.set_cksum();
+    builder.append(&header, b"hello".as_slice())?;
+    builder.finish()?;
+    let compressed = zstd::stream::encode_all(builder.into_inner()?.as_slice(), 0)?;
+
+    for (command, expected) in [
+        ("printf external-rule", "external-rule"),
+        ("false", "builtin-entry.txt"),
+    ] {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("cwd");
+        fs::create_dir_all(&cwd)?;
+        fs::write(cwd.join("archive.tar.zst"), &compressed)?;
+        let config_dir = root.path().join("xdg_config/tmado");
+        fs::create_dir_all(&config_dir)?;
+        fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[preview.external]\nauto_load = \"local\"\n\
+                 [[previewers]]\nname = \"archive\"\nmatch = [\"*.tar.zst\"]\n\
+                 output = \"text\"\ncommand = \"{command}\"\n"
+            ),
+        )?;
+        let session = TuiSession::spawn(root, &cwd, None)?;
+        session.wait_for(Duration::from_secs(5), |s| s.contains(expected))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn e2e_hot_reload_adds_new_file() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("cwd");

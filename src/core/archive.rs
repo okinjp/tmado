@@ -1,8 +1,45 @@
 use crate::core::StorageBackend;
 use anyhow::{anyhow, Result};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveFormat {
+    Zip,
+    Tar,
+    Gzip,
+    Zstd,
+    Xz,
+    Bzip2,
+}
+
+fn archive_format(path: &Path) -> Option<ArchiveFormat> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        Some(ArchiveFormat::Zip)
+    } else if name.ends_with(".tar") {
+        Some(ArchiveFormat::Tar)
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        Some(ArchiveFormat::Gzip)
+    } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+        Some(ArchiveFormat::Zstd)
+    } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        Some(ArchiveFormat::Xz)
+    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz") || name.ends_with(".tbz2") {
+        Some(ArchiveFormat::Bzip2)
+    } else {
+        None
+    }
+}
+
+pub fn is_archive_preview(path: &Path) -> bool {
+    archive_format(path).is_some()
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+}
 
 pub async fn list_archive_contents(
     backend: &dyn StorageBackend,
@@ -19,18 +56,10 @@ pub async fn list_archive_contents_cancellable(
     size: u64,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    match ext.as_str() {
-        "zip" => list_zip_contents(backend, path, size, cancel).await,
-        "tar" => list_tar_contents(backend, path, size, cancel).await,
-        "gz" | "tgz" if path.to_string_lossy().ends_with(".tar.gz") || ext == "tgz" => {
-            list_tar_gz_contents(backend, path, size, cancel).await
-        }
+    match archive_format(path) {
+        Some(ArchiveFormat::Zip) => list_zip_contents(backend, path, size, cancel).await,
+        Some(ArchiveFormat::Tar) => list_tar_contents(backend, path, size, cancel).await,
+        Some(format) => list_compressed_tar_contents(backend, path, size, cancel, format).await,
         _ => Err(anyhow!("Unsupported archive format")),
     }
 }
@@ -46,6 +75,8 @@ const ARCHIVE_MAX_ENTRIES: usize = 1000;
 const ARCHIVE_OUTPUT_BUDGET: usize = 128 * 1024;
 const TAR_COMPRESSED_READ_LIMIT: u64 = 1024 * 1024;
 const TAR_DECOMPRESSED_LIMIT: usize = 1024 * 1024;
+const ZSTD_WINDOW_LOG_MAX: u32 = 25;
+const XZ_MEMORY_LIMIT_KIB: u32 = 32 * 1024;
 
 struct ZipCdReader<'a> {
     backend: &'a dyn StorageBackend,
@@ -333,11 +364,12 @@ async fn list_tar_contents(
     }
 }
 
-async fn list_tar_gz_contents(
+async fn list_compressed_tar_contents(
     backend: &dyn StorageBackend,
     path: &PathBuf,
     size: u64,
     cancel: &CancellationToken,
+    format: ArchiveFormat,
 ) -> Result<String> {
     if cancel.is_cancelled() {
         anyhow::bail!("Archive preview cancelled");
@@ -345,8 +377,38 @@ async fn list_tar_gz_contents(
     let read_len = size.min(TAR_COMPRESSED_READ_LIMIT);
     let data = backend.read_range(path, 0, read_len).await?;
     let compressed_truncated = size > data.len() as u64;
-    let mut decoder =
-        flate2::read::GzDecoder::new(&data[..]).take(TAR_DECOMPRESSED_LIMIT as u64 + 1);
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        decode_compressed_tar(&data, compressed_truncated, &cancel, format)
+    })
+    .await?
+}
+
+fn decode_compressed_tar(
+    data: &[u8],
+    compressed_truncated: bool,
+    cancel: &CancellationToken,
+    format: ArchiveFormat,
+) -> Result<String> {
+    let (decoder, label): (Box<dyn Read>, &str) = match format {
+        ArchiveFormat::Gzip => (Box::new(flate2::read::GzDecoder::new(data)), ".tar.gz"),
+        ArchiveFormat::Zstd => {
+            let mut decoder = zstd::stream::read::Decoder::new(data)?;
+            decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+            (Box::new(decoder), ".tar.zst")
+        }
+        ArchiveFormat::Xz => (
+            Box::new(lzma_rust2::XzReader::new_mem_limit(
+                data,
+                true,
+                XZ_MEMORY_LIMIT_KIB,
+            )),
+            ".tar.xz",
+        ),
+        ArchiveFormat::Bzip2 => (Box::new(bzip2::read::MultiBzDecoder::new(data)), ".tar.bz2"),
+        _ => return Err(anyhow!("Unsupported compressed TAR format")),
+    };
+    let mut decoder = decoder.take(TAR_DECOMPRESSED_LIMIT as u64 + 1);
     let mut decompressed = Vec::new();
     let mut read_error = None;
     let mut decompressed_truncated = false;
@@ -377,12 +439,13 @@ async fn list_tar_gz_contents(
     let input_truncated = compressed_truncated || decompressed_truncated;
     if let Some(error) = read_error {
         if !input_truncated {
-            return Err(anyhow!("Failed to decompress .tar.gz: {}", error));
+            return Err(anyhow!("Failed to decompress {}: {}", label, error));
         }
     }
     if decompressed.is_empty() {
         return Err(anyhow!(
-            "Failed to decompress .tar.gz (data might be invalid or truncated)"
+            "Failed to decompress {} (data might be invalid or truncated)",
+            label
         ));
     }
 
@@ -405,7 +468,7 @@ async fn list_tar_gz_contents(
                                 if truncated {
                                     break;
                                 }
-                                return Err(anyhow!("Invalid TAR entry in .tar.gz: {}", error));
+                                return Err(anyhow!("Invalid TAR entry in {}: {}", label, error));
                             }
                         };
                         if !push_archive_entry(&mut out, &mut entries, &entry_path) {
@@ -417,14 +480,14 @@ async fn list_tar_gz_contents(
                         if truncated {
                             break;
                         }
-                        return Err(anyhow!("Invalid TAR archive in .tar.gz: {}", error));
+                        return Err(anyhow!("Invalid TAR archive in {}: {}", label, error));
                     }
                 }
             }
         }
         Err(error) => {
             if !truncated {
-                return Err(anyhow!("Invalid TAR archive in .tar.gz: {}", error));
+                return Err(anyhow!("Invalid TAR archive in {}: {}", label, error));
             }
         }
     }
@@ -646,7 +709,6 @@ mod tests {
         }
         let valid_size = std::fs::metadata(&tar_gz_path)?.len();
         assert!(valid_size < TAR_COMPRESSED_READ_LIMIT);
-        let cancel = CancellationToken::new();
         let list = list_archive_contents(&LocalBackend, &tar_gz_path, valid_size).await?;
         assert!(list.contains("big.bin"), "list was: {}", list);
         assert!(list.contains("... (truncated)"));
@@ -656,12 +718,212 @@ mod tests {
         let size = std::fs::metadata(&invalid_path)?.len();
         let result = list_archive_contents(&LocalBackend, &invalid_path, size).await;
         assert!(result.is_err());
-        assert!(
-            list_tar_gz_contents(&LocalBackend, &tar_gz_path, valid_size, &cancel)
-                .await
-                .is_ok()
-        );
         Ok(())
+    }
+
+    fn tar_bytes(content: &[u8]) -> Result<Vec<u8>> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("first file.txt")?;
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        builder.append(&header, content)?;
+        builder.finish()?;
+        Ok(builder.into_inner()?)
+    }
+
+    fn compress_tar(format: ArchiveFormat, data: &[u8]) -> Result<Vec<u8>> {
+        match format {
+            ArchiveFormat::Zstd => Ok(zstd::stream::encode_all(data, 0)?),
+            ArchiveFormat::Bzip2 => {
+                let mut encoder =
+                    bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+                encoder.write_all(data)?;
+                Ok(encoder.finish()?)
+            }
+            ArchiveFormat::Xz => {
+                let mut encoder =
+                    lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6))?;
+                encoder.write_all(data)?;
+                Ok(encoder.finish()?)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compressed_tar_formats_and_limits() -> Result<()> {
+        let dir = tempdir()?;
+        let contents = tar_bytes(&vec![0; 2 * TAR_DECOMPRESSED_LIMIT])?;
+        let cases = [
+            (
+                ArchiveFormat::Zstd,
+                ["file.tar.zst", "file.tzst", "file.TAR.ZST"],
+            ),
+            (
+                ArchiveFormat::Xz,
+                ["file.tar.xz", "file.txz", "file.TAR.XZ"],
+            ),
+            (
+                ArchiveFormat::Bzip2,
+                ["file.tar.bz2", "file.tbz", "file.TBZ2"],
+            ),
+        ];
+        for (format, names) in cases {
+            let compressed = compress_tar(format, &contents)?;
+            for name in names {
+                let path = dir.path().join(name);
+                std::fs::write(&path, &compressed)?;
+                assert!(is_archive_preview(&path));
+                let result =
+                    list_archive_contents(&LocalBackend, &path, compressed.len() as u64).await?;
+                assert!(result.contains("first file.txt"), "{name}: {result}");
+                assert!(result.contains("... (truncated)"), "{name}: {result}");
+            }
+            let small = compress_tar(format, &tar_bytes(b"hello")?)?;
+            let path = dir.path().join(names[0]);
+            std::fs::write(&path, &small)?;
+            assert_eq!(
+                list_archive_contents(&LocalBackend, &path, small.len() as u64).await?,
+                "first file.txt\n"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compressed_tar_invalid_empty_and_cancellation() -> Result<()> {
+        let dir = tempdir()?;
+        let mut empty = tar::Builder::new(Vec::new());
+        empty.finish()?;
+        let empty = empty.into_inner()?;
+        for (format, name) in [
+            (ArchiveFormat::Zstd, "test.tar.zst"),
+            (ArchiveFormat::Xz, "test.tar.xz"),
+            (ArchiveFormat::Bzip2, "test.tar.bz2"),
+        ] {
+            let path = dir.path().join(name);
+            let data = compress_tar(format, &empty)?;
+            std::fs::write(&path, &data)?;
+            assert_eq!(
+                list_archive_contents(&LocalBackend, &path, data.len() as u64).await?,
+                "Archive is empty"
+            );
+            std::fs::write(&path, &data[..data.len() - 4])?;
+            assert!(
+                list_archive_contents(&LocalBackend, &path, (data.len() - 4) as u64)
+                    .await
+                    .is_err(),
+                "{name}: truncated stream must fail"
+            );
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            assert!(list_archive_contents_cancellable(
+                &LocalBackend,
+                &path,
+                data.len() as u64,
+                &cancel
+            )
+            .await
+            .is_err());
+            std::fs::write(&path, b"not compressed data")?;
+            assert!(list_archive_contents(&LocalBackend, &path, 19)
+                .await
+                .is_err());
+        }
+        assert!(is_archive_preview(Path::new("other.gz")));
+        assert!(!is_archive_preview(Path::new("other.xz")));
+        assert!(!is_archive_preview(Path::new("other.zst")));
+        assert!(!is_archive_preview(Path::new("other.bz2")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compressed_tar_concatenated_streams() -> Result<()> {
+        let dir = tempdir()?;
+        let tar = tar_bytes(b"hello")?;
+        for (format, name) in [
+            (ArchiveFormat::Zstd, "test.tar.zst"),
+            (ArchiveFormat::Xz, "test.tar.xz"),
+            (ArchiveFormat::Bzip2, "test.tar.bz2"),
+        ] {
+            let mut data = compress_tar(format, &tar[..256])?;
+            data.extend(compress_tar(format, &tar[256..])?);
+            let path = dir.path().join(name);
+            std::fs::write(&path, &data)?;
+            assert_eq!(
+                list_archive_contents(&LocalBackend, &path, data.len() as u64).await?,
+                "first file.txt\n",
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compressed_tar_input_limit() -> Result<()> {
+        let dir = tempdir()?;
+        let mut seed = 0x1234_5678u32;
+        let data: Vec<u8> = (0..TAR_DECOMPRESSED_LIMIT + 200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let tar = tar_bytes(&data)?;
+        for (format, name) in [
+            (ArchiveFormat::Zstd, "test.tar.zst"),
+            (ArchiveFormat::Xz, "test.tar.xz"),
+            (ArchiveFormat::Bzip2, "test.tar.bz2"),
+        ] {
+            let path = dir.path().join(name);
+            let compressed = compress_tar(format, &tar)?;
+            assert!(
+                compressed.len() as u64 > TAR_COMPRESSED_READ_LIMIT,
+                "{name}"
+            );
+            std::fs::write(&path, &compressed)?;
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let backend = CountingBackend {
+                inner: &LocalBackend,
+                requests: requests.clone(),
+            };
+            let result = list_archive_contents(&backend, &path, compressed.len() as u64).await?;
+            assert!(result.contains("first file.txt"), "{name}: {result}");
+            assert!(result.contains("... (truncated)"), "{name}: {result}");
+            assert_eq!(*requests.lock().unwrap(), vec![TAR_COMPRESSED_READ_LIMIT]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_xz_rejects_oversized_dictionary() {
+        let data = [
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x02, 0x00,
+            0x21, 0x01, 0x1c, 0x00, 0x00, 0x00, 0x10, 0xcf, 0x58, 0xcc, 0x01, 0x00, 0x03, 0x74,
+            0x65, 0x73, 0x74, 0x00, 0xa5, 0x75, 0x0c, 0xc1, 0xa7, 0xfd, 0x15, 0xfa, 0x00, 0x01,
+            0x1c, 0x04, 0x6f, 0x2c, 0x9c, 0xc1, 0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x04, 0x59, 0x5a,
+        ];
+        let error =
+            decode_compressed_tar(&data, false, &CancellationToken::new(), ArchiveFormat::Xz)
+                .unwrap_err();
+        assert!(error.to_string().contains("mem_limit"), "{error}");
+    }
+
+    #[test]
+    fn test_zstd_rejects_oversized_window() {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x80, 0x01, 0x00, 0x00];
+        let error = decode_compressed_tar(
+            &frame,
+            false,
+            &CancellationToken::new(),
+            ArchiveFormat::Zstd,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("memory"), "{error}");
     }
 
     #[tokio::test]

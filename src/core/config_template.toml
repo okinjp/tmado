@@ -38,6 +38,30 @@
 # max_dimension = 2560
 # cache_bytes = 33554432
 # encode_cache_entries = 2
+#
+# [preview.external]                   # External command previewers
+# allow_project_previewers = false     # trusted user config only
+# auto_load = "none"                   # none | local | all
+# max_input_bytes = 16777216
+# max_text_bytes = 262144
+# max_text_lines = 2000
+# max_image_bytes = 16777216
+# timeout_ms = 5000
+#
+# [[previewers]]
+# name = "bat"
+# match = ["*.rs", "*.md"]
+# backends = ["local"]                 # omit for all backends
+# output = "text"                      # text | image
+# text_format = "ansi"                 # plain | ansi
+# auto_load = "inherit"                # inherit | none | local | all
+# command = "bat --style=plain --color=always {input}"
+#
+# [[previewers]]
+# name = "pdf"
+# match = ["*.pdf"]
+# output = "image"
+# command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
 
 # --- Input / Tasks ---
 # [input]

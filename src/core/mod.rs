@@ -7,6 +7,7 @@ pub mod file_info;
 pub mod local;
 pub mod onedrive;
 pub mod paths;
+pub mod previewer;
 pub mod rclone;
 pub mod search;
 pub mod ssh;
@@ -354,6 +355,57 @@ pub trait StorageBackend: Send + Sync {
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>>;
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()>;
     async fn delete_file(&self, path: &PathBuf) -> Result<()>;
+
+    /// Stream a backend file into a local destination with a byte limit.
+    /// Used by external previewers for remote files.
+    async fn copy_to_local_file(
+        &self,
+        path: &PathBuf,
+        dest: &std::path::Path,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+        progress: Option<ProgressCallback>,
+    ) -> Result<u64> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        let meta = self.get_metadata(path).await?;
+        if max_bytes > 0 && meta.size > max_bytes {
+            anyhow::bail!(
+                "File too large for external preview ({} > {} bytes)",
+                meta.size,
+                max_bytes
+            );
+        }
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dest)
+            .await?;
+        let mut offset = 0u64;
+        loop {
+            if cancel.is_cancelled() {
+                anyhow::bail!("Operation cancelled");
+            }
+            let chunk = self.read_range(path, offset, 256 * 1024).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let next = offset.saturating_add(chunk.len() as u64);
+            if max_bytes > 0 && next > max_bytes {
+                anyhow::bail!("File exceeds external preview input limit");
+            }
+            file.write_all(&chunk).await?;
+            offset = next;
+            if let Some(progress) = &progress {
+                progress(offset, meta.size, "Loading input".to_string());
+            }
+        }
+        file.flush().await?;
+        Ok(offset)
+    }
 
     fn kind(&self) -> BackendKind {
         BackendKind::Local

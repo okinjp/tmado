@@ -31,7 +31,6 @@ impl ActionFormComponent {
         }
     }
 
-    #[cfg(test)]
     pub fn last_full_area(&self) -> Option<Rect> {
         self.last_full_area
     }

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
+    buffer::CellDiffOption,
     layout::Rect,
     style::{Color, Style, Stylize},
     widgets::{Block, ListState, Paragraph, TableState},
@@ -10,6 +11,7 @@ use std::io::IsTerminal;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex as StdMutex},
@@ -21,6 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::core::previewer::{MatchedPreviewer, PreviewerRegistry};
 use crate::core::ssh::{self, SshBackend, SshCliOptions, SshConnectionSpec, SshDestination};
 use crate::core::{
     config::{
@@ -32,6 +35,7 @@ use crate::core::{
     FileOperationArgs, MoveOptions, OperationContext, ProgressUpdate, SearchEngine, StorageBackend,
     TaskData,
 };
+use crate::tui::events::PreviewStage;
 use crate::tui::handler::InputControl;
 use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::notifications::{NotificationCenter, NotificationLevel};
@@ -48,7 +52,13 @@ use crate::tui::tasks::{
     spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskFailure, TaskId, TaskKind,
     TaskManager, TaskProgress, TaskStatus, TaskUpdate,
 };
-use crate::tui::ui::{rect_contains, KeySpec, UiLayout};
+use crate::tui::ui::{rect_contains, truncate_end_width, KeySpec, UiLayout};
+
+#[derive(Clone, Debug)]
+pub enum ExternalPreviewPaneState {
+    Placeholder,
+    Prompt { selected_yes: bool },
+}
 
 pub struct PreviewLoading {
     pub path: PathBuf,
@@ -218,12 +228,23 @@ pub struct App {
     pub terminals: HashMap<PathBuf, TerminalSession>,
     pub original_image: Option<Arc<PreviewImage>>,
     pub preview_image: Option<Arc<ratatui_image::protocol::Protocol>>,
+    pub image_preview_hidden: bool,
+    pub force_image_redraw: bool,
     pub preview_render_key: Option<PreviewRenderKey>,
     pub preview_pending_key: Option<PreviewRenderKey>,
     pub preview_encoded_cache: VecDeque<(PreviewRenderKey, Arc<ratatui_image::protocol::Protocol>)>,
     pub preview_generation: u64,
     pub preview_request_id: u64,
     pub preview_loading: Option<PreviewLoading>,
+    pub previewer_registry: PreviewerRegistry,
+    pub previewer_approvals: HashSet<[u8; 32]>,
+    pub matched_previewer: Option<MatchedPreviewer>,
+    pub external_preview_state: Option<ExternalPreviewPaneState>,
+    pub project_preview_badge: bool,
+    pub preview_external_stage: Option<PreviewStage>,
+    pub preview_external_progress: Option<(u64, u64)>,
+    pub external_prompt_yes_rect: Option<Rect>,
+    pub external_prompt_no_rect: Option<Rect>,
     pub preview_image_dims: (u32, u32),
     pub preview_zoom: f32,
     pub preview_pan: (i32, i32),
@@ -658,7 +679,17 @@ impl App {
     ) -> Result<Self> {
         log::debug!("App::new called with path: {:?}", path);
         let path_str = path.to_string_lossy().to_string();
-        let config = Config::load(config_path);
+        let previewer_registry = PreviewerRegistry::load(
+            config_path.as_deref(),
+            Config::user_config_path().as_deref(),
+            Some(Path::new("tmado.toml")),
+        );
+        crate::tui::external_preview::cleanup_stale_preview_temps();
+        let mut config = Config::load(config_path);
+        // `[preview.external]` trust/auto_load/limits are trusted-config only.
+        // Project-local tmado.toml may not alter them, even though other
+        // settings can still override user config.
+        config.preview.external = previewer_registry.external.clone();
         let cache_limits = crate::core::cache::CacheLimits {
             max_entries: config.cache.max_entries,
             max_age_days: config.cache.max_age_days,
@@ -849,12 +880,23 @@ impl App {
             terminals: HashMap::new(),
             original_image: None,
             preview_image: None,
+            image_preview_hidden: false,
+            force_image_redraw: false,
             preview_render_key: None,
             preview_pending_key: None,
             preview_encoded_cache: VecDeque::new(),
             preview_generation: 0,
             preview_request_id: 0,
             preview_loading: None,
+            previewer_registry,
+            previewer_approvals: HashSet::new(),
+            matched_previewer: None,
+            external_preview_state: None,
+            project_preview_badge: false,
+            preview_external_stage: None,
+            preview_external_progress: None,
+            external_prompt_yes_rect: None,
+            external_prompt_no_rect: None,
             preview_image_dims: (0, 0),
             preview_zoom: 1.0,
             preview_pan: (0, 0),
@@ -1629,6 +1671,84 @@ impl App {
         }
     }
 
+    /// True while a modal or popup is drawn above the normal panes. Image
+    /// previews are suspended in that state so terminal graphics protocols
+    /// cannot cover the popup or leave stale cells behind.
+    pub fn modal_overlay_open(&self) -> bool {
+        self.action_menu_open
+            || self.show_guide_overlay
+            || self.file_info.is_some()
+            || self.waiting_to_quit
+            || self.pending_delete_confirm.is_some()
+            || self.loading_popup_visible()
+            || self.input_mode != InputMode::Normal
+    }
+
+    /// Whether the active overlay overlaps the image preview area and needs
+    /// the image temporarily suspended.
+    pub fn modal_overlay_hides_image_preview(&self) -> bool {
+        self.modal_overlay_open()
+    }
+
+    fn textual_clear_area_sequence(&self, inner: Rect) -> Option<String> {
+        let protocol = self.preview_image.as_deref()?;
+        let is_tmux = match protocol {
+            ratatui_image::protocol::Protocol::Sixel(proto) => proto.is_tmux,
+            ratatui_image::protocol::Protocol::ITerm2(proto) => proto.is_tmux,
+            _ => return None,
+        };
+        Some(image_clear_sequence(inner.width, inner.height, is_tmux))
+    }
+
+    /// Clear the terminal image and show a placeholder explaining that the
+    /// preview is temporarily hidden while a modal/popup is open.
+    pub fn render_hidden_image_preview(&self, f: &mut ratatui::Frame, inner: Rect) {
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let clear_sequence = self.textual_clear_area_sequence(inner);
+        {
+            let buffer = f.buffer_mut();
+            for y in inner.top()..inner.bottom() {
+                for x in inner.left()..inner.right() {
+                    if let Some(cell) = buffer.cell_mut((x, y)) {
+                        cell.reset();
+                    }
+                }
+            }
+        }
+        let line1 = "Image preview hidden";
+        let line2 = "(menu open)";
+        // Keep the notice in the bottom of the preview pane so a centered
+        // popup over the full frame does not cover it.
+        let base_y = inner.bottom().saturating_sub(2);
+        let style = Style::default().fg(Color::Gray);
+        f.render_widget(
+            Paragraph::new(truncate_end_width(line1, inner.width as usize))
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(style),
+            Rect::new(inner.x, base_y, inner.width, 1),
+        );
+        if inner.height >= 3 {
+            f.render_widget(
+                Paragraph::new(truncate_end_width(line2, inner.width as usize))
+                    .alignment(ratatui::layout::Alignment::Center)
+                    .style(style),
+                Rect::new(inner.x, base_y.saturating_add(1), inner.width, 1),
+            );
+        }
+        if let Some(sequence) = clear_sequence {
+            if let Some(cell) = f.buffer_mut().cell_mut((inner.x, inner.y)) {
+                // Keep the erase sequence in one cell while telling ratatui
+                // that the cursor still advances exactly one column.
+                cell.set_symbol(&sequence);
+                if let Some(one) = NonZeroU16::new(1) {
+                    cell.set_diff_option(CellDiffOption::ForcedWidth(one));
+                }
+            }
+        }
+    }
+
     pub fn theme_color(&self) -> Color {
         match self.config.theme_color.to_lowercase().as_str() {
             "blue" => Color::Blue,
@@ -1636,6 +1756,69 @@ impl App {
             "cyan" => Color::Cyan,
             _ => Color::Yellow,
         }
+    }
+
+    /// Select the row at `y` and open the action menu anchored at the click
+    /// position. Shared by right-click and keyboard opening so both paths
+    /// select first, update the preview, and then show the menu.
+    pub async fn open_action_menu_at(&mut self, x: u16, y: u16) -> bool {
+        self.focus = Focus::Explorer;
+        if self.select_at(y).await {
+            self.action_menu_open = true;
+            self.action_menu_state.select(Some(0));
+            self.menu_position = Some((x, y));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open the action menu for the currently selected file as if the user
+    /// right-clicked at the beginning of its row.
+    pub async fn open_action_menu_for_selected_row(&mut self) -> bool {
+        let Some((x, y, offset)) = self.selected_explorer_row_click_position() else {
+            return false;
+        };
+        *self.table_state.offset_mut() = offset;
+        self.open_action_menu_at(x, y).await
+    }
+
+    fn selected_explorer_row_click_position(&self) -> Option<(u16, u16, usize)> {
+        let area = if self.ui_layout.list.width > 0 {
+            self.ui_layout.list
+        } else {
+            self.explorer_area
+        };
+        if area.width < 2 || area.height < 3 {
+            return None;
+        }
+        let total = self.entries.len();
+        if total == 0 {
+            return None;
+        }
+        let selected = self.table_state.selected().unwrap_or(0).min(total - 1);
+        let visible_height = area.height.saturating_sub(3) as usize;
+        if visible_height == 0 {
+            return None;
+        }
+        let mut offset = self.table_state.offset().min(total);
+        if selected < offset {
+            offset = selected;
+        } else if selected >= offset.saturating_add(visible_height) {
+            offset = selected.saturating_add(1).saturating_sub(visible_height);
+        }
+        offset = offset.min(total.saturating_sub(visible_height));
+        let row_in_view = selected.saturating_sub(offset);
+        if row_in_view >= visible_height {
+            return None;
+        }
+        let bottom = area.y.saturating_add(area.height.saturating_sub(1));
+        let x = area.x.saturating_add(1);
+        let y = area.y.saturating_add(2).saturating_add(row_in_view as u16);
+        if x >= area.x.saturating_add(area.width.saturating_sub(1)) || y >= bottom {
+            return None;
+        }
+        Some((x, y, offset))
     }
 
     pub fn focus_list_pane(&mut self) {
@@ -1715,7 +1898,12 @@ impl App {
         if self.preview_pane_mode() == PreviewPaneMode::Preview && self.original_image.is_some() {
             suffix = format!(" {:.0}%", self.preview_zoom * 100.0);
         }
-        format!(" {}: {}{} ", mode, name, suffix)
+        let badge = if self.project_preview_badge {
+            " [Project]"
+        } else {
+            ""
+        };
+        format!(" {}: {}{}{} ", mode, name, suffix, badge)
     }
 
     pub fn preview_title_for_width(&self, width: u16) -> String {
@@ -1731,15 +1919,24 @@ impl App {
         } else {
             String::new()
         };
+        let badge = if self.project_preview_badge {
+            " [Project]"
+        } else {
+            ""
+        };
         let prefix = format!(" {}: ", mode);
         let usable = (width as usize).saturating_sub(2);
-        let fixed = prefix.width() + suffix.width() + 1;
+        let fixed = prefix.width() + suffix.width() + badge.width() + 1;
         if usable <= fixed + 1 {
+            let compact = format!("{}{}{} ", mode, badge, suffix);
+            if compact.width() < usable {
+                return compact;
+            }
             return format!("{} ", mode);
         }
         let name_budget = usable - fixed;
         let truncated = truncate_middle_width(&name, name_budget);
-        format!("{}{}{} ", prefix, truncated, suffix)
+        format!("{}{}{}{} ", prefix, truncated, suffix, badge)
     }
 
     pub fn has_image_preview(&self) -> bool {
@@ -1920,6 +2117,53 @@ impl App {
         crate::tui::preview_service::highlight_content(syntax_set, theme_set, path, content)
     }
 
+    pub fn set_external_text_preview(
+        &mut self,
+        path: &Path,
+        content: String,
+        syntax: Option<String>,
+    ) {
+        self.preview_content = content;
+        self.preview_image = None;
+        self.preview_render_key = None;
+        self.preview_pending_key = None;
+        self.original_image = None;
+        self.clear_preview_lines();
+        if syntax.as_deref() == Some("none")
+            || self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES
+        {
+            self.preview_loading = None;
+            return;
+        }
+        if let Some(service) = self.preview_service.clone() {
+            if self.preview_loading.is_none() {
+                self.preview_loading = Some(PreviewLoading {
+                    path: path.to_path_buf(),
+                    started_at: Instant::now(),
+                });
+            }
+            service.request_highlight(HighlightRequest {
+                request_id: self.preview_request_id,
+                path: path.to_path_buf(),
+                content: self.preview_content.clone(),
+                syntax,
+            });
+            return;
+        }
+        self.ensure_syntax_highlighter();
+        if let (Some(syntax_set), Some(theme_set)) = (&self.syntax_set, &self.theme_set) {
+            self.preview_lines = crate::tui::preview_service::highlight_content_with_syntax(
+                syntax_set,
+                theme_set,
+                path,
+                &self.preview_content,
+                syntax.as_deref(),
+            );
+            self.preview_paragraph_cache = None;
+        }
+        self.preview_loading = None;
+    }
+
     pub fn set_text_preview(&mut self, path: &Path, content: String) {
         self.preview_content = content;
         self.preview_image = None;
@@ -1943,6 +2187,7 @@ impl App {
                 request_id: self.preview_request_id,
                 path: path.to_path_buf(),
                 content: self.preview_content.clone(),
+                syntax: None,
             });
             return;
         }
@@ -2026,19 +2271,49 @@ impl App {
 
     pub fn loading_text(&self) -> Option<String> {
         let loading = self.preview_loading.as_ref()?;
-        let path = loading.path.display();
-        if self.loading_animation_active() {
+        let frame = if self.loading_animation_active() {
             let interval = self.config.preview.loading_animation_ms.max(1);
             let frame_idx = (loading.started_at.elapsed().as_millis() as u64 / interval) as usize;
             const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
-            Some(format!(
-                "{} Loading {}",
-                FRAMES[frame_idx % FRAMES.len()],
-                path
-            ))
+            format!("{} ", FRAMES[frame_idx % FRAMES.len()])
         } else {
-            Some(format!("Loading {}", path))
+            String::new()
+        };
+        if let Some(stage) = &self.preview_external_stage {
+            let label = match stage {
+                PreviewStage::LoadingInput { downloaded, total } => {
+                    if let Some((downloaded, total)) = self
+                        .preview_external_progress
+                        .or(Some((*downloaded, *total)))
+                    {
+                        if total > 0 {
+                            let percent = (downloaded.min(total) as f64 / total as f64 * 100.0)
+                                .round() as u64;
+                            format!(
+                                "Loading input... {:.1} / {:.1} MiB ({}%)",
+                                downloaded as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0,
+                                percent
+                            )
+                        } else {
+                            format!(
+                                "Loading input... {:.1} MiB",
+                                downloaded as f64 / 1_048_576.0
+                            )
+                        }
+                    } else {
+                        "Loading input...".to_string()
+                    }
+                }
+                PreviewStage::Converting { previewer } => {
+                    format!("Converting with '{}'...", previewer)
+                }
+                PreviewStage::DecodingImage => "Decoding image...".to_string(),
+            };
+            return Some(format!("{}{}", frame, label));
         }
+        let path = loading.path.display();
+        Some(format!("{}Loading {}", frame, path))
     }
 
     fn render_loading_placeholder(&self, f: &mut ratatui::Frame, inner: Rect) {
@@ -2276,6 +2551,78 @@ impl App {
                 ratatui_image::Image::new(protocol.as_ref()),
                 Rect::new(x, y, w, h),
             );
+        }
+
+        // After restoring a previously-hidden image, make sure the terminal
+        // protocol cells are emitted again. Sixel/iTerm2 carry their own
+        // clear-area sequence in the origin cell, while Kitty rewrites each
+        // image row from the leftmost placeholder cell.
+        if self.force_image_redraw {
+            if let Some(protocol) = self.preview_image.as_deref() {
+                let pa = protocol.area();
+                let w = pa.width.min(inner.width);
+                let h = pa.height.min(inner.height);
+                let x = inner.x + inner.width.saturating_sub(w) / 2;
+                let y = inner.y + inner.height.saturating_sub(h) / 2;
+                Self::force_image_protocol_cells(f, protocol, Rect::new(x, y, w, h));
+            }
+            self.force_image_redraw = false;
+        }
+    }
+
+    pub(crate) fn force_image_protocol_cells(
+        f: &mut ratatui::Frame,
+        protocol: &ratatui_image::protocol::Protocol,
+        image_rect: Rect,
+    ) {
+        use ratatui_image::protocol::Protocol;
+        if image_rect.width == 0 || image_rect.height == 0 {
+            return;
+        }
+        let buffer = f.buffer_mut();
+        match protocol {
+            Protocol::Halfblocks(_) => {
+                for y in image_rect.top()..image_rect.bottom() {
+                    for x in image_rect.left()..image_rect.right() {
+                        if let Some(cell) = buffer.cell_mut((x, y)) {
+                            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                        }
+                    }
+                }
+            }
+            Protocol::Sixel(_) | Protocol::ITerm2(_) => {
+                if let Some(cell) = buffer.cell_mut((image_rect.x, image_rect.y)) {
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                }
+            }
+            Protocol::Kitty(_) => {
+                for y in image_rect.top()..image_rect.bottom() {
+                    if let Some(cell) = buffer.cell_mut((image_rect.x, y)) {
+                        cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Force the next diff to emit every normal text cell in `area`. Cells
+    /// covered by a graphics protocol keep their skip flag so the protocol's
+    /// own image redraw can clear them without punching holes in the image.
+    #[allow(deprecated)]
+    pub fn force_redraw_region(&self, f: &mut ratatui::Frame, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let buffer = f.buffer_mut();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buffer.cell_mut((x, y)) {
+                    if matches!(cell.diff_option, CellDiffOption::Skip) || cell.skip {
+                        continue;
+                    }
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                }
+            }
         }
     }
 
@@ -3443,6 +3790,8 @@ impl App {
             return;
         }
 
+        self.preview_external_stage = None;
+        self.preview_external_progress = None;
         self.preview_image = None;
         self.preview_render_key = None;
         self.preview_pending_key = None;
@@ -3451,6 +3800,16 @@ impl App {
         match data {
             PreviewData::Text(content) => {
                 self.set_text_preview(&path, content);
+            }
+            PreviewData::ExternalText { content, syntax } => {
+                self.set_external_text_preview(&path, content, syntax);
+            }
+            PreviewData::StyledText(lines) => {
+                self.original_image = None;
+                self.preview_loading = None;
+                self.preview_content.clear();
+                self.preview_lines = lines;
+                self.preview_paragraph_cache = None;
             }
             PreviewData::Binary(data) => {
                 self.original_image = None;
@@ -3717,7 +4076,348 @@ impl App {
         });
     }
 
+    fn external_preview_geometry(&self) -> (u32, u32) {
+        let font = self
+            .picker
+            .as_ref()
+            .map(|picker| picker.font_size())
+            .unwrap_or((8, 16));
+        let (cells_w, cells_h) = if self.preview_area.width > 2 && self.preview_area.height > 2 {
+            (
+                self.preview_area.width.saturating_sub(2),
+                self.preview_area.height.saturating_sub(2),
+            )
+        } else {
+            (80, 24)
+        };
+        (
+            (cells_w as u32 * font.0.max(1) as u32).max(1),
+            (cells_h as u32 * font.1.max(1) as u32).max(1),
+        )
+    }
+
+    fn spawn_external_preview_for_current(&mut self) -> Result<()> {
+        let Some(matched) = self.matched_previewer.clone() else {
+            return Ok(());
+        };
+        let Some(path) = self.current_preview_path() else {
+            return Ok(());
+        };
+        let Some(tx) = self.event_tx.clone() else {
+            return Ok(());
+        };
+        let token = self.preview_token.clone().unwrap_or_else(|| {
+            let token = CancellationToken::new();
+            self.preview_token = Some(token.clone());
+            token
+        });
+        let settings = self.effective_preview_settings();
+        let (width_px, height_px) = self.external_preview_geometry();
+        let request_id = self.preview_request_id;
+        self.preview_loading = Some(PreviewLoading {
+            path: path.clone(),
+            started_at: Instant::now(),
+        });
+        self.preview_external_stage = Some(PreviewStage::LoadingInput {
+            downloaded: 0,
+            total: 0,
+        });
+        self.preview_external_progress = None;
+        self.external_preview_state = None;
+        let backend = Arc::clone(&self.backend);
+        let rule = matched.rule.clone();
+        let external_config = self.config.preview.external.clone();
+        tokio::spawn(async move {
+            crate::tui::external_preview::execute_external_preview(
+                request_id,
+                path,
+                rule,
+                backend,
+                external_config,
+                settings.max_pixels,
+                settings.max_dimension,
+                width_px,
+                height_px,
+                tx,
+                token,
+            )
+            .await;
+        });
+        Ok(())
+    }
+
+    pub fn activate_external_preview_on_focus(&mut self) {
+        if self.focus != Focus::Preview {
+            return;
+        }
+        let Some(matched) = self.matched_previewer.clone() else {
+            return;
+        };
+        if !matches!(
+            self.external_preview_state,
+            Some(ExternalPreviewPaneState::Placeholder)
+        ) {
+            return;
+        }
+        if matched.rule.source.is_project_local()
+            && !self.previewer_approvals.contains(&matched.rule.fingerprint)
+        {
+            self.external_preview_state = Some(ExternalPreviewPaneState::Prompt {
+                selected_yes: false,
+            });
+            self.preview_loading = None;
+            return;
+        }
+        if let Err(error) = self.spawn_external_preview_for_current() {
+            log::debug!("Failed to start external preview: {}", error);
+        }
+    }
+
+    pub fn toggle_external_prompt_selection(&mut self) {
+        if let Some(ExternalPreviewPaneState::Prompt { selected_yes }) =
+            self.external_preview_state.as_mut()
+        {
+            *selected_yes = !*selected_yes;
+        }
+    }
+
+    pub async fn approve_external_preview(&mut self) -> Result<()> {
+        let Some(matched) = self.matched_previewer.clone() else {
+            return Ok(());
+        };
+        if !matches!(
+            self.external_preview_state,
+            Some(ExternalPreviewPaneState::Prompt { .. })
+        ) {
+            return Ok(());
+        }
+        self.previewer_approvals.insert(matched.rule.fingerprint);
+        self.external_preview_state = None;
+        self.spawn_external_preview_for_current()?;
+        Ok(())
+    }
+
+    pub async fn decline_external_preview(&mut self) -> Result<()> {
+        if !matches!(
+            self.external_preview_state,
+            Some(ExternalPreviewPaneState::Prompt { .. })
+        ) {
+            return Ok(());
+        }
+        self.external_preview_state = None;
+        self.matched_previewer = None;
+        self.project_preview_badge = false;
+        self.fallback_to_builtin_preview().await?;
+        Ok(())
+    }
+
+    pub fn apply_preview_stage_event(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        stage: PreviewStage,
+    ) {
+        if request_id != self.preview_request_id {
+            return;
+        }
+        if self.current_preview_path().as_ref() != Some(&path) {
+            return;
+        }
+        if let PreviewStage::LoadingInput { downloaded, total } = &stage {
+            self.preview_external_progress = Some((*downloaded, *total));
+        } else {
+            self.preview_external_progress = None;
+        }
+        self.preview_external_stage = Some(stage);
+    }
+
+    pub async fn handle_external_preview_failed(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        error: String,
+    ) {
+        if request_id != self.preview_request_id {
+            return;
+        }
+        if self.current_preview_path().as_ref() != Some(&path) {
+            return;
+        }
+        log::debug!("External preview failed for {}: {}", path.display(), error);
+        self.external_preview_state = None;
+        self.matched_previewer = None;
+        self.project_preview_badge = false;
+        let _ = self.fallback_to_builtin_preview().await;
+    }
+
+    fn sanitize_display_template(template: &str) -> String {
+        template
+            .chars()
+            .map(|ch| match ch {
+                '\n' | '\r' | '\t' => ' ',
+                ch if ch.is_control() => ' ',
+                ch => ch,
+            })
+            .collect()
+    }
+
+    pub fn render_external_preview_view(&mut self, f: &mut ratatui::Frame, inner: Rect) {
+        use ratatui::style::Modifier;
+        self.external_prompt_yes_rect = None;
+        self.external_prompt_no_rect = None;
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let Some(matched) = self.matched_previewer.clone() else {
+            return;
+        };
+        let state = self
+            .external_preview_state
+            .clone()
+            .unwrap_or(ExternalPreviewPaneState::Placeholder);
+        let rule = &matched.rule;
+        let match_text = rule.config.match_patterns.join(", ");
+        let mut lines: Vec<(String, Style)> = Vec::new();
+        let kind = if rule.source.is_project_local() {
+            "project-local"
+        } else {
+            "trusted config"
+        };
+        lines.push((
+            format!("External previewer: {} ({})", rule.config.name, kind),
+            Style::default().fg(Color::Cyan),
+        ));
+        if let Some(user_name) = &matched.overrides_user {
+            lines.push((
+                format!(
+                    "[Notice] Project-local previewer '{}' overrides user config previewer '{}' (match: {})",
+                    rule.config.name, user_name, match_text
+                ),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        let output = match rule.config.output {
+            crate::core::previewer::PreviewerOutput::Text => match rule.config.text_format {
+                crate::core::previewer::PreviewerTextFormat::Plain => "text (plain)",
+                crate::core::previewer::PreviewerTextFormat::Ansi => "text (ansi)",
+            },
+            crate::core::previewer::PreviewerOutput::Image => "image",
+        };
+        lines.push((format!("  Output : {}", output), Style::default()));
+        lines.push((
+            format!("  Source : {}", rule.source.label()),
+            Style::default(),
+        ));
+        lines.push((format!("  Match  : {}", match_text), Style::default()));
+        lines.push((
+            format!(
+                "  Command: {}",
+                Self::sanitize_display_template(&rule.config.command)
+            ),
+            Style::default(),
+        ));
+        let prompt = matches!(state, ExternalPreviewPaneState::Prompt { .. });
+        if prompt {
+            lines.push((String::new(), Style::default()));
+        } else if rule.source.is_project_local() {
+            lines.push((
+                "This command will not run without confirmation.".to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                "Press Tab to focus Preview and review the request.".to_string(),
+                Style::default().fg(Color::Gray),
+            ));
+        } else {
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                "Press Tab to focus Preview and generate.".to_string(),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        let width = inner.width as usize;
+        let mut row = inner.y;
+        let bottom = inner.bottom();
+        for (text, style) in lines {
+            if row >= bottom {
+                break;
+            }
+            let text = if text.starts_with("  Match  : ") {
+                crate::tui::ui::truncate_middle_width(&text, width)
+            } else {
+                crate::tui::ui::truncate_end_width(&text, width)
+            };
+            f.render_widget(
+                Paragraph::new(text).style(style),
+                Rect::new(inner.x, row, inner.width, 1),
+            );
+            row = row.saturating_add(1);
+        }
+        if !prompt || row >= bottom {
+            return;
+        }
+        let selected_yes = match state {
+            ExternalPreviewPaneState::Prompt { selected_yes } => selected_yes,
+            _ => false,
+        };
+        let prompt_label = "Run this command for this session?";
+        let yes_label = "[ Yes ]";
+        let no_label = "[ No ]";
+        let prompt_text = crate::tui::ui::truncate_end_width(prompt_label, width);
+        f.render_widget(
+            Paragraph::new(prompt_text.clone()).style(Style::default().fg(Color::White)),
+            Rect::new(inner.x, row, inner.width, 1),
+        );
+        let gap = 2usize;
+        let total_buttons = yes_label.width() + gap + no_label.width();
+        let same_line_x = inner
+            .x
+            .saturating_add((prompt_text.width() + gap).min(inner.width as usize) as u16);
+        let same_line_fits = inner.right().saturating_sub(same_line_x) as usize >= total_buttons;
+        let (button_row, yes_x) = if same_line_fits {
+            (row, same_line_x)
+        } else {
+            let next_row = row.saturating_add(1);
+            if next_row >= bottom || inner.width as usize <= total_buttons + 1 {
+                return;
+            }
+            (next_row, inner.x.saturating_add(1))
+        };
+        let yes_rect = Rect::new(yes_x, button_row, yes_label.width() as u16, 1);
+        let no_x = yes_rect.right().saturating_add(gap as u16);
+        let no_rect = Rect::new(no_x, button_row, no_label.width() as u16, 1);
+        let yes_style = if selected_yes {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let no_style = if !selected_yes {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        f.render_widget(Paragraph::new(yes_label).style(yes_style), yes_rect);
+        f.render_widget(Paragraph::new(no_label).style(no_style), no_rect);
+        self.external_prompt_yes_rect = Some(yes_rect);
+        self.external_prompt_no_rect = Some(no_rect);
+    }
+
     pub async fn update_preview(&mut self) -> Result<()> {
+        self.update_preview_inner(false).await
+    }
+
+    pub async fn fallback_to_builtin_preview(&mut self) -> Result<()> {
+        self.update_preview_inner(true).await
+    }
+
+    async fn update_preview_inner(&mut self, skip_external: bool) -> Result<()> {
         // Cancel existing preview and prefetch work.
         if let Some(token) = self.preview_token.take() {
             token.cancel();
@@ -3737,6 +4437,13 @@ impl App {
         self.clear_preview_lines();
         self.preview_scroll = 0;
         self.preview_loading = None;
+        self.matched_previewer = None;
+        self.external_preview_state = None;
+        self.project_preview_badge = false;
+        self.preview_external_stage = None;
+        self.preview_external_progress = None;
+        self.external_prompt_yes_rect = None;
+        self.external_prompt_no_rect = None;
 
         if self.view_mode == ViewMode::Tasks {
             self.active_terminal = None;
@@ -3816,6 +4523,71 @@ impl App {
                 .unwrap_or(false);
         let is_current = self.config.show_current && path == self.current_dir;
 
+        if !skip_external
+            && !is_parent
+            && !is_current
+            && !known_meta.as_ref().map(|meta| meta.is_dir).unwrap_or(false)
+        {
+            if let Some(matched) = self.previewer_registry.match_for(&path, backend.kind()) {
+                let project_local = matched.rule.source.is_project_local();
+                self.matched_previewer = Some(matched.clone());
+                self.project_preview_badge = project_local;
+                let should_run = self.focus == Focus::Preview
+                    || self
+                        .previewer_registry
+                        .should_auto_run(&matched, backend.kind());
+                if !should_run {
+                    self.external_preview_state = Some(ExternalPreviewPaneState::Placeholder);
+                    self.preview_loading = None;
+                    self.preview_content.clear();
+                    return Ok(());
+                }
+                if project_local && !self.previewer_approvals.contains(&matched.rule.fingerprint) {
+                    self.external_preview_state = Some(ExternalPreviewPaneState::Prompt {
+                        selected_yes: false,
+                    });
+                    self.preview_loading = None;
+                    self.preview_content.clear();
+                    return Ok(());
+                }
+                let (width_px, height_px) = self.external_preview_geometry();
+                self.preview_loading = Some(PreviewLoading {
+                    path: path.clone(),
+                    started_at: Instant::now(),
+                });
+                self.preview_external_stage = Some(PreviewStage::LoadingInput {
+                    downloaded: 0,
+                    total: known_meta.as_ref().map(|meta| meta.size).unwrap_or(0),
+                });
+                self.external_preview_state = None;
+                let backend_for_job = Arc::clone(&backend);
+                let rule = matched.rule.clone();
+                let external_config = self.config.preview.external.clone();
+                let tx_for_job = tx.clone();
+                let token_for_job = token.clone();
+                let path_for_job = path.clone();
+                let max_pixels = settings.max_pixels;
+                let max_dimension = settings.max_dimension;
+                tokio::spawn(async move {
+                    crate::tui::external_preview::execute_external_preview(
+                        request_id,
+                        path_for_job,
+                        rule,
+                        backend_for_job,
+                        external_config,
+                        max_pixels,
+                        max_dimension,
+                        width_px,
+                        height_px,
+                        tx_for_job,
+                        token_for_job,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+        }
+
         tokio::spawn(async move {
             use crate::tui::events::{BackendEvent, PreviewData, TuiEvent};
 
@@ -3893,7 +4665,7 @@ impl App {
                                     }
                                 }
                             }
-                        } else if ["zip", "tar", "gz", "tgz"].contains(&ext.as_str()) {
+                        } else if crate::core::archive::is_archive_preview(&path) {
                             match crate::core::archive::list_archive_contents_cancellable(
                                 backend.as_ref(),
                                 &path,
@@ -4176,8 +4948,10 @@ impl App {
             true,
             y,
         ) {
-            self.table_state.select(Some(index));
-            let _ = self.update_preview().await;
+            if self.table_state.selected() != Some(index) {
+                self.table_state.select(Some(index));
+                let _ = self.update_preview().await;
+            }
             return true;
         }
         false
@@ -4288,6 +5062,27 @@ impl App {
 
     pub async fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
         let (x, y) = (mouse.column, mouse.row);
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if matches!(
+                self.external_preview_state,
+                Some(ExternalPreviewPaneState::Prompt { .. })
+            ) {
+                if self
+                    .external_prompt_yes_rect
+                    .map(|rect| rect_contains(rect, x, y))
+                    .unwrap_or(false)
+                {
+                    self.approve_external_preview().await?;
+                } else if self
+                    .external_prompt_no_rect
+                    .map(|rect| rect_contains(rect, x, y))
+                    .unwrap_or(false)
+                {
+                    self.decline_external_preview().await?;
+                }
+                return Ok(());
+            }
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.view_mode == ViewMode::Explorer {
@@ -4310,6 +5105,9 @@ impl App {
                     self.preview_area
                 };
                 if rect_contains(explorer_rect, x, y) {
+                    if self.focus == Focus::Preview {
+                        self.cancel_external_preview_if_loading();
+                    }
                     self.focus = Focus::Explorer;
                     self.menu_position = None;
                     if self.select_at(y).await {
@@ -4340,7 +5138,11 @@ impl App {
                         self.last_click = Some((now, x, y));
                     }
                 } else if rect_contains(preview_rect, x, y) {
+                    let was_preview_focus = self.focus == Focus::Preview;
                     self.handle_preview_pane_left_click(mouse)?;
+                    if !was_preview_focus && self.focus == Focus::Preview {
+                        self.activate_external_preview_on_focus();
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
@@ -4350,12 +5152,7 @@ impl App {
                     self.explorer_area
                 };
                 if rect_contains(explorer_rect, x, y) {
-                    self.focus = Focus::Explorer;
-                    if self.select_at(y).await {
-                        self.action_menu_open = true;
-                        self.action_menu_state.select(Some(0));
-                        self.menu_position = Some((x, y));
-                    }
+                    self.open_action_menu_at(x, y).await;
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -4388,8 +5185,36 @@ impl App {
         Ok(())
     }
 
+    pub fn cancel_external_preview_if_loading(&mut self) {
+        let has_prompt = matches!(
+            self.external_preview_state,
+            Some(ExternalPreviewPaneState::Prompt { .. })
+        );
+        if self.matched_previewer.is_none()
+            || (self.preview_external_stage.is_none() && !has_prompt)
+        {
+            return;
+        }
+        if let Some(token) = self.preview_token.take() {
+            token.cancel();
+        }
+        self.preview_loading = None;
+        self.preview_external_stage = None;
+        self.preview_external_progress = None;
+        self.preview_content.clear();
+        self.clear_preview_lines();
+        self.external_prompt_yes_rect = None;
+        self.external_prompt_no_rect = None;
+        if self.matched_previewer.is_some() {
+            // Leaving Preview discards an unconfirmed request and cancels an
+            // in-flight job; returning to Preview offers it again.
+            self.external_preview_state = Some(ExternalPreviewPaneState::Placeholder);
+        }
+    }
+
     pub fn toggle_focus(&mut self) {
-        self.focus = match (self.view_mode.clone(), self.focus) {
+        let previous_focus = self.focus.clone();
+        let next_focus = match (self.view_mode.clone(), self.focus) {
             (ViewMode::Explorer, Focus::Explorer) => {
                 let selected = self.table_state.selected().unwrap_or(0);
                 if let Some(entry) = self.entries.get(selected) {
@@ -4413,6 +5238,10 @@ impl App {
             (ViewMode::Duplicates, Focus::Preview) => Focus::DuplicateGroups,
             (_, f) => f,
         };
+        if previous_focus == Focus::Preview && next_focus != Focus::Preview {
+            self.cancel_external_preview_if_loading();
+        }
+        self.focus = next_focus;
     }
 
     pub fn toggle_guide_overlay(&mut self) {
@@ -4429,12 +5258,7 @@ impl App {
     }
 
     pub fn is_archive_file(&self, path: &Path) -> bool {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        ["zip", "tar", "gz", "tgz"].contains(&ext.as_str())
+        crate::core::archive::is_archive_preview(path)
     }
 
     pub async fn next_image(&mut self) -> Result<()> {
@@ -7017,5 +7841,34 @@ impl App {
             changed = true;
         }
         changed
+    }
+}
+
+fn image_clear_sequence(width: u16, height: u16, is_tmux: bool) -> String {
+    use std::fmt::Write;
+    let (start, escape, end) = ratatui_image::picker::cap_parser::Parser::escape_tmux(is_tmux);
+    let mut sequence = String::from(start);
+    if height <= 1 {
+        let _ = write!(sequence, "{escape}[{width}X");
+    } else {
+        for _ in 0..height {
+            let _ = write!(sequence, "{escape}[{width}X{escape}[1B");
+        }
+        let _ = write!(sequence, "{escape}[{height}A");
+    }
+    sequence.push_str(end);
+    // Leave the cursor where a normal one-cell print would end.
+    sequence.push(' ');
+    sequence
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(token) = self.preview_token.take() {
+            token.cancel();
+        }
+        if let Some(token) = self.preview_prefetch_token.take() {
+            token.cancel();
+        }
     }
 }

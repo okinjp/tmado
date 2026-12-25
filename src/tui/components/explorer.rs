@@ -341,9 +341,7 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('a') => {
-                    app.action_menu_open = true;
-                    app.action_menu_state.select(Some(0));
-                    app.menu_position = None;
+                    app.open_action_menu_for_selected_row().await;
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('s') => {
@@ -398,7 +396,11 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Tab => {
+                    let was_preview = app.focus == Focus::Preview;
                     app.toggle_focus();
+                    if !was_preview && app.focus == Focus::Preview {
+                        app.activate_external_preview_on_focus();
+                    }
                     return Ok(Message::Consume);
                 }
 

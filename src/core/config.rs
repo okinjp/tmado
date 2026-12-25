@@ -1,3 +1,4 @@
+use super::previewer::{ExternalPreviewConfig, PreviewerConfig};
 use super::{BackendKind, BackendOperationKind, PreviewPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub struct Config {
     /// Legacy top-level preview size setting. Prefer `[preview] max_size`.
     #[serde(default)]
     pub preview_max_size: Option<u64>,
+    #[serde(default)]
+    pub previewers: Vec<PreviewerConfig>,
     #[serde(default)]
     pub preview: PreviewConfig,
     /// Legacy alias for `[preview] delay_ms`.
@@ -124,6 +127,8 @@ pub struct PreviewConfig {
     pub double_click_to_edit: bool,
     #[serde(default)]
     pub remote: RemotePreviewConfig,
+    #[serde(default)]
+    pub external: ExternalPreviewConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -207,6 +212,7 @@ impl Default for PreviewConfig {
             encode_delay_ms: default_encode_delay_ms(),
             double_click_to_edit: default_double_click_to_edit(),
             remote: RemotePreviewConfig::default(),
+            external: ExternalPreviewConfig::default(),
         }
     }
 }
@@ -767,6 +773,7 @@ impl Default for Config {
             reverse_scroll: false,
             preview_max_size: None,
             preview: PreviewConfig::default(),
+            previewers: Vec::new(),
             preview_debounce_ms: None,
             theme_color: "Yellow".to_string(),
             show_hidden: false,

@@ -19,7 +19,7 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 - `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
 - `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、一括/個別コマンド生成）。
-- `src/core/archive.rs`: zip / tar / tar.gz の内容一覧（`StorageBackend::read_range` を使用）。
+- `src/core/archive.rs`: zip / tar / tar.gz / tar.zst / tar.xz / tar.bz2 の内容一覧（`StorageBackend::read_range` を使用）。
 - `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、`CacheConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
 - `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
 - `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
@@ -184,11 +184,12 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 - 画像プレビュー:
   - `original_image` を保持し、ズーム・パン・スケールモード・背景を適用してクロップした画像をプロトコル別にエンコードする。
   - 描画キャッシュ (`PreviewRenderKey`) により、ズーム・パン・サイズ・画像が変わらない場合は再エンコードしない。
+  - ポップアップ表示中は画像を隠し、復帰時は画像プロトコルを再送するとともに画面全体の通常セルを強制再描画する。画像プロトコルの Skip セルは維持し、端末全体の消去は行わない。
   - 対応プロトコルは Sixel / Kitty graphics / iTerm2 / Halfblocks（`ratatui-image` 経由）。Halfblocks は primitive 実装（`▀` + 前景/背景色）で、chafa 機能は無効。
   - プレビュータイトルに選択中プロトコルとズーム率を表示する。
   - 画像サイズはメモリ上限（総メモリの1%、1MB〜64MBにクランプ）で制限する。
 - テキストプレビュー: syntect の `SyntaxSet` / `ThemeSet` を遅延ロードし、行ごとのスタイル付き `Line` を描画する。256KBを超えるテキストはハイライトを省略して応答性を維持する。
-- アーカイブプレビュー: `zip` は EOCD/Central Directory を `read_range` で読み、`tar` / `tar.gz` は先頭部分から一覧を生成する。
+- アーカイブプレビュー: `zip` は EOCD/Central Directory を `read_range` で読み、`tar` / 圧縮 TAR（gzip / zstd / xz / bzip2）は先頭部分から一覧を生成する。圧縮 TAR は worker で展開し、zstd window / xz デコーダーメモリを各 32 MiB に制限する。外部プレビューの優先順位は変更しない。
 - 画像プレビューの操作: `+`/`-`（および `z`/`x`）でズーム、矢印でパン、`m` でスケールモード、`b` で背景、`n`/`p` で前後画像、`s` でスライドショー。
 - `Picker` は `[preview] protocol` で固定可能。`auto` 時は端末クエリを使用する。tmux/screen では `Picker::halfblocks()` にフォールバックし、クエリタイムアウトによる初回キー入力消費を避ける。
 - WezTerm は Kitty/Sixel を広告するが `ratatui-image` では iTerm2 プロトコルのみ安定動作する。起動時の環境変数判定は `TERM_PROGRAM` / `LC_TERMINAL` を優先し（`herdr` 等で継承された `WEZTERM_*` を誤判定しない）、両方空の場合のみ `WEZTERM_EXECUTABLE` / `WEZTERM_PANE` を見る。環境変数が SSH 越しに失われる場合に備え、**そのセッションで最初の画像を開いた時だけ** `maybe_challenge_protocol` が XTVERSION（`CSI > 0 q`）を1回問い合わせる。対象は Kitty/Sixel、または SSH セッションの Halfblocks（multiplexer 内と env で WezTerm 確定済みは除外）。クエリは `tokio::task::spawn_blocking` で画像取得・デコード・仮エンコードと並行実行し、結果を `BackendEvent::ProtocolChallengeDone` で受け取る。`PreviewRenderKey.generation` によりプロトコル切替後の古いエンコード結果を破棄し、デコード済み `PreviewImage` と縮小レベルキャッシュは再利用する。タイムアウトは起動時の `Picker::from_query_stdio()` 実測時間から `clamp(rtt*2+100ms, 150ms, 1000ms)` で算出し、`CSI > 0 q` + `CSI c` を送って XTVERSION+DA1 が揃い次第終了する。クエリ中は `InputControl::with_input_suspended` で crossterm 入力スレッドを一時停止し、`terminal_io_lock` で ratatui 描画との stdout 排他を取る。応答終了時は非ブロッキング drain を行い遅延応答がキー入力として消費されないようにする。WezTerm 応答時は `PreviewService::set_picker` とエンコードキャッシュを更新して iTerm2 に切り替え、成否にかかわらずセッション内で再試行しない。手動プロトコル選択/固定設定もチャレンジ済みとして扱う。

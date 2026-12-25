@@ -89,6 +89,34 @@ max_dimension = 2560
 cache_bytes = 33554432     # 32MiB
 encode_cache_entries = 2
 
+# External previewers ([[previewers]]).
+# Trusted user config only for allow_project_previewers/auto_load/limits.
+[preview.external]
+allow_project_previewers = false
+auto_load = "none"         # none | local | all (local = Local backend only)
+max_input_bytes = 16777216
+max_text_bytes = 262144
+max_text_lines = 2000
+max_image_bytes = 16777216
+timeout_ms = 5000
+
+# Example external previewers (uncomment to enable):
+# [[previewers]]
+# name = "bat"
+# match = ["*.rs", "*.md"]
+# backends = ["local"]     # omit for all backends
+# output = "text"          # text | image
+# text_format = "ansi"     # plain | ansi
+# syntax = "auto"          # plain: auto | none | syntect syntax name
+# auto_load = "inherit"    # inherit | none | local | all
+# command = "bat --style=plain --color=always {input}"
+#
+# [[previewers]]
+# name = "pdf"
+# match = ["*.pdf"]
+# output = "image"
+# command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
+
 [input]
 # Alternate refresh key in addition to fixed `R` ("none" disables it)
 refresh_alt_key = "F5"

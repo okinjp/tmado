@@ -147,7 +147,11 @@ impl Component for SearchComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Tab => {
+                    let was_preview = app.focus == Focus::Preview;
                     app.toggle_focus();
+                    if !was_preview && app.focus == Focus::Preview {
+                        app.activate_external_preview_on_focus();
+                    }
                     return Ok(Message::Consume);
                 }
                 KeyCode::Esc => {

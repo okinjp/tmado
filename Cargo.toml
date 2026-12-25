@@ -39,6 +39,9 @@ notify = "6.1"
 
 tar = "0.4"
 flate2 = "1.0"
+zstd = { version = "0.14.6", default-features = false }
+bzip2 = "0.6.1"
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 chrono = "0.4"
 anyhow = "1.0"
 thiserror = "1.0"
@@ -58,6 +61,7 @@ mockall = "0.12"
 tempfile = "3.10"
 wiremock = "0.6"
 zip = "9"
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "encoder"] }
 
 [profile.release]
 opt-level = "z"     # Optimize for size.

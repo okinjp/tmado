@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tokio_util::sync::CancellationToken;
 
 pub type OneDriveAuthClient = oauth2::basic::BasicClient<
     EndpointSet,
@@ -1497,6 +1498,63 @@ impl StorageBackend for OneDriveBackend {
             .await?;
         Self::ensure_success(response, "write file").await?;
         Ok(())
+    }
+
+    async fn copy_to_local_file(
+        &self,
+        path: &PathBuf,
+        dest: &std::path::Path,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+        progress: Option<super::ProgressCallback>,
+    ) -> Result<u64> {
+        let token = self.get_valid_token().await?;
+        let target = self.resolve_operation_target(&token, path).await?;
+        let url = match target {
+            ItemTarget::Drive { drive, rel } => {
+                if rel.as_os_str().is_empty() {
+                    anyhow::bail!("Cannot read a directory");
+                }
+                self.drive_content_url(&drive, &rel)
+            }
+            ItemTarget::Shared { entry } => {
+                if entry.is_dir {
+                    anyhow::bail!("Cannot read a directory");
+                }
+                self.item_by_id_content_url(&entry.drive_id, &entry.item_id)
+            }
+        };
+        let response = self.client.get(url).bearer_auth(token).send().await?;
+        let mut response = Self::ensure_success(response, "preview download").await?;
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dest)
+            .await?;
+        let mut total = 0u64;
+        loop {
+            let response_chunk = tokio::select! {
+                _ = cancel.cancelled() => return Err(anyhow::anyhow!("Operation cancelled")),
+                result = response.chunk() => result,
+            };
+            let Some(chunk) = response_chunk.context("Failed to read OneDrive preview stream")?
+            else {
+                break;
+            };
+            let next = total.saturating_add(chunk.len() as u64);
+            if max_bytes > 0 && next > max_bytes {
+                anyhow::bail!("File exceeds external preview input limit");
+            }
+            file.write_all(&chunk).await?;
+            total = next;
+            if let Some(progress) = &progress {
+                progress(total, 0, "Loading input".to_string());
+            }
+        }
+        file.flush().await?;
+        Ok(total)
     }
 
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
