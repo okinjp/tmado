@@ -24,7 +24,9 @@ use tokio_util::sync::CancellationToken;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::core::previewer::{MatchedPreviewer, PreviewerRegistry};
-use crate::core::ssh::{self, SshBackend, SshCliOptions, SshConnectionSpec, SshDestination};
+use crate::core::ssh::{
+    self, SshAuthBroker, SshBackend, SshCliOptions, SshConnectionSpec, SshDestination,
+};
 use crate::core::{
     config::{
         ActionConfig, Config, ElevationMode, ImageBackground, ImageScaleMode, PreviewSettings,
@@ -182,6 +184,7 @@ pub struct App {
     pub ssh_connection: Option<SshConnectionSpec>,
     pub ssh_home: Option<PathBuf>,
     pub ssh_cli: SshCliOptions,
+    ssh_auth: Option<Arc<SshAuthBroker>>,
     pub preview_content: String,
     pub preview_lines: Vec<ratatui::text::Line<'static>>,
     pub preview_paragraph_cache: Option<ratatui::widgets::Paragraph<'static>>,
@@ -229,6 +232,7 @@ pub struct App {
     pub original_image: Option<Arc<PreviewImage>>,
     pub preview_image: Option<Arc<ratatui_image::protocol::Protocol>>,
     pub image_preview_hidden: bool,
+    pub(crate) ssh_auth_visible: bool,
     pub force_image_redraw: bool,
     pub preview_render_key: Option<PreviewRenderKey>,
     pub preview_pending_key: Option<PreviewRenderKey>,
@@ -504,9 +508,15 @@ async fn open_ssh_location(
     from_uri: bool,
     config: &Config,
     cli: &SshCliOptions,
+    auth: Option<Arc<SshAuthBroker>>,
 ) -> Result<OpenedLocation> {
     let spec = SshConnectionSpec::from_destination(dest, cli, &config.storage.ssh)?;
-    let (backend, home) = SshBackend::connect(spec.clone(), &config.storage.ssh).await?;
+    let (backend, home) = match auth {
+        Some(auth) => {
+            SshBackend::connect_with_auth(spec.clone(), &config.storage.ssh, auth).await?
+        }
+        None => SshBackend::connect(spec.clone(), &config.storage.ssh).await?,
+    };
     let start_path = if let Some(path) = explicit_path {
         if path == "." {
             let default = config.storage.ssh.default_path.trim();
@@ -542,6 +552,7 @@ async fn open_start_location(
     path_str: &str,
     config: &Config,
     ssh_cli: &SshCliOptions,
+    auth: Option<Arc<SshAuthBroker>>,
 ) -> Result<OpenedLocation> {
     let uri = if path_str.starts_with("ssh://") {
         Some(ssh::parse_ssh_uri(path_str)?)
@@ -569,7 +580,7 @@ async fn open_start_location(
             (None, Some((uri_dest, uri_path))) => (uri_dest, uri_path, true),
             (None, None) => unreachable!(),
         };
-        return open_ssh_location(dest, explicit_path, from_uri, config, ssh_cli).await;
+        return open_ssh_location(dest, explicit_path, from_uri, config, ssh_cli, auth).await;
     }
     if ssh_cli.has_extra_options() {
         anyhow::bail!("--ssh-option/--ssh-arg/--ssh-config/--ssh-identity/--ssh-jump require --ssh or an ssh:// URI");
@@ -677,6 +688,17 @@ impl App {
         skip_confirm: bool,
         ssh_cli: SshCliOptions,
     ) -> Result<Self> {
+        Self::new_with_auth(path, db_path, config_path, skip_confirm, ssh_cli, None).await
+    }
+
+    pub(crate) async fn new_with_auth(
+        path: PathBuf,
+        db_path: Option<PathBuf>,
+        config_path: Option<PathBuf>,
+        skip_confirm: bool,
+        ssh_cli: SshCliOptions,
+        ssh_auth: Option<Arc<SshAuthBroker>>,
+    ) -> Result<Self> {
         log::debug!("App::new called with path: {:?}", path);
         let path_str = path.to_string_lossy().to_string();
         let previewer_registry = PreviewerRegistry::load(
@@ -701,7 +723,7 @@ impl App {
                 crate::core::cache::Cache::disabled()
             }
         };
-        let opened = open_start_location(&path_str, &config, &ssh_cli).await?;
+        let opened = open_start_location(&path_str, &config, &ssh_cli, ssh_auth.clone()).await?;
         let backend = opened.backend;
         let start_path = opened.start_path;
         let backend_label = opened.label;
@@ -834,6 +856,7 @@ impl App {
             ssh_connection,
             ssh_home,
             ssh_cli,
+            ssh_auth,
             preview_content: String::new(),
             preview_lines: Vec::new(),
             preview_paragraph_cache: None,
@@ -881,6 +904,7 @@ impl App {
             original_image: None,
             preview_image: None,
             image_preview_hidden: false,
+            ssh_auth_visible: false,
             force_image_redraw: false,
             preview_render_key: None,
             preview_pending_key: None,
@@ -1100,12 +1124,13 @@ impl App {
             let cancel_for_job = cancel.clone();
             let config = self.config.clone();
             let cli = self.ssh_cli.clone();
+            let auth = self.ssh_auth.clone();
             let display = PathBuf::from(path_str);
             let display_for_job = display.clone();
             let previous_dir = self.current_dir.clone();
             let job = async move {
                 let opened = tokio::select! {
-                    result = open_ssh_location(dest, path_opt, true, &config, &cli) => result,
+                    result = open_ssh_location(dest, path_opt, true, &config, &cli, auth) => result,
                     _ = cancel_for_job.cancelled() => Err(anyhow::anyhow!("Directory loading cancelled")),
                 };
                 match opened {
@@ -1681,6 +1706,7 @@ impl App {
             || self.waiting_to_quit
             || self.pending_delete_confirm.is_some()
             || self.loading_popup_visible()
+            || self.ssh_auth_visible
             || self.input_mode != InputMode::Normal
     }
 
@@ -6154,6 +6180,7 @@ impl App {
                         let command = if let Some(spec) = &ssh_spec {
                             let remote = ssh::remote_command_in_dir(&cwd, cmd);
                             let mut command = tokio::process::Command::new("ssh");
+                            ssh::isolate_noninteractive_ssh(&mut command);
                             command.args(spec.non_tty_args(&remote));
                             command
                         } else {

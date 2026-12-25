@@ -266,6 +266,7 @@ impl Component for InputBoxComponent {
             self.suggestion_rects.clear();
             return;
         }
+
         if app.input_mode == InputMode::Path {
             self.draw_path(f, app);
             return;
@@ -375,5 +376,89 @@ impl Component for InputBoxComponent {
             }
         }
         Ok(Message::Consume)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ssh::{parse_ssh_destination, SshCliOptions, SshConnectionSpec};
+    use crate::tui::path_input::ssh_host_suggestions;
+    use crossterm::event::MouseEvent;
+    use ratatui::backend::TestBackend;
+
+    #[tokio::test]
+    async fn ssh_host_completion_controls_and_history() -> Result<()> {
+        let dir = tempfile::tempdir_in(".")?;
+        let home = std::fs::canonicalize(dir.path())?;
+        let mut app = App::new(home.clone(), home.join("cache.db"), None, false).await?;
+        let spec = SshConnectionSpec::from_destination(
+            parse_ssh_destination("example")?,
+            &SshCliOptions::default(),
+            &app.config.storage.ssh,
+        )?;
+        // Use the local backend as a stand-in for an already-connected server.
+        app.ssh_connection = Some(spec);
+        app.ssh_home = Some(home.clone());
+        let suggestions = ssh_host_suggestions("ssh://ex", Some("Host example\n"));
+        let mut input = InputBoxComponent::new();
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        app.start_path_input();
+        app.input_value = "ssh://ex".into();
+        app.path_cursor = app.input_value.len();
+        app.path_suggestions = suggestions.clone();
+        input.handle_event(&key(KeyCode::Tab), &mut app).await?;
+        assert_eq!(app.input_value, "ssh://example");
+        assert_eq!(app.path_cursor, app.input_value.len());
+        input.handle_event(&key(KeyCode::Enter), &mut app).await?;
+        assert_eq!(app.current_dir, home);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let recent_home = app.current_path_for_input();
+        assert_eq!(app.recent_paths.first(), Some(&recent_home));
+
+        app.start_path_input();
+        app.input_value = "ssh://ex".into();
+        app.path_suggestions = suggestions.clone();
+        input.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.selected_path_target(), "ssh://example");
+        input.handle_event(&key(KeyCode::Enter), &mut app).await?;
+        assert_eq!(app.current_dir, home);
+
+        app.start_path_input();
+        app.input_value = "ssh://ex".into();
+        app.path_suggestions = suggestions.clone();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 25))?;
+        terminal.draw(|f| input.draw(f, f.area(), &mut app))?;
+        let row = input.suggestion_rect(0).expect("suggestion row");
+        input
+            .handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: row.x,
+                    row: row.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.current_dir, home);
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        app.start_path_input();
+        app.input_value = "ssh://ex".into();
+        app.path_suggestions = suggestions;
+        input.handle_event(&key(KeyCode::Tab), &mut app).await?;
+        input
+            .handle_event(&key(KeyCode::Char('/')), &mut app)
+            .await?;
+        assert_eq!(app.input_value, "ssh://example/");
+        input.handle_event(&key(KeyCode::Enter), &mut app).await?;
+        assert_eq!(app.current_dir, std::path::Path::new("/"));
+        assert!(app.recent_paths.contains(&recent_home));
+        app.start_path_input();
+        app.path_clear();
+        assert!(app.path_suggestions.iter().any(|s| s.value == recent_home));
+        Ok(())
     }
 }

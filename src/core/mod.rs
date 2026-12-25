@@ -11,6 +11,8 @@ pub mod previewer;
 pub mod rclone;
 pub mod search;
 pub mod ssh;
+#[cfg(unix)]
+pub(crate) mod ssh_pty;
 pub mod terminal;
 
 use anyhow::Result;

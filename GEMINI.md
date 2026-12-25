@@ -15,7 +15,7 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 - `src/core/paths.rs`: XDG キャッシュ/状態ディレクトリの解決（`cache.db`、OneDrive トークン）。
 - `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（`od://` 仮想ルート、OneDrive for Business、`od://sites/<slug>/<library>` の複数 SharePoint サイト、`od://shared` 共有アイテム、ページング、drive 単位 scope、drive 間 copy / copy+delete move、OAuth2 デバイスフロー、トークン保存/読み込み）。
 - `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。
-- `src/core/ssh.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と再帰コピー/削除、SSHオプション解決・リモートコマンド組み立て・監視ヘルパー生成。
+- `src/core/ssh.rs` / `src/core/ssh_pty.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と再帰コピー/削除、SSHオプション解決・認証 PTY・リモートコマンド組み立て・監視ヘルパー生成。
 - `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
 - `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、一括/個別コマンド生成）。
@@ -128,10 +128,11 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 ## SSH リモートファイラーモード
 
 - tmado はローカルで動作し、OpenSSH の `ssh` バイナリと SFTP サブシステム経由でリモートを操作する。リモートに tmado は不要。
-- 起動: `tmado ssh://[user@]host[:port]/path` または `tmado --ssh [user@]host[:port] [--path PATH]`。`App::new_with_options` に `SshCliOptions` を渡し、`run_tui` は接続検証を alternate screen 前に済ませる。
+- 起動: `tmado ssh://[user@]host[:port]/path` または `tmado --ssh [user@]host[:port] [--path PATH]`。`run_tui` は接続検証を行い、必要な認証中だけ alternate screen の入力画面を開いて復元する。
 - ファイル操作 (`SshBackend`): `ssh -T ... -s <dest> sftp` 上の最小 SFTP v3 クライアント。`SftpPool` は `pool_size`（既定2）の永続セッションを持ち、冪等操作は transport error 時に1回再接続、write/delete は自動再試行しない。attrs から `FileMetadata` を生成し、symlink のみ `stat` を追加。`preview_policy=Remote`, `supports_local_watch=false`, `scope_id=ssh://user@host:port`。
+- SSH 認証: SFTP の stdin/stdout は pipe、OpenSSH の制御端末は別 PTY。共有 `SshAuthBroker` が起動時・Go to Path・プール追加・再接続時の認証を直列化し、画面終了の確認後に次の接続を進める。PTY 出力は VT100 として表示し、入力はログや履歴に残さない。Esc / Ctrl+C / Ctrl+] / 閉じるボタンでキャンセルし、PageUp / PageDown でスクロールする。補助 SSH 名前解決・監視・非対話一括 Action は制御端末と askpass を切り離して実行する。
 - SSHオプション: `--ssh-option KEY=VALUE`（`-o`）、`--ssh-arg ARG`（`-`始まりの1トークン）、`--ssh-config`/`--ssh-identity`/`--ssh-jump`（`-F`/`-i`/`-J`）。優先順位は CLI → `[storage.ssh].options` → 既定値（OpenSSHの先勝ちを利用）。`connect_timeout_ms` は秒単位に切り上げ、0 は1秒、2147483647000ms 超はエラー。全サブプロセスで同じ解決済み引数を使う。ControlMasterは必須・自動管理せず、ユーザー設定を尊重。
-- パス: SSHモードでは相対/`~`/絶対をリモート基準で解決し `std::fs` を使わない。`Go to Path` は同一接続先のリモートパスのみ許可（別ホスト/別スキームはエラー）。ローカルモードから `ssh://` への切替は可。Go to Path は候補一覧・カーソル編集・ブラケットペースト・Local/現バックエンド（SSH等）の非同期補完・`ssh://` Host 補完・ファイルパス指定時の親ディレクトリ選択に対応する（`docs/path-jump-design.md`）。
+- パス: SSHモードでは相対/`~`/絶対をリモート基準で解決し `std::fs` を使わない。`Go to Path` は同一接続先のリモートパスのみ許可（別ホスト/別スキームはエラー）。ローカルモードから `ssh://` への切替は可。Go to Path は候補一覧・カーソル編集・ブラケットペースト・Local/現バックエンド（SSH等）の非同期補完・`ssh://` Host 補完・ファイルパス指定時の親ディレクトリ選択に対応する。Host 候補は `ssh://host`（リモート初期ディレクトリ）で、明示された `ssh://host/` はルートを表す（`docs/path-jump-design.md`）。
 - Preview: `[preview.remote]` を使用。画像は `[storage.ssh].max_preview_download_bytes` 超過時にダウンロードせずエラー表示。画像キャッシュキーと重複ハッシュキャッシュは `scope_id` で分離。
 - 編集/端末/アクション/BulkAction: SSHモードではローカル `sh` を直接使わず、`ssh -tt` または `ssh -T` で `cd -- '<remote_cwd>' && <cmd>` をリモート実行する。ローカルPTYのcwdにはリモートパスを設定しない。パス・引数は `shell_quote` でエスケープ。BulkActionはキャンセル時にローカル `ssh` 子プロセスを kill する。トップレベル `editor_command` は使わず `[storage.ssh].editor_command` またはリモート `$EDITOR` を使う。
 - 監視: ローカル `notify` は `supports_local_watch` が true のバックエンドのみ。SSHでは任意で `SshWatcher` が現在ディレクトリのみ監視する（`watch_mode=off|auto|inotify|python|poll`, 既定 off）。固定スクリプトを `ssh -T ... -- sh -s` の stdin で実行し、イベントをデバウンスして既存 `BackendEvent::FileChanged` に流す。予期しない停止は世代を照合して一度だけ警告し、自動再接続しない。
