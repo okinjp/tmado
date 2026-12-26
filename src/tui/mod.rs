@@ -8368,4 +8368,62 @@ auto_load = "none"
         assert_eq!(app.search_results, vec![dir.path().join("needle")]);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn single_tab_release_ignores_stale_tab_bar_click_in_conflict_modal() -> Result<()> {
+        use crate::core::transfer::{TransferConflict, TransferConflictPrompt};
+        use crate::core::{BackendKind, BackendOperationKind, FileOperationArgs};
+        use crate::tui::tasks::TaskKind;
+        if app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
+        let mut app = App::new(".".into(), ":memory:".into(), None, false).await?;
+        app.new_tab().await?;
+        app.active_tab = 1;
+        app.tab_bar_hits = vec![(Rect::new(0, 0, 10, 1), 0)];
+        let kind = TaskKind::FileOperation {
+            operation: BackendOperationKind::Copy,
+            sources: vec!["/src/a".into()],
+            destination: Some("/dst".into()),
+            args: FileOperationArgs::default(),
+            privileged: false,
+            pty_path: None,
+        };
+        let (task, _) = app.task_manager.add_task(kind, "copy".into(), ".".into());
+        app.task_manager.mark_running(task);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.receive_transfer_conflicts(
+            task,
+            TransferConflictPrompt {
+                conflicts: vec![TransferConflict {
+                    source: "/src/a".into(),
+                    destination: "/dst/a".into(),
+                    destination_kind: BackendKind::Local,
+                    can_overwrite: false,
+                    source_is_directory: false,
+                    destination_is_symlink: true,
+                    destination_is_directory: false,
+                }],
+                previous: None,
+                message: None,
+            },
+            tx,
+        );
+        app.open_task_at(0).await;
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        handle_transfer_conflict_event(
+            &mut app,
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        )
+        .await?;
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        assert!(app.transfer_conflicts.contains_key(&task));
+        Ok(())
+    }
 }

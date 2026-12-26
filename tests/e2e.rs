@@ -573,3 +573,20 @@ fn e2e_isolated_cache_and_config_paths() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn e2e_single_tab_rejects_tab_uri_navigation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd)?;
+    fs::write(cwd.join("a.txt"), "hello")?;
+    let mut session = TuiSession::spawn(root, &cwd, None)?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("a.txt"))?;
+    session.send(b"g")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("Navigate to Path"))?;
+    session.send(b"\x15tab://1/\r")?;
+    session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("tab:// navigation is disabled")
+    })?;
+    Ok(())
+}

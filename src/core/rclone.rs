@@ -1500,4 +1500,36 @@ else:
         assert_eq!(std::fs::read(root.join("out/file.txt"))?, b"second-longer");
         Ok(())
     }
+
+    #[cfg(unix)]
+    fn write_hanging_rcat_script(dir: &std::path::Path, marker: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-rclone-hang-rcat");
+        let body = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *rcat*) echo $$ > '{}'; exec sleep 30 ;;\n  *lsjson*) exit 1 ;;\n  *) exit 0 ;;\nesac\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rclone_transfer_writer_abort_kills_rcat_child() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pid");
+        let script = write_hanging_rcat_script(dir.path(), &marker);
+        let backend = RcloneBackend::with_binary("remote".into(), script);
+        let mut session = backend.begin_transfer_session().expect("rclone session");
+        let cancel = CancellationToken::new();
+        let target = PathBuf::from("/out.txt");
+        let mut writer = session.begin_write(&target, 3, &cancel).await?;
+        let pid = wait_for_pid_file(&marker).await;
+        writer.write_chunk(b"abc").await?;
+        writer.abort().await;
+        assert_process_exited(pid).await;
+        session.close().await;
+        Ok(())
+    }
 }

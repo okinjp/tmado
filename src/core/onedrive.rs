@@ -4283,6 +4283,7 @@ mod tests {
             .await
             .expect_err("transient failure");
         assert!(first.to_string().contains("429"));
+        assert!(is_suppressed_token_error(&first));
         drop(backend);
         // A new backend instance (as created by completion/navigation) must
         // share the same suppression state.
@@ -4458,6 +4459,527 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(backend.get_valid_token().await?, "background-access");
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_commit_failure_deletes_upload_session() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_new_file_parent(&server).await;
+        let upload_url = format!("{}/upload-commit-fail", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/parent-id:/file.bin:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-commit-fail"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload-commit-fail"))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error":{"code":"nameAlreadyExists","message":"Another file exists"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/upload-commit-fail"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/onedrive/dir/file.bin");
+        let mut writer = session.begin_write(&path, 3, &cancel).await?;
+        writer.write_chunk(b"abc").await?;
+        let error = writer.finish().await.expect_err("commit conflict");
+        assert!(format!("{:#}", error).contains("409"));
+        writer.abort().await;
+        server.verify().await;
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overwrite_is_disabled_without_etag() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-1","name":"file.txt","size":3,"file":{"hashes":{}},
+                "lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let path = PathBuf::from("/onedrive/dir/file.txt");
+        assert!(backend.prepare_transfer_overwrite(&path).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_byte_overwrite_uses_if_match() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dir/empty.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-empty","name":"empty.txt","size":3,"eTag":"\"etag-empty\"",
+                "file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/drives/drive-me/items/item-empty/content"))
+            .and(header("if-match", "\"etag-empty\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-empty","name":"empty.txt","size":0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let path = PathBuf::from("/onedrive/dir/empty.txt");
+        let target = backend
+            .prepare_transfer_overwrite(&path)
+            .await?
+            .expect("overwrite target");
+        let mut writer = target.begin_sized(0).await?;
+        writer.finish().await?;
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_overwrite_commits_with_metadata_put_and_if_match() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"personal","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-1","name":"file.txt","size":3,"eTag":"\"etag-1\"",
+                "file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let upload_url = format!("{}/upload-personal-overwrite", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/item-1/createUploadSession"))
+            .and(header("if-match", "\"etag-1\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-personal-overwrite"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/me/drive/root:/dir/file.txt"))
+            .and(header("if-match", "\"etag-1\""))
+            .and(body_string_contains("@microsoft.graph.sourceUrl"))
+            .and(body_string_contains(
+                "\"@microsoft.graph.conflictBehavior\":\"replace\"",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-1","name":"file.txt","size":4
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let path = PathBuf::from("/onedrive/dir/file.txt");
+        let target = backend
+            .prepare_transfer_overwrite(&path)
+            .await?
+            .expect("overwrite target");
+        let mut writer = target.begin_sized(4).await?;
+        writer.write_chunk(b"new!").await?;
+        writer.finish().await?;
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sharepoint_library_upload_uses_drive_id_and_commits() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/sites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"site-a","displayName":"Marketing","webUrl":"https://contoso.sharepoint.com/sites/marketing"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sites/site-a/drives"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"drive-docs","name":"Documents","driveType":"documentLibrary"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drives/drive-docs/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"root-id","name":"root","folder":{},
+                "lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let upload_url = format!("{}/upload-sharepoint", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-docs/items/root-id:/file.bin:/createUploadSession",
+            ))
+            .and(body_string_contains("conflictBehavior"))
+            .and(body_string_contains("\"deferCommit\":true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-sharepoint"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload-sharepoint"))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id":"uploaded","name":"file.bin","size":3
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/sites/marketing/documents/file.bin");
+        let mut writer = session.begin_write(&path, 3, &cancel).await?;
+        writer.write_chunk(b"abc").await?;
+        writer.finish().await?;
+        server.verify().await;
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coordinator_upload_to_onedrive() -> Result<()> {
+        use crate::core::local::LocalBackend;
+        use crate::core::transfer::transfer;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir()?;
+        let server = MockServer::start().await;
+        let backend = Arc::new(test_backend(&server.uri()));
+        let source = dir.path().join("file.txt");
+        std::fs::write(&source, b"first")?;
+        let upload_url = format!("{}/upload-coordinator", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/out"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"out-id","name":"out","folder":{},
+                "lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/out:/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/out-id:/file.txt:/createUploadSession",
+            ))
+            .and(body_string_contains("conflictBehavior"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-coordinator"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload-coordinator"))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id":"uploaded","name":"file.txt","size":5
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        transfer(
+            Arc::new(LocalBackend),
+            backend as Arc<dyn StorageBackend>,
+            vec![source],
+            PathBuf::from("/onedrive/out"),
+            false,
+            OperationContext::new(CancellationToken::new()),
+        )
+        .await?;
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coordinator_overwrite_to_onedrive() -> Result<()> {
+        use crate::core::local::LocalBackend;
+        use crate::core::transfer::{transfer_with_resolver, ConflictDecision, ConflictResolver};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir()?;
+        let server = MockServer::start().await;
+        let backend = Arc::new(test_backend(&server.uri()));
+        let source = dir.path().join("file.txt");
+        std::fs::write(&source, b"second!!!")?;
+        let overwrite_url = format!("{}/upload-coordinator-overwrite", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/out"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"out-id","name":"out","folder":{},
+                "lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/out:/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id":"item-1","name":"file.txt","size":5,"eTag":"\"etag-1\"",
+                     "file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/out/file.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-1","name":"file.txt","size":5,"eTag":"\"etag-1\"",
+                "file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/item-1/createUploadSession"))
+            .and(header("if-match", "\"etag-1\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": overwrite_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-coordinator-overwrite"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload-coordinator-overwrite"))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-1","name":"file.txt","size":9
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resolver: ConflictResolver = Arc::new(|prompt| {
+            Box::pin(async move {
+                assert_eq!(prompt.conflicts.len(), 1);
+                assert!(prompt.conflicts[0].can_overwrite);
+                Ok(vec![ConflictDecision::Overwrite])
+            })
+        });
+        transfer_with_resolver(
+            Arc::new(LocalBackend),
+            backend as Arc<dyn StorageBackend>,
+            vec![source],
+            PathBuf::from("/onedrive/out"),
+            false,
+            OperationContext::new(CancellationToken::new()),
+            Some(resolver),
+        )
+        .await?;
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_backoff_expires_and_retries() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = expired_token(Some("refresh-1"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(500)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token":"retry-access",
+                        "refresh_token":"refresh-2",
+                        "expires_in":3600
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend =
+            OneDriveBackend::new(old, auth, Some(token_path)).with_refresh_backoff_secs(1);
+        let first = backend.get_valid_token().await.expect_err("first failure");
+        assert!(first.to_string().contains("500"));
+        let suppressed = backend
+            .get_valid_token()
+            .await
+            .expect_err("suppressed before backoff");
+        assert!(suppressed.to_string().contains("500"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(backend.get_valid_token().await?, "retry-access");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_token_change_during_refresh_is_not_overwritten() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = expired_token(Some("refresh-1"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(serde_json::json!({
+                        "access_token":"stale-refresh-access",
+                        "refresh_token":"stale-refresh",
+                        "expires_in":3600
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old, auth, Some(token_path.clone()));
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(10), backend.get_valid_token()).await;
+        assert!(timed_out.is_err());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let external = TokenData {
+            access_token: "external-access".to_string(),
+            refresh_token: Some("external-refresh".to_string()),
+            expiry: Some(Utc::now() + chrono::Duration::hours(1)),
+        };
+        save_token(&token_path, &external)?;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(backend.get_valid_token().await?, "external-access");
+        assert_eq!(load_token(&token_path)?.access_token, "external-access");
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expiry_none_does_not_refresh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = TokenData {
+            access_token: "no-expiry-access".to_string(),
+            refresh_token: Some("refresh-1".to_string()),
+            expiry: None,
+        };
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old, auth, Some(token_path));
+        assert_eq!(backend.get_valid_token().await?, "no-expiry-access");
         server.verify().await;
         Ok(())
     }
