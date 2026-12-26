@@ -13,23 +13,23 @@ tmado は Rust で実装されたターミナル向けファイルマネージ�
 - **重複ファイル検出**: ファイルサイズによるグルーピングと BLAKE3 ハッシュによる検索。SQLite キャッシュで再検索を高速化します。
 - **キーワード検索**: 現在のディレクトリ以下のファイル内容を検索します。
 - **並列タスク**: 検索・重複検出・ファイル操作・アクション・ターミナルをバックグラウンドで管理し、進捗表示・キャンセル・履歴に対応します。
-- **ワークスペースタブ**: 閲覧位置や選択をタブごとに保持し、別タブのディレクトリへコピー・移動できます。
+- **ワークスペース / バックエンド間転送**: Local / SSH / OneDrive / rclone 間で URI 宛ての Copy / Move と衝突解決を利用できます（v0.1.4 では単一ワークスペース固定）。
 - **ファイル情報表示**: サイズ、パーミッション、owner/group、時刻、symlink target などを表示します。
 - **設定可能なアクション**: バックエンド API を使う操作（Copy / Move / Delete / Chmod / Chown など）と、任意のシェルコマンドを実行する Shell Action を追加できます。
 - **マウス操作**: クリック選択、フォーカス切替、ダブルクリックで開く、右クリックメニュー、ホイールスクロールに対応します。
 - **OneDrive 認証**: CLI からデバイスフロー認証を実行できます。
 
-## タブとタブ間転送
+## ワークスペースとバックエンド間転送
 
-- `Alt+n` で現在位置のタブを複製、`Alt+Left` / `Alt+Right` で切替、`Alt+w` で閉じます。最後のタブは閉じられません。Terminal/Edit の操作中はデタッチしてから切り替えてください。
-- Files で項目を選択またはマークし、既存の Copy / Move Action の宛先欄で `tab://` の候補を選べます。転送はタスクとして実行され、タブを閉じても継続します。
-- 宛先欄と Go to Path は `tab://` の候補を `ID[表示名]` で表示します。SSH / OneDrive / rclone のリモート補完は最大3秒でタイムアウトします。補完時の SSH 認証は非対話で、OneDrive の期限切れトークンは更新しません。
-- 転送先は現在 Local または SSH のみです。OneDrive / rclone は転送元として使用できますが、安全な排他作成に未対応のため転送先には選べません。同じバックエンドへの通常の Action 操作にはこの制限はありません。
-- 宛先に `tab://` / `ssh://` / `od://` / `rc://` の URI を使うと共通コーディネーターの安全な転送経路になります。既存ディレクトリか、単一項目の場合は存在しない新しい名前を宛先に指定でき、sudo は拒否されます。URI 宛てでは Action の `overwrite = true` による自動上書きは行いません。通常パス宛ての Copy / Move は従来どおりバックエンドのネイティブ操作（上書き・sudo を含む）を使います。
+- v0.1.4 ではワークスペースは単一固定です。タブバー、`Alt+n` / `Alt+w` / `Alt+Left` / `Alt+Right`、タブクリック、`tab://` の補完・解決は無効です。複数タブは v0.2.0 で有効化予定です。
+- Files で項目を選択またはマークし、既存の Copy / Move Action の宛先欄に `ssh://` / `od://` / `rc://` URI を指定すると共通コーディネーターの安全な転送経路になります。既存ディレクトリか、単一項目の場合は存在しない新しい名前を宛先に指定でき、sudo は拒否されます。URI 宛てでは Action の `overwrite = true` による自動上書きは行いません。通常パス宛ての Copy / Move は従来どおりバックエンドのネイティブ操作（上書き・sudo を含む）を使います。
+- 転送先は Local / SSH / rclone / OneDrive（SharePoint のライブラリを含む）に対応します。rclone は宛先ディレクトリ内に一時ファイル `.tmado-part-<pid>-<seq>.tmp` を `rclone rcat` で書き、完了時に `rclone moveto` で最終名へ移動します。中止時は子プロセスを終了し一時ファイルの削除を best-effort で試みます。rclone には原子的な no-clobber 保証がなく、競合時に既存ファイルを置換する可能性があるため、同時変更のない宛先で使用してください。
+- OneDrive / SharePoint への新規ファイルは upload session の `conflictBehavior=fail`、上書きは既存アイテムの eTag を使った `If-Match` で開始します。転送は `deferCommit` で保留し、全チャンクと転送元の最終確認が成功した後に明示的にコミットします（Business / SharePoint は upload URL への零長 POST、OneDrive Personal は `@microsoft.graph.sourceUrl` 付き metadata PUT）。中止時は upload session を `DELETE` で破棄します（best-effort）。空ファイルは完了時に `conflictBehavior=fail` で作成し、既存空ファイルの上書きは `If-Match` 付き PUT を使います。Graph の仕様上、session 作成後の同時変更や最終コミット応答の喪失に対する完全な原子性・no-clobber は保証されません。
+- 宛先欄と Go to Path のリモート補完は `ssh://` / `od://` / `rc://` に対応し、最大3秒でタイムアウトします。補完時の SSH 認証は非対話で、OneDrive の期限切れトークンは更新しません。
 - 衝突する既存項目は転送衝突画面で項目ごと（またはマーク / 一括）に 上書き / 別名保存 / スキップ を選びます。上書きは安全に識別・検証できる通常ファイル同士に限り、既存 symlink や型の異なる置換は上書きできません。別名は宛先バックエンドのファイル名規則で検証され、存在や別項目との衝突が判明した場合は選択を保持したまま再入力へ戻ります。移動でスキップした項目は元に残り、Tasks の完了表示と Task Details に skipped として表示されます。
-- 衝突待ちのタスクは Tasks に `[CONFLICT]` と表示され、Tasks の Enter / ダブルクリック、ステータスバーの通知・競合表示クリックから衝突画面を開き直せます。Ctrl+C で待機中のタスクをキャンセルでき、タブを切り替えても決定中の選択は保持されます。
-- 転送元のシンボリックリンクは拒否し、宛先の symlink も上書き・削除しません。失敗・キャンセル時は、排他作成中の不完全なファイルを削除できた場合は削除し、それ以前に完了した項目やディレクトリは残ります。上書き中の不完全ファイルは残ります。移動元は全コピー完了後に削除しますが、削除中の失敗やキャンセルでは一部が残ることがあります。転送中の同時変更は避けてください（特に SSH の SFTP v3 は親ディレクトリや最終要素の置換を原子的に防げません）。
-- Tasks から検索結果や Terminal を開くと、元のバックエンドのタブに移動します。タブを閉じた場合も、タスク履歴が残っている間は復元できます。異なるバックエンドで同じパスを同時に Terminal/Edit することはできません。
+- 衝突待ちのタスクは Tasks に `[CONFLICT]` と表示され、Tasks の Enter / ダブルクリック、ステータスバーの通知・競合表示クリックから衝突画面を開き直せます。Ctrl+C で待機中のタスクをキャンセルでき、モーダルを閉じて開き直しても決定中の選択は保持されます。
+- 転送元のシンボリックリンクは拒否し、Local / SSH の宛先 symlink も上書き・削除しません。OneDrive / rclone の宛先上書き・中止時は上記の制限に従います。失敗・キャンセル時は、排他作成中の不完全なファイルを削除できた場合は削除し、それ以前に完了した項目やディレクトリは残ります。上書き中の不完全ファイルは残ります。移動元は全コピー完了後に削除しますが、削除中の失敗やキャンセルでは一部が残ることがあります。転送中の同時変更は避けてください（特に SSH の SFTP v3 は親ディレクトリや最終要素の置換を原子的に防げません）。
+- Tasks から検索結果や Terminal を開くと、元のバックエンドと場所を現在のワークスペースに復元します。異なるバックエンドで同じパスを同時に Terminal/Edit することはできません。
 
 ## スクリーンショット
 
@@ -82,8 +82,8 @@ cargo install tmado
 - `SHA256SUMS` で検証できます
 
 ```bash
-# 例: v0.1.3 の amd64 バイナリを取得する場合
-VERSION=0.1.3
+# 例: v0.1.4 の amd64 バイナリを取得する場合
+VERSION=0.1.4
 ARCH=amd64  # arm64 も選択可能
 
 curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
@@ -248,9 +248,8 @@ rclone / OneDrive / SharePoint では以下は利用できません。
 - Chmod / Chown
 - POSIX メタデータ（mode / owner / group など）の表示
 - 空の新規ファイル作成の組み込み操作
-- バックエンド間コピー
 
-Copy / Move / Rename / Mkdir / Delete は利用できます。
+Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド間の Copy / Move は URI 宛て Action で利用できます（上記の転送先制限を参照）。
 
 ### キー操作
 
@@ -649,10 +648,10 @@ backends = ["local", "ssh", "rclone", "onedrive"]
 
 - `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"` はバックエンド API を使い、進捗・キャンセル・失敗詳細を管理します。`backends` で対象バックエンドを限定できますが、バックエンドが未対応の操作を有効にすることはできません
 - クラウドバックエンド（rclone / OneDrive / SharePoint）での非対応操作と、カスタム Action 作成時の制約は「クラウドバックエンド共通の制限」を参照してください。実装上の細かい差分は開発者向けドキュメント [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) に記載しています
-- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、Local/SSH の通常実行ではネイティブ操作、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存せず、通常の端末プロンプトを使います。通常パスの Backend Operation と `--ssh` のリモート sudo は従来の PTY 経路を維持しますが、URI（`tab://` 等）宛て転送には sudo を適用できません
+- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、Local/SSH の通常実行ではネイティブ操作、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存せず、通常の端末プロンプトを使います。通常パスの Backend Operation と `--ssh` のリモート sudo は従来の PTY 経路を維持しますが、URI（`ssh://` / `od://` / `rc://`。v0.1.4 では `tab://` は無効）宛て転送には sudo を適用できません
 - `[[actions]]` は Action 一覧を置き換えます。既定 Action を残して追加する場合は `[[extra_actions]]` を使ってください
 - Shell Action の `command` では `{0}` / `{}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます。値は自動的に POSIX シェルクォートされるため、テンプレート側で `"{0}"` や `'{0}'` のように引用符で囲まないでください（引用符内・コマンド置換内のプレースホルダは検証エラーになります）
-- `{source.uri}` / `{source.path}` と `{destination.uri}` / `{destination.path}` も使用できます。destination は他タブがちょうど一つのときその現在ディレクトリです。`.path` は実行元と同じバックエンドインスタンスでのみ使用でき、`.uri` を指定しても任意の Shell Action が別バックエンドへ自動的にアクセスできるわけではありません。
+- `{source.uri}` / `{source.path}` と `{destination.uri}` / `{destination.path}` も使用できます。destination は他タブがちょうど一つのときその現在ディレクトリです（v0.1.4 の単一ワークスペースでは使用できません）。`.path` は実行元と同じバックエンドインスタンスでのみ使用でき、`.uri` を指定しても任意の Shell Action が別バックエンドへ自動的にアクセスできるわけではありません。
 - `bulk = true` は複数パスを1コマンドへ渡すモードで、`{0}` / `{}` は単独の引数としてのみ使用できます（`{0}.ext` は不可）。1ファイルごとにコマンドを繰り返す場合は `bulk = false` にし、`{0}.webp` のような単語連結を利用できます
 - `interactive = true` の複数コマンドは1つの PTY で順次実行し、途中失敗で停止します。通常の複数選択アクションは非対話で stdout/stderr を捕捉します
 
@@ -675,7 +674,7 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 - **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
 - **SSH 接続できない**: `ssh <host>` で接続と認証方法を確認し、明示した `BatchMode=yes` や SSH の設定を見直してください
 - **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
-- **OneDrive / SharePoint / rclone の新規ファイル作成**: 組み込み操作とバックエンド間コピーは未対応です。Web UI や rclone 等の外部ツールを使用してください
+- **OneDrive / SharePoint / rclone の新規ファイル作成**: 空の新規ファイルを作る専用の組み込み操作はありません。ファイルのコピー・移動は Copy / Move Action の宛先に `od://` / `rc://` URI を指定してください。空ファイルを作る場合は Web UI や rclone 等の外部ツールを使用してください
 - **Local / SSH の新規ファイル作成**: `.` の編集から既定シェルを開いて `touch` 等を実行するか、`[[extra_actions]]` に `command = "touch -- {1:file name}"` のような Shell Action を追加してください（サンプル設定にコメント付きで記載）。プレースホルダは自動でシェルクォートされるためテンプレート側で引用符を付けず、上書き保護が必要なら `set -C` や `: >` の挙動を考慮してください
 - **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
 - **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）

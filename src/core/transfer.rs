@@ -711,7 +711,7 @@ async fn transfer_impl(
             } else {
                 let mut writer = if let Some(target) = item.overwrite.take() {
                     tokio::select! {
-                        result = target.begin() => result?,
+                        result = target.begin_sized(item.size) => result?,
                         _ = ctx.cancel.cancelled() => anyhow::bail!("Operation cancelled"),
                     }
                 } else {

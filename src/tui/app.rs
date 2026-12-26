@@ -57,6 +57,11 @@ use crate::tui::tasks::{
 };
 use crate::tui::ui::{rect_contains, truncate_end_width, KeySpec, UiLayout};
 
+/// v0.1.4 ships with a single fixed workspace tab. The workspace-tab
+/// implementation remains compiled so v0.2.0 can enable it without a merge of
+/// unrelated UI rewrites.
+pub const WORKSPACE_TABS_ENABLED: bool = false;
+
 #[derive(Clone, Debug)]
 pub enum ExternalPreviewPaneState {
     Placeholder,
@@ -1297,6 +1302,10 @@ impl App {
             anyhow::bail!("Path is empty");
         }
         if path_str.starts_with("tab://") {
+            anyhow::ensure!(
+                WORKSPACE_TABS_ENABLED,
+                "tab:// navigation is disabled in this release"
+            );
             let (id, suffix) = parse_tab_path(path_str).map_err(anyhow::Error::msg)?;
             let index = self
                 .tabs
@@ -6909,12 +6918,71 @@ impl App {
             );
             return Ok(());
         };
-        let origin_tab = task.origin_tab;
         if self.backend_instance_id == origin.backend_instance_id
             && self.current_dir == origin.current_dir
         {
             return Ok(());
         }
+        if !WORKSPACE_TABS_ENABLED {
+            // Single-tab release: restore the task origin in place instead of
+            // creating or switching to a hidden second tab.
+            let id = self.tabs[self.active_tab].id;
+            let sort_by = self.sort_by;
+            let sort_direction = self.sort_direction;
+            self.tabs[self.active_tab] = WorkspaceTab {
+                id,
+                backend_instance_id: origin.backend_instance_id,
+                backend: Arc::clone(&origin.backend),
+                current_dir: origin.current_dir.clone(),
+                start_dir: origin.start_dir.clone(),
+                ssh_connection: origin.ssh_connection.clone(),
+                ssh_home: origin.ssh_home.clone(),
+                backend_label: origin.backend_label.clone(),
+                entries: Vec::new(),
+                directory_entries: Vec::new(),
+                directory_entries_dir: None,
+                name_filter: String::new(),
+                table_state: TableState::default(),
+                selected_paths: HashSet::new(),
+                marked_paths: HashSet::new(),
+                sort_by,
+                sort_direction,
+                dirty: true,
+            };
+            self.active_transfer_conflicts = None;
+            self.reopen_transfer_conflicts = None;
+            self.cancel_activity();
+            self.backend = origin.backend;
+            self.backend_instance_id = origin.backend_instance_id;
+            self.current_dir = origin.current_dir;
+            self.start_dir = origin.start_dir;
+            self.ssh_connection = origin.ssh_connection;
+            self.ssh_home = origin.ssh_home;
+            self.terminal_info.backend = origin.backend_label;
+            self.entries.clear();
+            self.directory_entries.clear();
+            self.directory_entries_dir = None;
+            self.name_filter.clear();
+            self.table_state = TableState::default();
+            self.selected_paths.clear();
+            self.marked_paths.clear();
+            self.explorer_revision = self.explorer_revision.wrapping_add(1);
+            self.view_mode = ViewMode::Explorer;
+            self.focus = Focus::Explorer;
+            self.view_history.clear();
+            self.slideshow_active = false;
+            self.update_preview().await?;
+            if self.event_tx.is_some() {
+                self.begin_directory_load_background(
+                    self.current_dir.clone(),
+                    DirectoryLoadMode::Refresh,
+                    self.current_preview_path(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        let origin_tab = task.origin_tab;
         let matches = |index: usize, tab: &WorkspaceTab| {
             if index == self.active_tab {
                 self.backend_instance_id == origin.backend_instance_id
@@ -7553,7 +7621,7 @@ impl App {
         if input.is_empty() {
             if self.input_mode == InputMode::Path {
                 self.path_suggestions = recent_path_suggestions(&self.recent_paths);
-            } else if self.action_destination_focused() {
+            } else if self.action_destination_focused() && WORKSPACE_TABS_ENABLED {
                 self.path_suggestions = self
                     .tabs
                     .iter()
@@ -7566,7 +7634,10 @@ impl App {
             return;
         }
 
-        if input.starts_with("tab://") && !input["tab://".len()..].contains('/') {
+        if input.starts_with("tab://") {
+            if !WORKSPACE_TABS_ENABLED || input["tab://".len()..].contains('/') {
+                return;
+            }
             self.path_suggestions = self
                 .tabs
                 .iter()
@@ -7627,6 +7698,9 @@ impl App {
         let mut ssh_uri = false;
         let mut read_only_onedrive = false;
         let query = if input.starts_with("tab://") {
+            if !WORKSPACE_TABS_ENABLED {
+                return;
+            }
             let Ok((id, suffix)) = parse_tab_path(&input) else {
                 return;
             };
@@ -8168,6 +8242,10 @@ impl App {
     fn resolve_action_path(&self, raw: &str) -> Result<PathBuf> {
         let raw = raw.trim();
         if raw.starts_with("tab://") {
+            anyhow::ensure!(
+                WORKSPACE_TABS_ENABLED,
+                "tab:// navigation is disabled in this release"
+            );
             return Ok(self.resolve_tab_destination(raw)?.2);
         }
         if raw.starts_with("ssh://") {
@@ -8220,6 +8298,10 @@ impl App {
         &self,
         raw: &str,
     ) -> Result<(u64, Arc<dyn StorageBackend>, PathBuf, bool)> {
+        anyhow::ensure!(
+            WORKSPACE_TABS_ENABLED,
+            "tab:// destinations are disabled in this release"
+        );
         let (id, suffix) = parse_tab_path(raw).map_err(anyhow::Error::msg)?;
         let (index, tab) = self
             .tabs
@@ -8411,6 +8493,10 @@ impl App {
     ) -> Result<()> {
         let raw = args.first().map(|s| s.trim()).unwrap_or("");
         let target = if raw.starts_with("tab://") {
+            anyhow::ensure!(
+                WORKSPACE_TABS_ENABLED,
+                "tab:// destinations are disabled in this release"
+            );
             let (id, backend, path, _) = self.resolve_tab_destination(raw)?;
             Some((Some(id), backend, path))
         } else if raw.starts_with("ssh://") {

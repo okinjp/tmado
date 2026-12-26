@@ -1,8 +1,8 @@
 use super::{
     BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions, OperationContext,
-    StorageBackend,
+    StorageBackend, TransferOverwriteTarget, TransferSession, TransferWriteSession,
 };
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oauth2::basic::BasicClient;
@@ -82,6 +82,320 @@ where
         _ = ctx.cancel.cancelled() => anyhow::bail!("Operation cancelled"),
         result = future => result,
     }
+}
+
+const ONEDRIVE_UPLOAD_CHUNK_SIZE: usize = 4 * 320 * 1024;
+
+#[derive(Deserialize)]
+struct UploadSessionResponse {
+    #[serde(rename = "uploadUrl")]
+    upload_url: String,
+}
+
+#[derive(Clone, Debug)]
+struct OneDriveItemRef {
+    drive_id: String,
+    item_id: String,
+    e_tag: Option<String>,
+    is_dir: bool,
+    drive_type: String,
+    metadata_url: String,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+struct OneDriveUploadTarget {
+    drive_type: String,
+    metadata_url: String,
+    name: String,
+    conflict_behavior: &'static str,
+    e_tag: Option<String>,
+}
+
+struct OneDriveUploadParent {
+    drive_id: String,
+    parent_id: String,
+    drive_type: String,
+    metadata_url: String,
+    name: String,
+}
+
+struct OneDriveTransferWriter {
+    backend: OneDriveBackend,
+    total_size: u64,
+    offset: u64,
+    buffer: Vec<u8>,
+    upload_url: Option<String>,
+    upload_target: Option<OneDriveUploadTarget>,
+    empty_new: Option<(String, String, String)>,
+    empty_overwrite: Option<OneDriveItemRef>,
+    committed: bool,
+}
+
+impl OneDriveTransferWriter {
+    async fn upload_buffer(&mut self, length: usize) -> Result<()> {
+        let Some(upload_url) = self.upload_url.clone() else {
+            bail!("OneDrive upload session is closed");
+        };
+        let start = self.offset;
+        let end = start
+            .checked_add(length as u64)
+            .and_then(|value| value.checked_sub(1))
+            .ok_or_else(|| anyhow!("OneDrive upload range overflow"))?;
+        if start.saturating_add(length as u64) > self.total_size {
+            bail!("OneDrive upload exceeds declared file size");
+        }
+        let body: Vec<u8> = self.buffer.drain(..length).collect();
+        let response = self
+            .backend
+            .client
+            .put(&upload_url)
+            .header(
+                "Content-Range",
+                format!("bytes {}-{}/{}", start, end, self.total_size),
+            )
+            .body(body)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            bail!("OneDrive upload failed: {} - {}", status, text);
+        }
+        let status = response.status();
+        self.offset = self.offset.saturating_add(length as u64);
+        // If the service ignored deferCommit and completed the upload on the
+        // final range, do not send a redundant commit request.
+        if self.offset >= self.total_size
+            && matches!(
+                status,
+                reqwest::StatusCode::OK | reqwest::StatusCode::CREATED
+            )
+        {
+            self.upload_url = None;
+            self.committed = true;
+        }
+        Ok(())
+    }
+
+    /// Commit a deferred upload session only after every chunk and the
+    /// coordinator's final source check have succeeded. Business/SharePoint
+    /// drives use the documented zero-length POST; OneDrive Personal uses the
+    /// metadata PUT with `@microsoft.graph.sourceUrl`.
+    async fn commit_upload_session(&mut self) -> Result<()> {
+        let Some(upload_url) = self.upload_url.clone() else {
+            bail!("OneDrive upload session is closed");
+        };
+        let target = self
+            .upload_target
+            .clone()
+            .ok_or_else(|| anyhow!("OneDrive upload target is missing"))?;
+        let response = if target.drive_type.eq_ignore_ascii_case("personal") {
+            let token = self.backend.get_valid_token().await?;
+            let mut request = self
+                .backend
+                .client
+                .put(&target.metadata_url)
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "name": target.name,
+                    "@microsoft.graph.conflictBehavior": target.conflict_behavior,
+                    "@microsoft.graph.sourceUrl": upload_url,
+                }));
+            if let Some(e_tag) = target.e_tag.as_deref() {
+                request = request.header("if-match", e_tag);
+            }
+            request.send().await?
+        } else {
+            self.backend
+                .client
+                .post(&upload_url)
+                .header("Content-Length", "0")
+                .body(Vec::new())
+                .send()
+                .await?
+        };
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            bail!("OneDrive upload commit failed: {} - {}", status, text);
+        }
+        self.upload_url = None;
+        self.committed = true;
+        Ok(())
+    }
+
+    async fn cancel_upload_session(&mut self) {
+        if let Some(upload_url) = self.upload_url.take() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.backend.client.delete(upload_url).send(),
+            )
+            .await;
+        }
+    }
+}
+
+#[async_trait]
+impl TransferWriteSession for OneDriveTransferWriter {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        if self.empty_new.is_some() || self.empty_overwrite.is_some() {
+            if !data.is_empty() {
+                bail!("OneDrive empty-file writer received data");
+            }
+            return Ok(());
+        }
+        if self.committed {
+            bail!("OneDrive upload session is already committed");
+        }
+        if self
+            .offset
+            .saturating_add(self.buffer.len() as u64)
+            .saturating_add(data.len() as u64)
+            > self.total_size
+        {
+            bail!("OneDrive upload exceeds declared file size");
+        }
+        self.buffer.extend_from_slice(data);
+        while self.buffer.len() >= ONEDRIVE_UPLOAD_CHUNK_SIZE && !self.committed {
+            self.upload_buffer(ONEDRIVE_UPLOAD_CHUNK_SIZE).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        if self.committed {
+            return Ok(());
+        }
+        if let Some((drive_id, parent_id, name)) = self.empty_new.clone() {
+            let token = self.backend.get_valid_token().await?;
+            let url = format!(
+                "{}/drives/{}/items/{}/children",
+                self.backend.base_url,
+                OneDriveBackend::encode_component(&drive_id),
+                OneDriveBackend::encode_component(&parent_id)
+            );
+            let response = self
+                .backend
+                .client
+                .post(url)
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "name": name,
+                    "file": {},
+                    "@microsoft.graph.conflictBehavior": "fail"
+                }))
+                .send()
+                .await?;
+            OneDriveBackend::ensure_success(response, "create empty file").await?;
+            self.committed = true;
+            return Ok(());
+        }
+        if let Some(item) = self.empty_overwrite.clone() {
+            let token = self.backend.get_valid_token().await?;
+            let url = self
+                .backend
+                .item_by_id_content_url(&item.drive_id, &item.item_id);
+            let mut request = self
+                .backend
+                .client
+                .put(url)
+                .bearer_auth(token)
+                .body(Vec::new());
+            if let Some(e_tag) = item.e_tag.as_deref() {
+                request = request.header("if-match", e_tag);
+            }
+            let response = request.send().await?;
+            OneDriveBackend::ensure_success(response, "overwrite empty file").await?;
+            self.committed = true;
+            return Ok(());
+        }
+        if self.offset.saturating_add(self.buffer.len() as u64) != self.total_size {
+            bail!(
+                "OneDrive upload size mismatch: wrote {} bytes, expected {}",
+                self.offset.saturating_add(self.buffer.len() as u64),
+                self.total_size
+            );
+        }
+        if !self.buffer.is_empty() {
+            let remaining = self.buffer.len();
+            self.upload_buffer(remaining).await?;
+        }
+        if self.offset != self.total_size {
+            bail!(
+                "OneDrive upload size mismatch: uploaded {} bytes, expected {}",
+                self.offset,
+                self.total_size
+            );
+        }
+        self.commit_upload_session().await?;
+        Ok(())
+    }
+
+    async fn abort(&mut self) {
+        self.buffer.clear();
+        self.cancel_upload_session().await;
+        self.upload_target = None;
+        self.empty_new = None;
+        self.empty_overwrite = None;
+    }
+}
+
+struct OneDriveOverwriteTarget {
+    backend: OneDriveBackend,
+    path: PathBuf,
+    item: OneDriveItemRef,
+}
+
+#[async_trait]
+impl TransferOverwriteTarget for OneDriveOverwriteTarget {
+    async fn begin(self: Box<Self>) -> Result<Box<dyn TransferWriteSession>> {
+        bail!("OneDrive overwrite requires a known file size")
+    }
+
+    async fn begin_sized(self: Box<Self>, size: u64) -> Result<Box<dyn TransferWriteSession>> {
+        self.backend
+            .begin_write_internal(&self.path, size, Some(self.item), &CancellationToken::new())
+            .await
+    }
+}
+
+struct OneDriveTransferSession {
+    backend: OneDriveBackend,
+}
+
+#[async_trait]
+impl TransferSession for OneDriveTransferSession {
+    async fn read_range(
+        &mut self,
+        path: &PathBuf,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if cancel.is_cancelled() {
+            bail!("Operation cancelled");
+        }
+        let backend = self.backend.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Operation cancelled"),
+            result = backend.read_range(path, offset, length) => result,
+        }
+    }
+
+    async fn begin_write(
+        &mut self,
+        path: &PathBuf,
+        size: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        self.backend
+            .begin_write_internal(path, size, None, cancel)
+            .await
+    }
+
+    async fn close(&mut self) {}
 }
 
 pub type OneDriveAuthClient = oauth2::basic::BasicClient<
@@ -256,16 +570,18 @@ enum ItemTarget {
     Shared { entry: SharedEntry },
 }
 
+#[derive(Clone)]
 pub struct OneDriveBackend {
     client: Client,
     token_data: Arc<RwLock<TokenData>>,
     auth_client: OneDriveAuthClient,
     token_path: Option<PathBuf>,
     base_url: String,
-    sites: RwLock<Vec<SiteEntry>>,
-    site_drives: RwLock<HashMap<String, Vec<DriveEntry>>>,
-    shared_refs: RwLock<HashMap<String, SharedEntry>>,
-    me_drive_id: RwLock<Option<String>>,
+    sites: Arc<RwLock<Vec<SiteEntry>>>,
+    site_drives: Arc<RwLock<HashMap<String, Vec<DriveEntry>>>>,
+    shared_refs: Arc<RwLock<HashMap<String, SharedEntry>>>,
+    me_drive_id: Arc<RwLock<Option<String>>>,
+    me_drive_type: Arc<RwLock<Option<String>>>,
 }
 
 impl OneDriveBackend {
@@ -280,10 +596,11 @@ impl OneDriveBackend {
             auth_client,
             token_path,
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
-            sites: RwLock::new(Vec::new()),
-            site_drives: RwLock::new(HashMap::new()),
-            shared_refs: RwLock::new(HashMap::new()),
-            me_drive_id: RwLock::new(None),
+            sites: Arc::new(RwLock::new(Vec::new())),
+            site_drives: Arc::new(RwLock::new(HashMap::new())),
+            shared_refs: Arc::new(RwLock::new(HashMap::new())),
+            me_drive_id: Arc::new(RwLock::new(None)),
+            me_drive_type: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -492,6 +809,9 @@ impl OneDriveBackend {
         let drive: GraphDrive = response.json().await?;
         if let Some(id) = drive.id.as_ref().filter(|id| !id.is_empty()) {
             *self.me_drive_id.write().unwrap() = Some(id.clone());
+        }
+        if let Some(kind) = drive.drive_type.as_ref().filter(|kind| !kind.is_empty()) {
+            *self.me_drive_type.write().unwrap() = Some(kind.clone());
         }
         Ok(drive)
     }
@@ -1221,6 +1541,356 @@ impl OneDriveBackend {
         Ok((parent, name))
     }
 
+    async fn fetch_drive_item(
+        &self,
+        token: &str,
+        drive: &DriveRef,
+        rel: &Path,
+    ) -> Result<GraphItem> {
+        let url = self.drive_item_url(drive, rel);
+        let response = self.client.get(url).bearer_auth(token).send().await?;
+        let response = Self::ensure_success(response, "get item").await?;
+        Ok(response.json().await?)
+    }
+
+    async fn resolve_me_drive_type(&self, token: &str) -> Result<String> {
+        if let Some(kind) = self.me_drive_type.read().unwrap().clone() {
+            return Ok(kind);
+        }
+        let drive = self.fetch_me_drive(token).await?;
+        Ok(drive
+            .drive_type
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or_else(|| "business".to_string()))
+    }
+
+    async fn resolve_drive_type_by_id(&self, token: &str, drive_id: &str) -> Result<String> {
+        for entries in self.site_drives.read().unwrap().values() {
+            if let Some(entry) = entries.iter().find(|entry| entry.id == drive_id) {
+                if !entry.drive_type.is_empty() {
+                    return Ok(entry.drive_type.clone());
+                }
+            }
+        }
+        let url = format!(
+            "{}/drives/{}?$select=driveType",
+            self.base_url,
+            Self::encode_component(drive_id)
+        );
+        let response = self.client.get(url).bearer_auth(token).send().await?;
+        let response = Self::ensure_success(response, "get drive").await?;
+        let drive: GraphDrive = response.json().await?;
+        Ok(drive
+            .drive_type
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or_else(|| "business".to_string()))
+    }
+
+    async fn resolve_drive_type(&self, token: &str, drive: &DriveRef) -> Result<String> {
+        match drive {
+            DriveRef::Me => self.resolve_me_drive_type(token).await,
+            DriveRef::Id(id) => self.resolve_drive_type_by_id(token, id).await,
+        }
+    }
+
+    async fn resolve_existing_item_ref(&self, token: &str, path: &Path) -> Result<OneDriveItemRef> {
+        match self.resolve_path(token, path).await? {
+            ResolvedPath::OneDrive { rel } => {
+                if rel.as_os_str().is_empty() {
+                    bail!("Cannot operate on the OneDrive root folder");
+                }
+                let drive = DriveRef::Me;
+                let drive_id = self.resolve_drive_id(token, &drive).await?;
+                let drive_type = self.resolve_me_drive_type(token).await?;
+                let item = self.fetch_drive_item(token, &drive, &rel).await?;
+                if item.id.is_empty() {
+                    bail!("OneDrive item id is missing: {}", rel.display());
+                }
+                let name = rel
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let metadata_url = self.drive_item_url(&drive, &rel);
+                Ok(OneDriveItemRef {
+                    drive_id,
+                    item_id: item.id,
+                    e_tag: item.e_tag,
+                    is_dir: item.folder.is_some(),
+                    drive_type,
+                    metadata_url,
+                    name,
+                })
+            }
+            ResolvedPath::Drive { drive, rel, .. } => {
+                if rel.as_os_str().is_empty() {
+                    bail!("Cannot operate on a document library root");
+                }
+                let drive_id = self.resolve_drive_id(token, &drive).await?;
+                let drive_type = self.resolve_drive_type(token, &drive).await?;
+                let item = self.fetch_drive_item(token, &drive, &rel).await?;
+                if item.id.is_empty() {
+                    bail!("OneDrive item id is missing: {}", rel.display());
+                }
+                let name = rel
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let metadata_url = self.drive_item_url(&drive, &rel);
+                Ok(OneDriveItemRef {
+                    drive_id,
+                    item_id: item.id,
+                    e_tag: item.e_tag,
+                    is_dir: item.folder.is_some(),
+                    drive_type,
+                    metadata_url,
+                    name,
+                })
+            }
+            ResolvedPath::Shared { entry } => {
+                let url = self.item_by_id_url(&entry.drive_id, &entry.item_id);
+                let response = self
+                    .client
+                    .get(url.clone())
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                let response = Self::ensure_success(response, "get item").await?;
+                let item: GraphItem = response.json().await?;
+                let drive_type = self
+                    .resolve_drive_type_by_id(token, &entry.drive_id)
+                    .await?;
+                Ok(OneDriveItemRef {
+                    drive_id: entry.drive_id,
+                    item_id: entry.item_id,
+                    e_tag: item.e_tag,
+                    is_dir: entry.is_dir,
+                    drive_type,
+                    metadata_url: url,
+                    name: entry.name,
+                })
+            }
+            _ => bail!("Path is a virtual directory: {}", path.display()),
+        }
+    }
+
+    async fn resolve_upload_parent(
+        &self,
+        token: &str,
+        path: &Path,
+    ) -> Result<OneDriveUploadParent> {
+        let (_, name) = Self::parent_and_name(path)?;
+        let parent = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        match self.resolve_path(token, &parent).await? {
+            ResolvedPath::OneDrive { rel } => {
+                let drive = DriveRef::Me;
+                let drive_id = self.resolve_drive_id(token, &drive).await?;
+                let drive_type = self.resolve_me_drive_type(token).await?;
+                let parent_item_id = self.get_drive_item_id(token, &drive, &rel).await?;
+                let full_rel = Self::child_path(&rel, &name);
+                let metadata_url = self.drive_item_url(&drive, &full_rel);
+                Ok(OneDriveUploadParent {
+                    drive_id,
+                    parent_id: parent_item_id,
+                    drive_type,
+                    metadata_url,
+                    name,
+                })
+            }
+            ResolvedPath::Drive { drive, rel, .. } => {
+                let drive_id = self.resolve_drive_id(token, &drive).await?;
+                let drive_type = self.resolve_drive_type(token, &drive).await?;
+                let parent_item_id = self.get_drive_item_id(token, &drive, &rel).await?;
+                let full_rel = Self::child_path(&rel, &name);
+                let metadata_url = self.drive_item_url(&drive, &full_rel);
+                Ok(OneDriveUploadParent {
+                    drive_id,
+                    parent_id: parent_item_id,
+                    drive_type,
+                    metadata_url,
+                    name,
+                })
+            }
+            ResolvedPath::Shared { entry } if entry.is_dir => {
+                let drive_type = self
+                    .resolve_drive_type_by_id(token, &entry.drive_id)
+                    .await?;
+                let metadata_url = format!(
+                    "{}:{}/{}",
+                    self.item_by_id_url(&entry.drive_id, &entry.item_id),
+                    "",
+                    Self::encode_component(&name)
+                );
+                Ok(OneDriveUploadParent {
+                    drive_id: entry.drive_id,
+                    parent_id: entry.item_id,
+                    drive_type,
+                    metadata_url,
+                    name,
+                })
+            }
+            _ => bail!("Destination is not a folder: {}", parent.display()),
+        }
+    }
+
+    async fn create_upload_session(
+        &self,
+        token: &str,
+        url: &str,
+        body: serde_json::Value,
+        if_match: Option<&str>,
+    ) -> Result<String> {
+        let mut request = self.client.post(url).bearer_auth(token).json(&body);
+        if let Some(e_tag) = if_match {
+            request = request.header("if-match", e_tag);
+        }
+        let response = request.send().await?;
+        let response = Self::ensure_success(response, "create upload session").await?;
+        let session: UploadSessionResponse = response.json().await?;
+        if session.upload_url.trim().is_empty() {
+            bail!("OneDrive upload session returned no upload URL");
+        }
+        Ok(session.upload_url)
+    }
+
+    async fn cancel_upload_session_url(&self, upload_url: &str) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.client.delete(upload_url).send(),
+        )
+        .await;
+    }
+
+    async fn begin_write_internal(
+        &self,
+        path: &PathBuf,
+        size: u64,
+        overwrite: Option<OneDriveItemRef>,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        if cancel.is_cancelled() {
+            bail!("Operation cancelled");
+        }
+        if let Some(item) = &overwrite {
+            if item.is_dir {
+                bail!("Cannot overwrite a directory: {}", path.display());
+            }
+        }
+        if size == 0 {
+            if let Some(item) = overwrite {
+                return Ok(Box::new(OneDriveTransferWriter {
+                    backend: self.clone(),
+                    total_size: 0,
+                    offset: 0,
+                    buffer: Vec::new(),
+                    upload_url: None,
+                    upload_target: None,
+                    empty_new: None,
+                    empty_overwrite: Some(item),
+                    committed: false,
+                }));
+            }
+            let token = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Operation cancelled"),
+                result = self.get_valid_token() => result?,
+            };
+            let target = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Operation cancelled"),
+                result = self.resolve_upload_parent(&token, path) => result?,
+            };
+            return Ok(Box::new(OneDriveTransferWriter {
+                backend: self.clone(),
+                total_size: 0,
+                offset: 0,
+                buffer: Vec::new(),
+                upload_url: None,
+                upload_target: None,
+                empty_new: Some((target.drive_id, target.parent_id, target.name)),
+                empty_overwrite: None,
+                committed: false,
+            }));
+        }
+        let token = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Operation cancelled"),
+            result = self.get_valid_token() => result?,
+        };
+        let (url, body, if_match, upload_target) = if let Some(item) = overwrite {
+            let url = format!(
+                "{}/drives/{}/items/{}/createUploadSession",
+                self.base_url,
+                Self::encode_component(&item.drive_id),
+                Self::encode_component(&item.item_id)
+            );
+            let target = OneDriveUploadTarget {
+                drive_type: item.drive_type.clone(),
+                metadata_url: item.metadata_url.clone(),
+                name: item.name.clone(),
+                conflict_behavior: "replace",
+                e_tag: item.e_tag.clone(),
+            };
+            (
+                url,
+                serde_json::json!({ "deferCommit": true }),
+                item.e_tag,
+                target,
+            )
+        } else {
+            let target = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Operation cancelled"),
+                result = self.resolve_upload_parent(&token, path) => result?,
+            };
+            let url = format!(
+                "{}/drives/{}/items/{}:/{}:/createUploadSession",
+                self.base_url,
+                Self::encode_component(&target.drive_id),
+                Self::encode_component(&target.parent_id),
+                Self::encode_component(&target.name)
+            );
+            let upload_target = OneDriveUploadTarget {
+                drive_type: target.drive_type.clone(),
+                metadata_url: target.metadata_url.clone(),
+                name: target.name.clone(),
+                conflict_behavior: "fail",
+                e_tag: None,
+            };
+            (
+                url,
+                serde_json::json!({
+                    "item": { "@microsoft.graph.conflictBehavior": "fail" },
+                    "deferCommit": true
+                }),
+                None,
+                upload_target,
+            )
+        };
+        let upload_url = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Operation cancelled"),
+            result = self.create_upload_session(&token, &url, body, if_match.as_deref()) => result?,
+        };
+        if cancel.is_cancelled() {
+            self.cancel_upload_session_url(&upload_url).await;
+            bail!("Operation cancelled");
+        }
+        Ok(Box::new(OneDriveTransferWriter {
+            backend: self.clone(),
+            total_size: size,
+            offset: 0,
+            buffer: Vec::new(),
+            upload_url: Some(upload_url),
+            upload_target: Some(upload_target),
+            empty_new: None,
+            empty_overwrite: None,
+            committed: false,
+        }))
+    }
+
     async fn get_valid_token(&self) -> Result<String> {
         let (access_token, refresh_token, expiry) = {
             let data = self.token_data.read().unwrap();
@@ -1567,6 +2237,51 @@ impl StorageBackend for OneDriveBackend {
         Ok(())
     }
 
+    fn supports_transfer_write(&self) -> bool {
+        true
+    }
+
+    async fn begin_transfer_write(&self, _path: &PathBuf) -> Result<Box<dyn TransferWriteSession>> {
+        bail!("OneDrive transfer writes require a known file size")
+    }
+
+    async fn begin_transfer_write_sized(
+        &self,
+        path: &PathBuf,
+        size: u64,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        self.begin_write_internal(path, size, None, &CancellationToken::new())
+            .await
+    }
+
+    async fn prepare_transfer_overwrite(
+        &self,
+        path: &PathBuf,
+    ) -> Result<Option<Box<dyn TransferOverwriteTarget>>> {
+        let token = match self.get_valid_token().await {
+            Ok(token) => token,
+            Err(_) => return Ok(None),
+        };
+        let item = match self.resolve_existing_item_ref(&token, path).await {
+            Ok(item) => item,
+            Err(_) => return Ok(None),
+        };
+        if item.is_dir || item.e_tag.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(OneDriveOverwriteTarget {
+            backend: self.clone(),
+            path: path.clone(),
+            item,
+        })))
+    }
+
+    fn begin_transfer_session(&self) -> Option<Box<dyn TransferSession>> {
+        Some(Box::new(OneDriveTransferSession {
+            backend: self.clone(),
+        }))
+    }
+
     async fn copy_to_local_file(
         &self,
         path: &PathBuf,
@@ -1768,6 +2483,8 @@ struct GraphItem {
     file: Option<GraphFile>,
     #[serde(rename = "lastModifiedDateTime", default)]
     last_modified_date_time: Option<DateTime<Utc>>,
+    #[serde(rename = "eTag", default)]
+    e_tag: Option<String>,
     #[serde(rename = "remoteItem", default)]
     remote_item: Option<GraphRemoteItem>,
     #[serde(rename = "parentReference", default)]
@@ -1968,7 +2685,7 @@ pub mod auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_backend(server_uri: &str) -> OneDriveBackend {
@@ -2809,6 +3526,334 @@ mod tests {
             )
             .await
             .is_err());
+        Ok(())
+    }
+
+    async fn mount_new_file_parent(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dir"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"parent-id","name":"dir","folder":{},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn upload_session_streams_chunks_and_commits() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_new_file_parent(&server).await;
+        let upload_url = format!("{}/upload-file", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/parent-id:/file.bin:/createUploadSession",
+            ))
+            .and(body_string_contains("conflictBehavior"))
+            .and(body_string_contains("\"deferCommit\":true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-file"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload-file"))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id":"uploaded","name":"file.bin","size":1400000
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let size = 1_400_000usize;
+        let data = vec![7u8; size];
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/onedrive/dir/file.bin");
+        let mut writer = session.begin_write(&path, size as u64, &cancel).await?;
+        writer.write_chunk(&data[..700_000]).await?;
+        writer.write_chunk(&data[700_000..]).await?;
+        writer.finish().await?;
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap_or_default();
+        let ranges: Vec<String> = requests
+            .iter()
+            .filter(|request| request.url.path() == "/upload-file")
+            .filter_map(|request| request.headers.get("content-range"))
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                format!("bytes 0-{}/{}", ONEDRIVE_UPLOAD_CHUNK_SIZE - 1, size),
+                format!("bytes {}-{}/{}", ONEDRIVE_UPLOAD_CHUNK_SIZE, size - 1, size),
+            ]
+        );
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_session_abort_deletes_upload_url() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_new_file_parent(&server).await;
+        let upload_url = format!("{}/upload-abort", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/parent-id:/file.bin:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/upload-abort"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/onedrive/dir/file.bin");
+        let mut writer = session.begin_write(&path, 3, &cancel).await?;
+        writer.write_chunk(b"abc").await?;
+        writer.abort().await;
+        server.verify().await;
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overwrite_upload_session_uses_etag() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dir/file.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"item-1","name":"file.txt","size":3,"eTag":"\"etag-1\"","file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let upload_url = format!("{}/upload-overwrite", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/item-1/createUploadSession"))
+            .and(header("if-match", "\"etag-1\""))
+            .and(body_string_contains("deferCommit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-overwrite"))
+            .and(header("content-range", "bytes 0-3/4"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload-overwrite"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let path = PathBuf::from("/onedrive/dir/file.txt");
+        let target = backend
+            .prepare_transfer_overwrite(&path)
+            .await?
+            .expect("overwrite target");
+        let mut writer = target.begin_sized(4).await?;
+        writer.write_chunk(b"new!").await?;
+        writer.finish().await?;
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_byte_upload_creates_empty_file_only_on_finish() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_new_file_parent(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/parent-id/children"))
+            .and(body_string_contains("empty.txt"))
+            .and(body_string_contains("conflictBehavior"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id":"empty-id","name":"empty.txt","size":0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/onedrive/dir/empty.txt");
+        let mut writer = session.begin_write(&path, 0, &cancel).await?;
+        writer.write_chunk(b"").await?;
+        let requests_before = server.received_requests().await.unwrap_or_default();
+        assert!(!requests_before
+            .iter()
+            .any(|request| request.url.path() == "/drives/drive-me/items/parent-id/children"));
+        writer.finish().await?;
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_session_conflict_is_reported() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_new_file_parent(&server).await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/parent-id:/taken.txt:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error":{"code":"nameAlreadyExists","message":"Another file exists"}
+            })))
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let error = session
+            .begin_write(&PathBuf::from("/onedrive/dir/taken.txt"), 4, &cancel)
+            .await
+            .err()
+            .expect("conflict error");
+        let text = format!("{:#}", error);
+        assert!(
+            text.contains("409") || text.contains("nameAlreadyExists"),
+            "unexpected error: {text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_session_final_conflict_reports_and_abort_deletes_session() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_new_file_parent(&server).await;
+        let upload_url = format!("{}/upload-final-conflict", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/parent-id:/taken.txt:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-final-conflict"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error":{"code":"nameAlreadyExists","message":"Another file exists"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/upload-final-conflict"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/onedrive/dir/taken.txt");
+        let mut writer = session.begin_write(&path, 3, &cancel).await?;
+        writer.write_chunk(b"abc").await?;
+        let error = writer.finish().await.expect_err("final conflict");
+        let text = format!("{:#}", error);
+        assert!(
+            text.contains("409") || text.contains("nameAlreadyExists"),
+            "unexpected error: {text}"
+        );
+        writer.abort().await;
+        server.verify().await;
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_deferred_upload_commits_with_metadata_put() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"personal","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dir"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"parent-id","name":"dir","folder":{},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let upload_url = format!("{}/upload-personal", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/drives/drive-me/items/parent-id:/file.txt:/createUploadSession",
+            ))
+            .and(body_string_contains("\"deferCommit\":true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload-personal"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/me/drive/root:/dir/file.txt"))
+            .and(body_string_contains("@microsoft.graph.sourceUrl"))
+            .and(body_string_contains(
+                "\"@microsoft.graph.conflictBehavior\":\"fail\"",
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id":"uploaded","name":"file.txt","size":3
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut session = backend.begin_transfer_session().expect("onedrive session");
+        let cancel = CancellationToken::new();
+        let path = PathBuf::from("/onedrive/dir/file.txt");
+        let mut writer = session.begin_write(&path, 3, &cancel).await?;
+        writer.write_chunk(b"abc").await?;
+        writer.finish().await?;
+        server.verify().await;
+        session.close().await;
         Ok(())
     }
 }

@@ -201,7 +201,7 @@ fn e2e_startup_navigation_and_text_preview() -> Result<()> {
 }
 
 #[test]
-fn e2e_copy_to_explicit_tab_destination_name() -> Result<()> {
+fn e2e_copy_to_explicit_destination_name() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("cwd");
     fs::create_dir_all(cwd.join("z_dest"))?;
@@ -221,7 +221,7 @@ recursive = true
     session.wait_for(Duration::from_secs(5), |s| s.contains("Actions"))?;
     session.send(b"\x1b[F\r")?;
     session.wait_for(Duration::from_secs(5), |s| s.contains("destination"))?;
-    session.send(b"tab://1/z_dest/renamed.txt\r\r")?;
+    session.send(b"z_dest/renamed.txt\r\r")?;
 
     let target = cwd.join("z_dest/renamed.txt");
     let start = Instant::now();
@@ -240,7 +240,7 @@ recursive = true
 
 #[cfg(unix)]
 #[test]
-fn e2e_recursive_copy_resolves_conflicts_without_overwriting_symlinks() -> Result<()> {
+fn e2e_recursive_copy_rejects_existing_destination_without_overwriting_symlinks() -> Result<()> {
     use std::os::unix::fs::symlink;
 
     let root = tempfile::tempdir()?;
@@ -272,42 +272,9 @@ recursive = true
     session.wait_for(Duration::from_secs(5), |s| s.contains("Actions"))?;
     session.send(b"\x1b[F\r")?;
     session.wait_for(Duration::from_secs(5), |s| s.contains("destination"))?;
-    session.send(b"tab://1/z_dest\r\r")?;
-    session.wait_for(Duration::from_secs(5), |s| s.contains("needs conflict"))?;
-    session.send(b"t")?;
-    session.wait_for(Duration::from_secs(5), |s| s.contains("Tasks"))?;
-    session.send(b"\r")?;
-    let screen = session.wait_for(Duration::from_secs(5), |s| {
-        s.contains("Transfer conflicts") && s.contains("/a_source/a.txt")
-    })?;
-    let row = screen
-        .lines()
-        .position(|line| line.contains("[ ]") && line.contains("/a_source/a.txt"))
-        .ok_or_else(|| anyhow::anyhow!("conflict row not visible:\n{screen}"))?
-        + 1;
-    session.send(b"S")?;
-    session.send(format!("\x1b[<0;4;{row}M\x1b[<0;4;{row}m").as_bytes())?;
-    session.send(b"o\r")?;
-
-    let start = Instant::now();
-    loop {
-        if fs::read(destination.join("a.txt")).ok().as_deref() == Some(b"new-a")
-            && fs::read(destination.join("b (copy).txt")).ok().as_deref() == Some(b"new-b")
-            && fs::read(destination.join("link (copy).txt"))
-                .ok()
-                .as_deref()
-                == Some(b"new-link")
-        {
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(5) {
-            anyhow::bail!(
-                "conflict copy did not finish. Screen:\n{}",
-                session.screen_text()
-            );
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    session.send(b"z_dest\r\r")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("Err:"))?;
+    assert_eq!(fs::read(destination.join("a.txt"))?, b"old-a");
     assert_eq!(fs::read(destination.join("b.txt"))?, b"old-b");
     assert!(fs::symlink_metadata(destination.join("link.txt"))?
         .file_type()

@@ -361,8 +361,13 @@ async fn run_app(
             }
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
-                let workspace_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Min(0)]).split(f.area());
-                draw_tab_bar(f, workspace_chunks[0], &mut app);
+                let tab_bar_height = if app::WORKSPACE_TABS_ENABLED { 1 } else { 0 };
+                let workspace_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(tab_bar_height), Constraint::Min(0)]).split(f.area());
+                if app::WORKSPACE_TABS_ENABLED {
+                    draw_tab_bar(f, workspace_chunks[0], &mut app);
+                } else {
+                    app.tab_bar_hits.clear();
+                }
                 let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(workspace_chunks[1]);
                 let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
 
@@ -584,28 +589,8 @@ async fn run_app(
                         continue;
                     }
 
-                    if let Event::Key(key) = &event {
-                        if key.modifiers == KeyModifiers::ALT {
-                            let result = match key.code {
-                                KeyCode::Char('n') => Some(app.new_tab().await),
-                                KeyCode::Char('w') => Some(app.close_tab().await),
-                                KeyCode::Left => {
-                                    let index = (app.active_tab + app.tabs.len() - 1) % app.tabs.len();
-                                    Some(app.switch_tab(index).await)
-                                }
-                                KeyCode::Right => {
-                                    let index = (app.active_tab + 1) % app.tabs.len();
-                                    Some(app.switch_tab(index).await)
-                                }
-                                _ => None,
-                            };
-                            if let Some(result) = result {
-                                if let Err(error) = result {
-                                    app.notify(notifications::NotificationLevel::Error, format!("{:#}", error));
-                                }
-                                continue;
-                            }
-                        }
+                    if handle_workspace_tab_shortcut(&mut app, &event).await? {
+                        continue;
                     }
 
                     // Global Path Jump shortcut (not forwarded in Terminal/Edit).
@@ -649,7 +634,9 @@ async fn run_app(
 
                     // Mouse routing is pointer/view based, not focus based.
                     if let Event::Mouse(mouse) = &event {
-                        if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) {
+                        if app::WORKSPACE_TABS_ENABLED
+                            && mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left)
+                        {
                             if let Some(index) = app.tab_bar_hits.iter()
                                 .find(|(rect, _)| rect_contains(*rect, mouse.column, mouse.row))
                                 .map(|(_, index)| *index)
@@ -949,6 +936,9 @@ enum TerminalKeyAction {
 
 fn draw_tab_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     app.tab_bar_hits.clear();
+    if !app::WORKSPACE_TABS_ENABLED {
+        return;
+    }
     let mut spans = Vec::new();
     let mut x = area.x;
     let start = app.active_tab.saturating_sub(1);
@@ -1012,12 +1002,49 @@ fn detach_terminal(app: &mut App) {
     app.detach_terminal_with_notice();
 }
 
+async fn handle_workspace_tab_shortcut(app: &mut App, event: &Event) -> Result<bool> {
+    let Event::Key(key) = event else {
+        return Ok(false);
+    };
+    if key.modifiers != KeyModifiers::ALT {
+        return Ok(false);
+    }
+    if !app::WORKSPACE_TABS_ENABLED {
+        // Consume the disabled tab shortcuts so Alt+arrows cannot fall
+        // through to list navigation or preview movement.
+        return Ok(matches!(
+            key.code,
+            KeyCode::Char('n') | KeyCode::Char('w') | KeyCode::Left | KeyCode::Right
+        ));
+    }
+    let result = match key.code {
+        KeyCode::Char('n') => Some(app.new_tab().await),
+        KeyCode::Char('w') => Some(app.close_tab().await),
+        KeyCode::Left => {
+            let index = (app.active_tab + app.tabs.len() - 1) % app.tabs.len();
+            Some(app.switch_tab(index).await)
+        }
+        KeyCode::Right => {
+            let index = (app.active_tab + 1) % app.tabs.len();
+            Some(app.switch_tab(index).await)
+        }
+        _ => None,
+    };
+    let Some(result) = result else {
+        return Ok(false);
+    };
+    result?;
+    Ok(true)
+}
+
 async fn handle_transfer_conflict_event(app: &mut App, event: &Event) -> Result<()> {
     let Some(id) = app.active_transfer_conflicts else {
         return Ok(());
     };
     if let Event::Mouse(mouse) = event {
-        if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) {
+        if app::WORKSPACE_TABS_ENABLED
+            && mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left)
+        {
             if let Some(index) = app
                 .tab_bar_hits
                 .iter()
@@ -1450,6 +1477,9 @@ mod tests {
     #[tokio::test]
     async fn action_tab_destination_pins_queued_backends() -> Result<()> {
         use crate::tui::tasks::{TaskKind, TaskManager};
+        if !app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let src = temp.path().join("src");
         let dst = temp.path().join("dst");
@@ -1507,6 +1537,9 @@ mod tests {
     async fn action_destination_selection_and_stale_results() -> Result<()> {
         use crate::tui::components::{action_form::ActionFormComponent, Component};
         use crate::tui::path_input::PathSuggestion;
+        if !app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
         let dir = tempdir()?;
         let mut app = App::new_with_options(
             dir.path().to_path_buf(),
@@ -1602,6 +1635,10 @@ mod tests {
             SshCliOptions::default(),
         )
         .await?;
+        if !app::WORKSPACE_TABS_ENABLED {
+            assert!(app.navigate_to("tab://1/child").await.is_err());
+            return Ok(());
+        }
         app.new_tab().await?;
         app.current_dir = other;
         app.refresh().await?;
@@ -5996,7 +6033,7 @@ mod tests {
 
         let before = app.task_manager.tasks().len();
         let error = app
-            .execute_action_task(&action, &["tab://1/dest.txt".to_string()])
+            .execute_action_task(&action, &["ssh://example.com/dest.txt".to_string()])
             .expect_err("URIs must reject elevated transfers");
         assert!(
             error
@@ -7756,6 +7793,9 @@ auto_load = "none"
     async fn task_result_restores_origin_tab_and_closed_backend() -> Result<()> {
         use crate::core::{local::LocalBackend, BackendOperationKind, TaskData};
         use crate::tui::tasks::{TaskEvent, TaskKind, TaskUpdate};
+        if !app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
 
         let dir = tempdir()?;
         let db = tempdir()?;
@@ -7838,6 +7878,9 @@ auto_load = "none"
     #[tokio::test]
     async fn terminal_task_reattaches_after_origin_tab_closed() -> Result<()> {
         use crate::core::local::LocalBackend;
+        if !app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
 
         let dir = tempdir()?;
         let db = tempdir()?;
@@ -8102,21 +8145,23 @@ auto_load = "none"
 
         // Clicking a tab while the modal is open switches tabs and closes the
         // modal, while keeping the pending conflict available in the task.
-        app.open_task_at(0).await;
-        assert_eq!(app.active_transfer_conflicts, Some(task));
-        handle_transfer_conflict_event(
-            &mut app,
-            &Event::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 2,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            }),
-        )
-        .await?;
-        assert_eq!(app.active_tab, 0);
-        assert_eq!(app.active_transfer_conflicts, None);
-        assert!(app.transfer_conflicts.contains_key(&task));
+        if app::WORKSPACE_TABS_ENABLED {
+            app.open_task_at(0).await;
+            assert_eq!(app.active_transfer_conflicts, Some(task));
+            handle_transfer_conflict_event(
+                &mut app,
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 2,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            )
+            .await?;
+            assert_eq!(app.active_tab, 0);
+            assert_eq!(app.active_transfer_conflicts, None);
+            assert!(app.transfer_conflicts.contains_key(&task));
+        }
 
         // Prompt choices survive a tab switch; reopening the task restores them.
         app.transfer_conflicts
@@ -8196,6 +8241,116 @@ auto_load = "none"
         assert_eq!(app.active_transfer_conflicts, None);
         assert_eq!(app.reopen_transfer_conflicts, None);
         assert!(!app.transfer_conflicts.contains_key(&task));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_tab_release_disables_tab_entry_points() -> Result<()> {
+        if app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            true,
+            SshCliOptions::default(),
+        )
+        .await?;
+        assert_eq!(app.tabs.len(), 1);
+
+        for key in [
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+        ] {
+            assert!(handle_workspace_tab_shortcut(&mut app, &Event::Key(key)).await?);
+            assert_eq!(app.tabs.len(), 1);
+        }
+
+        app.tab_bar_hits = vec![(Rect::new(0, 0, 10, 1), 0)];
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20))?;
+        terminal.draw(|frame| draw_tab_bar(frame, frame.area(), &mut app))?;
+        assert!(app.tab_bar_hits.is_empty());
+
+        assert!(app.navigate_to("tab://1/child").await.is_err());
+
+        let action = app
+            .config
+            .actions
+            .iter()
+            .find(|action| {
+                action.operation_kind().ok().flatten()
+                    == Some(crate::core::BackendOperationKind::Copy)
+            })
+            .unwrap()
+            .clone();
+        app.action_placeholders = action.placeholders();
+        app.action_inputs = vec![String::new(); app.action_placeholders.len()];
+        app.pending_action = Some(action.clone());
+        app.input_mode = app::InputMode::Action;
+        app.action_focus_idx = 0;
+        app.action_destination_changed();
+        assert!(app.path_suggestions.is_empty());
+        app.action_inputs[0] = "tab://".into();
+        app.action_destination_changed();
+        assert!(app.path_suggestions.is_empty());
+        app.input_mode = app::InputMode::Normal;
+        app.pending_action = None;
+
+        let file = dir.path().join("source.txt");
+        std::fs::write(&file, b"data")?;
+        app.selected_paths.insert(file);
+        let error = app
+            .execute_action_task(&action, &[format!("tab://{}/dest", app.tabs[0].id)])
+            .expect_err("tab destinations must be rejected");
+        assert!(
+            error.to_string().contains("tab://"),
+            "unexpected error: {error:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_tab_release_restores_task_origin_in_place() -> Result<()> {
+        use crate::core::{local::LocalBackend, TaskData};
+        use crate::tui::tasks::{TaskEvent, TaskUpdate};
+        if app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let db = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db.path().join("cache.db"),
+            None,
+            false,
+        )
+        .await?;
+        let original = Arc::clone(&app.backend);
+        let original_dir = app.current_dir.clone();
+        app.input_value = "needle".into();
+        app.run_keyword_search().await?;
+        let search = app.task_manager.tasks().last().unwrap().id;
+        app.task_manager.apply_event(TaskEvent {
+            task_id: search,
+            update: TaskUpdate::Finished {
+                message: "done".into(),
+                data: Some(TaskData::Search(vec![dir.path().join("needle")])),
+            },
+        });
+        app.backend = Arc::new(LocalBackend);
+        app.backend_instance_id += 1;
+        app.current_dir = dir.path().join("elsewhere");
+        app.enter_tasks_view().await;
+        app.open_task_at(0).await;
+        assert_eq!(app.tabs.len(), 1);
+        assert!(Arc::ptr_eq(&app.backend, &original));
+        assert_eq!(app.current_dir, original_dir);
+        assert_eq!(app.view_mode, ViewMode::Search);
+        assert_eq!(app.search_results, vec![dir.path().join("needle")]);
         Ok(())
     }
 }

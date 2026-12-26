@@ -321,6 +321,9 @@ pub trait TransferSession: Send {
 #[async_trait]
 pub trait TransferOverwriteTarget: Send + Sync {
     async fn begin(self: Box<Self>) -> Result<Box<dyn TransferWriteSession>>;
+    async fn begin_sized(self: Box<Self>, _size: u64) -> Result<Box<dyn TransferWriteSession>> {
+        self.begin().await
+    }
 }
 
 #[async_trait]
