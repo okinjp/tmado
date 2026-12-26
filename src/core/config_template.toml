@@ -99,6 +99,8 @@
 # tenant_id = "common"
 # # 任意: 将来のブラウザ認可フロー用。device_flow では使用しない
 # # redirect_uri = "http://localhost:8080"
+# # Backoff seconds after transient token-refresh failure (Retry-After wins)
+# refresh_backoff_secs = 30
 #
 # [storage.ssh]
 # default_path = "."

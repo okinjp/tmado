@@ -210,6 +210,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/file-info-popup-design.md`](docs/file-info-popup-design.md) | ファイル情報ポップアップと取得項目 |
 | [`docs/image-preview-performance-design.md`](docs/image-preview-performance-design.md) | 画像デコード/エンコード worker、キャッシュ、先読み設計 |
 | [`docs/loading-indicators-design.md`](docs/loading-indicators-design.md) | 非同期ディレクトリローダー、Activity、未実装の blocking 処理対策 |
+| [`docs/onedrive-token-refresh-design.md`](docs/onedrive-token-refresh-design.md) | OneDrive access token 更新、補完・切り替え共有、失敗抑止、`--ssh` 起動警告 |
 | [`docs/path-jump-design.md`](docs/path-jump-design.md) | Go to Path の入力・非同期補完・ファイルジャンプ設計 |
 | [`docs/preview-plugin-design.md`](docs/preview-plugin-design.md) | 外部コマンドによるプレビュー拡張、承認、リモート入力、Loading 設計 |
 | [`docs/popup-mouse-close-design.md`](docs/popup-mouse-close-design.md) | ポップアップのマウス閉じる操作と外側クリック方針 |

@@ -8244,6 +8244,21 @@ auto_load = "none"
         Ok(())
     }
 
+    #[test]
+    fn ssh_remote_backend_warning_only_for_remote_backend_paths() {
+        let mut cli = SshCliOptions::default();
+        cli.destination = Some("host".to_string());
+        let od = crate::tui::app::ssh_remote_backend_warning("od://", &cli).expect("od warning");
+        assert!(od.contains("OneDrive"));
+        let rc =
+            crate::tui::app::ssh_remote_backend_warning("rc://remote/x", &cli).expect("rc warning");
+        assert!(rc.contains("rclone"));
+        assert!(crate::tui::app::ssh_remote_backend_warning(".", &cli).is_none());
+        assert!(crate::tui::app::ssh_remote_backend_warning("/tmp", &cli).is_none());
+        cli.destination = None;
+        assert!(crate::tui::app::ssh_remote_backend_warning("od://", &cli).is_none());
+    }
+
     #[tokio::test]
     async fn single_tab_release_disables_tab_entry_points() -> Result<()> {
         if app::WORKSPACE_TABS_ENABLED {

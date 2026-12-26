@@ -25,7 +25,7 @@ tmado は Rust で実装されたターミナル向けファイルマネージ�
 - Files で項目を選択またはマークし、既存の Copy / Move Action の宛先欄に `ssh://` / `od://` / `rc://` URI を指定すると共通コーディネーターの安全な転送経路になります。既存ディレクトリか、単一項目の場合は存在しない新しい名前を宛先に指定でき、sudo は拒否されます。URI 宛てでは Action の `overwrite = true` による自動上書きは行いません。通常パス宛ての Copy / Move は従来どおりバックエンドのネイティブ操作（上書き・sudo を含む）を使います。
 - 転送先は Local / SSH / rclone / OneDrive（SharePoint のライブラリを含む）に対応します。rclone は宛先ディレクトリ内に一時ファイル `.tmado-part-<pid>-<seq>.tmp` を `rclone rcat` で書き、完了時に `rclone moveto` で最終名へ移動します。中止時は子プロセスを終了し一時ファイルの削除を best-effort で試みます。rclone には原子的な no-clobber 保証がなく、競合時に既存ファイルを置換する可能性があるため、同時変更のない宛先で使用してください。
 - OneDrive / SharePoint への新規ファイルは upload session の `conflictBehavior=fail`、上書きは既存アイテムの eTag を使った `If-Match` で開始します。転送は `deferCommit` で保留し、全チャンクと転送元の最終確認が成功した後に明示的にコミットします（Business / SharePoint は upload URL への零長 POST、OneDrive Personal は `@microsoft.graph.sourceUrl` 付き metadata PUT）。中止時は upload session を `DELETE` で破棄します（best-effort）。空ファイルは完了時に `conflictBehavior=fail` で作成し、既存空ファイルの上書きは `If-Match` 付き PUT を使います。Graph の仕様上、session 作成後の同時変更や最終コミット応答の喪失に対する完全な原子性・no-clobber は保証されません。
-- 宛先欄と Go to Path のリモート補完は `ssh://` / `od://` / `rc://` に対応し、最大3秒でタイムアウトします。補完時の SSH 認証は非対話で、OneDrive の期限切れトークンは更新しません。
+- 宛先欄と Go to Path のリモート補完は `ssh://` / `od://` / `rc://` に対応し、最大3秒でタイムアウトします。補完時の SSH 認証は非対話です。OneDrive の access token は期限切れ/5分前以内なら補完時にも refresh token で更新し、失敗時は抑止して再試行を抑えます（詳細は OneDrive の節）。
 - 衝突する既存項目は転送衝突画面で項目ごと（またはマーク / 一括）に 上書き / 別名保存 / スキップ を選びます。上書きは安全に識別・検証できる通常ファイル同士に限り、既存 symlink や型の異なる置換は上書きできません。別名は宛先バックエンドのファイル名規則で検証され、存在や別項目との衝突が判明した場合は選択を保持したまま再入力へ戻ります。移動でスキップした項目は元に残り、Tasks の完了表示と Task Details に skipped として表示されます。
 - 衝突待ちのタスクは Tasks に `[CONFLICT]` と表示され、Tasks の Enter / ダブルクリック、ステータスバーの通知・競合表示クリックから衝突画面を開き直せます。Ctrl+C で待機中のタスクをキャンセルでき、モーダルを閉じて開き直しても決定中の選択は保持されます。
 - 転送元のシンボリックリンクは拒否し、Local / SSH の宛先 symlink も上書き・削除しません。OneDrive / rclone の宛先上書き・中止時は上記の制限に従います。失敗・キャンセル時は、排他作成中の不完全なファイルを削除できた場合は削除し、それ以前に完了した項目やディレクトリは残ります。上書き中の不完全ファイルは残ります。移動元は全コピー完了後に削除しますが、削除中の失敗やキャンセルでは一部が残ることがあります。転送中の同時変更は避けてください（特に SSH の SFTP v3 は親ディレクトリや最終要素の置換を原子的に防げません）。
@@ -184,6 +184,7 @@ tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 - リモート監視と非対話の一括 Action は認証画面を開きません。追加認証が必要な場合は ssh-agent やユーザー設定の ControlMaster を利用するか、Action を対話モードにしてください
 - リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
 - 監視が予期せず停止した場合は警告します。自動再接続はせず、`R` で手動更新できます。ディレクトリ移動時には新しい監視を開始します
+- `--ssh` と `od://` / `rc://` を同時に指定した場合、`--ssh` を優先して SSH のリモートパスとして扱い、起動後のステータスバーに警告を表示します
 - SSH モード中の `Go to Path` は同じ接続先のリモートパスのみ指定できます。別ホスト・別バックエンドへは新しい tmado を起動してください
 
 #### OneDrive
@@ -201,6 +202,7 @@ auth_method = "device_flow"   # 現在は device_flow のみ対応
 client_id = "your-azure-app-client-id"
 tenant_id = "common"          # 組織専用ならテナント ID、個人アカウント中心なら consumers など
 # redirect_uri = "http://localhost:8080"  # 任意。device_flow では未使用（将来のブラウザ認可フロー用）
+refresh_backoff_secs = 30     # 一時エラー時の refresh 再試行抑止（秒）。Retry-After があれば優先
 ```
 
 ```bash
@@ -212,7 +214,10 @@ tmado --onedrive-auth
 認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json` に保存されます。`XDG_STATE_HOME` 未設定時は Linux では `~/.local/state/tmado/onedrive_token.json`、macOS では `~/Library/Application Support/tmado/onedrive_token.json` です（macOS では旧 `~/.local/state/tmado/onedrive_token.json` の既存トークンも読み込みます）。Unix では `0600` 権限で作成されます。
 
 - 起動のたびに再認証は不要です。トークンが有効ならそのまま利用します
-- アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します
+- アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します。通常の API アクセス・パス補完・バックエンド切り替えで共通のトークン状態を共有し、同時更新は1回に集約します
+- 一時的な refresh 失敗（ネットワーク・5xx・429 など）は `refresh_backoff_secs`（既定30秒）または `Retry-After` に従って再試行を抑止します。認証エラー（refresh token の失効など）はトークンファイルが更新されるまで再試行せず、access token がまだ有効な間は既存トークンを使い続けます
+- refresh 成功後にトークンファイルの保存に失敗した場合は、メモリ上の新トークンで継続し、警告を表示します
+- 外部で `tmado --onedrive-auth` を再実行してトークンファイルが更新された場合、抑止状態を解除して新しい access token を使用します
 - リフレッシュトークンは Microsoft Entra ID の既定では未使用90日で失効し、利用のたびに新しいトークンへ更新されます。ただしテナントポリシー・条件付きアクセス・ユーザーによる取り消しなどで早期に無効になることがあります
 - リフレッシュトークンが失効・削除された場合や認証情報を消した場合のみ、`tmado --onedrive-auth` で再認証してください
 
@@ -532,6 +537,7 @@ marquee_max_cycles = 2
 | `storage.onedrive.client_id` | `""` | Azure AD アプリのクライアント ID。認証・利用時に設定必須 |
 | `storage.onedrive.tenant_id` | `"common"` | Azure AD テナント ID |
 | `storage.onedrive.redirect_uri` | なし | 任意。`device_flow` では未使用（将来のブラウザ認可フロー用） |
+| `storage.onedrive.refresh_backoff_secs` | `30` | 一時的な OneDrive refresh 失敗後の再試行抑止秒数。`Retry-After` があれば優先 |
 | `storage.ssh.default_path` | `"."` | `--ssh` でパス省略時のリモート開始パス |
 | `storage.ssh.connect_timeout_ms` | `10000` | SSH 接続タイムアウト（ミリ秒、秒単位に切り上げ、0 は1秒、上限 2147483647000） |
 | `storage.ssh.keepalive_interval_sec` | `15` | keepalive 間隔（秒、0 で無効） |

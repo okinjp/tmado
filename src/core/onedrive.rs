@@ -13,8 +13,11 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 async fn bounded_range_response(
@@ -570,12 +573,413 @@ enum ItemTarget {
     Shared { entry: SharedEntry },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshFailureKind {
+    Transient,
+    Auth,
+}
+
+#[derive(Clone, Debug)]
+struct RefreshFailure {
+    kind: RefreshFailureKind,
+    retry_at: Option<Instant>,
+    message: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct OneDriveTokenError {
+    message: String,
+}
+
+impl fmt::Display for OneDriveTokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OneDriveTokenError {}
+
+pub(crate) fn is_suppressed_token_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<OneDriveTokenError>().is_some()
+}
+
+#[derive(Deserialize)]
+struct RefreshTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+struct OneDriveTokenStore {
+    auth_client: OneDriveAuthClient,
+    token_path: Option<PathBuf>,
+    http_client: Client,
+    token_data: RwLock<TokenData>,
+    file_bytes: Mutex<Option<Vec<u8>>>,
+    failure: Mutex<Option<RefreshFailure>>,
+    in_flight: Mutex<Option<watch::Receiver<u64>>>,
+    backoff_secs: Mutex<u64>,
+}
+
+static TOKEN_STORE_REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<OneDriveTokenStore>>>> =
+    OnceLock::new();
+
+fn token_store_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    })
+}
+
+fn shared_token_store(
+    token_data: TokenData,
+    auth_client: OneDriveAuthClient,
+    token_path: Option<PathBuf>,
+    backoff_secs: u64,
+) -> Arc<OneDriveTokenStore> {
+    let Some(path) = token_path.as_ref() else {
+        return Arc::new(OneDriveTokenStore::new(
+            token_data,
+            auth_client,
+            None,
+            backoff_secs,
+        ));
+    };
+    let key = token_store_key(path);
+    let registry = TOKEN_STORE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut stores = registry.lock().unwrap();
+    if let Some(store) = stores.get(&key).cloned() {
+        store.set_backoff_secs(backoff_secs);
+        return store;
+    }
+    let store = Arc::new(OneDriveTokenStore::new(
+        token_data,
+        auth_client,
+        token_path,
+        backoff_secs,
+    ));
+    stores.insert(key, Arc::clone(&store));
+    store
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    if let Ok(deadline) = chrono::DateTime::parse_from_rfc2822(value) {
+        let remaining = deadline
+            .with_timezone(&Utc)
+            .signed_duration_since(Utc::now());
+        if remaining <= chrono::Duration::zero() {
+            return Some(Duration::ZERO);
+        }
+        return remaining.to_std().ok();
+    }
+    None
+}
+
+fn classify_refresh_failure(
+    status: reqwest::StatusCode,
+    error_code: Option<&str>,
+) -> RefreshFailureKind {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return RefreshFailureKind::Transient;
+    }
+    match error_code {
+        Some("server_error") | Some("temporarily_unavailable") => RefreshFailureKind::Transient,
+        _ => RefreshFailureKind::Auth,
+    }
+}
+
+impl OneDriveTokenStore {
+    fn new(
+        token_data: TokenData,
+        auth_client: OneDriveAuthClient,
+        token_path: Option<PathBuf>,
+        backoff_secs: u64,
+    ) -> Self {
+        let file_bytes = token_path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok());
+        let http_client = auth::oauth_http_client().unwrap_or_else(|_| Client::new());
+        Self {
+            auth_client,
+            token_path,
+            http_client,
+            token_data: RwLock::new(token_data),
+            file_bytes: Mutex::new(file_bytes),
+            failure: Mutex::new(None),
+            in_flight: Mutex::new(None),
+            backoff_secs: Mutex::new(backoff_secs),
+        }
+    }
+
+    fn set_backoff_secs(&self, backoff_secs: u64) {
+        *self.backoff_secs.lock().unwrap() = backoff_secs;
+    }
+
+    fn apply_external_token_bytes(&self, bytes: Vec<u8>) -> bool {
+        let parsed = serde_json::from_slice::<TokenData>(&bytes);
+        match parsed {
+            Ok(data) => {
+                *self.token_data.write().unwrap() = data;
+                *self.failure.lock().unwrap() = None;
+                *self.file_bytes.lock().unwrap() = Some(bytes);
+                true
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to parse updated OneDrive token file {:?}: {}",
+                    self.token_path,
+                    error
+                );
+                *self.file_bytes.lock().unwrap() = Some(bytes);
+                false
+            }
+        }
+    }
+
+    fn sync_external_token_file(&self) -> bool {
+        let Some(path) = self.token_path.as_ref() else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let unchanged = self
+            .file_bytes
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|current| current == bytes.as_slice());
+        if unchanged {
+            return false;
+        }
+        self.apply_external_token_bytes(bytes);
+        true
+    }
+
+    fn external_file_changed_since(&self, before: &Option<Vec<u8>>) -> bool {
+        let Some(path) = self.token_path.as_ref() else {
+            return false;
+        };
+        let current = std::fs::read(path).ok();
+        if &current == before {
+            return false;
+        }
+        if let Some(bytes) = current {
+            self.apply_external_token_bytes(bytes);
+        } else {
+            *self.file_bytes.lock().unwrap() = None;
+        }
+        true
+    }
+
+    fn record_failure(
+        &self,
+        kind: RefreshFailureKind,
+        retry_after: Option<Duration>,
+        message: String,
+    ) {
+        let retry_at = match kind {
+            RefreshFailureKind::Auth => None,
+            RefreshFailureKind::Transient => Some(
+                Instant::now()
+                    + retry_after
+                        .unwrap_or_else(|| Duration::from_secs(*self.backoff_secs.lock().unwrap())),
+            ),
+        };
+        *self.failure.lock().unwrap() = Some(RefreshFailure {
+            kind,
+            retry_at,
+            message,
+        });
+    }
+
+    async fn refresh_token_task(self: Arc<Self>, refresh_token: String) {
+        let before = self
+            .token_path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok());
+        let token_url = self.auth_client.token_uri().url().clone();
+        let client_id = self.auth_client.client_id().as_str().to_string();
+        let sent = self
+            .http_client
+            .post(token_url)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+                ("client_id", client_id.as_str()),
+            ])
+            .send()
+            .await;
+        if self.external_file_changed_since(&before) {
+            return;
+        }
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_failure(
+                    RefreshFailureKind::Transient,
+                    None,
+                    format!("Failed to refresh token: {}", error),
+                );
+                return;
+            }
+        };
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let parsed: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+            let error_code = parsed
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            let kind = classify_refresh_failure(status, error_code.as_deref());
+            let mut message = format!("Failed to refresh token: {}", status);
+            if let Some(code) = error_code.as_deref() {
+                message.push(' ');
+                message.push_str(code);
+            }
+            if let Some(description) = parsed
+                .as_ref()
+                .and_then(|value| value.get("error_description"))
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+            {
+                message.push_str(": ");
+                message.push_str(description);
+            } else if !parsed.is_some() && !body.trim().is_empty() {
+                message.push_str(": ");
+                message.push_str(body.trim());
+            }
+            self.record_failure(kind, retry_after, message);
+            return;
+        }
+        let parsed: RefreshTokenResponse = match serde_json::from_str(&body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.record_failure(
+                    RefreshFailureKind::Transient,
+                    None,
+                    format!("Failed to parse token refresh response: {}", error),
+                );
+                return;
+            }
+        };
+        let new_expiry = parsed
+            .expires_in
+            .and_then(|seconds| chrono::Duration::from_std(Duration::from_secs(seconds)).ok())
+            .map(|duration| Utc::now() + duration);
+        let old_refresh = self.token_data.read().unwrap().refresh_token.clone();
+        let new_data = TokenData {
+            access_token: parsed.access_token,
+            refresh_token: parsed.refresh_token.or(old_refresh),
+            expiry: new_expiry,
+        };
+        *self.token_data.write().unwrap() = new_data.clone();
+        *self.failure.lock().unwrap() = None;
+        if let Some(path) = self.token_path.as_ref() {
+            match save_token(path, &new_data) {
+                Ok(()) => {
+                    *self.file_bytes.lock().unwrap() = std::fs::read(path).ok();
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Failed to save refreshed OneDrive token to {:?}: {}",
+                        path,
+                        error
+                    );
+                }
+            }
+        }
+    }
+
+    async fn get_valid_token(self: &Arc<Self>) -> Result<String> {
+        loop {
+            self.sync_external_token_file();
+            let (access_token, refresh_token, expiry) = {
+                let data = self.token_data.read().unwrap();
+                (
+                    data.access_token.clone(),
+                    data.refresh_token.clone(),
+                    data.expiry,
+                )
+            };
+            let Some(expiry) = expiry else {
+                return Ok(access_token);
+            };
+            let now = Utc::now();
+            if expiry > now + chrono::Duration::minutes(5) {
+                return Ok(access_token);
+            }
+            let failure = self.failure.lock().unwrap().clone();
+            if let Some(failure) = failure {
+                let suppressed = match failure.kind {
+                    RefreshFailureKind::Auth => true,
+                    RefreshFailureKind::Transient => {
+                        failure.retry_at.is_some_and(|at| Instant::now() < at)
+                    }
+                };
+                if suppressed {
+                    // Auth failures are suppressed until the token file changes,
+                    // but a still-valid access token can continue to be used.
+                    if failure.kind == RefreshFailureKind::Auth && expiry > now {
+                        return Ok(access_token);
+                    }
+                    return Err(anyhow::Error::new(OneDriveTokenError {
+                        message: failure.message,
+                    }));
+                }
+                *self.failure.lock().unwrap() = None;
+            }
+            let Some(refresh_token) = refresh_token else {
+                anyhow::bail!("OneDrive access token expired and no refresh token is available");
+            };
+            let rx = {
+                let mut in_flight = self.in_flight.lock().unwrap();
+                if let Some(rx) = in_flight.as_ref() {
+                    rx.clone()
+                } else {
+                    let (tx, rx) = watch::channel(0u64);
+                    *in_flight = Some(rx.clone());
+                    let store = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let worker = Arc::clone(&store);
+                        worker.refresh_token_task(refresh_token).await;
+                        store.in_flight.lock().unwrap().take();
+                        let _ = tx.send(1);
+                    });
+                    rx
+                }
+            };
+            let mut rx = rx;
+            if rx.changed().await.is_err() {
+                *self.in_flight.lock().unwrap() = None;
+                anyhow::bail!("OneDrive token refresh task stopped unexpectedly");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OneDriveBackend {
     client: Client,
-    token_data: Arc<RwLock<TokenData>>,
-    auth_client: OneDriveAuthClient,
-    token_path: Option<PathBuf>,
+    token_store: Arc<OneDriveTokenStore>,
     base_url: String,
     sites: Arc<RwLock<Vec<SiteEntry>>>,
     site_drives: Arc<RwLock<HashMap<String, Vec<DriveEntry>>>>,
@@ -592,9 +996,7 @@ impl OneDriveBackend {
     ) -> Self {
         Self {
             client: Client::new(),
-            token_data: Arc::new(RwLock::new(token_data)),
-            auth_client,
-            token_path,
+            token_store: shared_token_store(token_data, auth_client, token_path, 30),
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
             sites: Arc::new(RwLock::new(Vec::new())),
             site_drives: Arc::new(RwLock::new(HashMap::new())),
@@ -602,6 +1004,11 @@ impl OneDriveBackend {
             me_drive_id: Arc::new(RwLock::new(None)),
             me_drive_type: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn with_refresh_backoff_secs(self, backoff_secs: u64) -> Self {
+        self.token_store.set_backoff_secs(backoff_secs);
+        self
     }
 
     #[cfg(test)]
@@ -1892,68 +2299,7 @@ impl OneDriveBackend {
     }
 
     async fn get_valid_token(&self) -> Result<String> {
-        let (access_token, refresh_token, expiry) = {
-            let data = self.token_data.read().unwrap();
-            (
-                data.access_token.clone(),
-                data.refresh_token.clone(),
-                data.expiry,
-            )
-        };
-
-        if let Some(exp) = expiry {
-            if exp > Utc::now() + chrono::Duration::minutes(5) {
-                return Ok(access_token);
-            }
-        } else {
-            return Ok(access_token);
-        }
-
-        if let Some(refresh) = refresh_token {
-            use oauth2::TokenResponse;
-            let http_client = auth::oauth_http_client()?;
-            let token_res = self
-                .auth_client
-                .exchange_refresh_token(&oauth2::RefreshToken::new(refresh))
-                .request_async(&http_client)
-                .await
-                .context("Failed to refresh token")?;
-
-            let new_access = token_res.access_token().secret().to_string();
-            let new_refresh = token_res.refresh_token().map(|r| r.secret().to_string());
-            let new_expiry = token_res
-                .expires_in()
-                .and_then(|d| chrono::Duration::from_std(d).ok())
-                .map(|d| Utc::now() + d);
-
-            let new_data = TokenData {
-                access_token: new_access.clone(),
-                refresh_token: new_refresh.or({
-                    let data = self.token_data.read().unwrap();
-                    data.refresh_token.clone()
-                }),
-                expiry: new_expiry,
-            };
-
-            {
-                let mut data = self.token_data.write().unwrap();
-                *data = new_data.clone();
-            }
-
-            if let Some(path) = &self.token_path {
-                if let Err(error) = save_token(path, &new_data) {
-                    log::warn!(
-                        "Failed to save refreshed OneDrive token to {:?}: {}",
-                        path,
-                        error
-                    );
-                }
-            }
-
-            Ok(new_access)
-        } else {
-            anyhow::bail!("OneDrive access token expired and no refresh token is available")
-        }
+        self.token_store.get_valid_token().await
     }
 }
 
@@ -3854,6 +4200,265 @@ mod tests {
         writer.finish().await?;
         server.verify().await;
         session.close().await;
+        Ok(())
+    }
+
+    fn test_auth_client_with_token_url(token_url: String) -> OneDriveAuthClient {
+        BasicClient::new(ClientId::new("test-client".to_string()))
+            .set_auth_uri(AuthUrl::new("https://example.invalid/authorize".to_string()).unwrap())
+            .set_token_uri(TokenUrl::new(token_url).unwrap())
+            .set_device_authorization_url(
+                DeviceAuthorizationUrl::new("https://example.invalid/device".to_string()).unwrap(),
+            )
+    }
+
+    fn expired_token(refresh_token: Option<&str>) -> TokenData {
+        TokenData {
+            access_token: "old-access".to_string(),
+            refresh_token: refresh_token.map(str::to_string),
+            expiry: Some(Utc::now() - chrono::Duration::hours(1)),
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_token_refreshes_once_and_shared_instances_use_new_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = expired_token(Some("refresh-1"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=refresh-1"))
+            .and(body_string_contains("client_id=test-client"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token":"new-access",
+                "refresh_token":"refresh-2",
+                "expires_in":3600,
+                "token_type":"Bearer"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old.clone(), auth.clone(), Some(token_path.clone()));
+        assert_eq!(backend.get_valid_token().await?, "new-access");
+
+        let second = OneDriveBackend::new(old, auth, Some(token_path.clone()));
+        assert_eq!(second.get_valid_token().await?, "new-access");
+        server.verify().await;
+        let saved = load_token(&token_path)?;
+        assert_eq!(saved.access_token, "new-access");
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-2"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_failure_honors_retry_after_and_external_token_update() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = expired_token(Some("refresh-1"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "120")
+                    .set_body_json(serde_json::json!({
+                        "error":"temporarily_unavailable",
+                        "error_description":"try later"
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old.clone(), auth.clone(), Some(token_path.clone()))
+            .with_refresh_backoff_secs(1);
+        let first = backend
+            .get_valid_token()
+            .await
+            .expect_err("transient failure");
+        assert!(first.to_string().contains("429"));
+        drop(backend);
+        // A new backend instance (as created by completion/navigation) must
+        // share the same suppression state.
+        let backend = OneDriveBackend::new(old, auth, Some(token_path.clone()));
+        let second = backend
+            .get_valid_token()
+            .await
+            .expect_err("suppressed failure");
+        assert!(second.to_string().contains("429"));
+
+        let updated = TokenData {
+            access_token: "reauthed-access".to_string(),
+            refresh_token: Some("reauthed-refresh".to_string()),
+            expiry: Some(Utc::now() + chrono::Duration::hours(1)),
+        };
+        save_token(&token_path, &updated)?;
+        assert_eq!(backend.get_valid_token().await?, "reauthed-access");
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_refresh_failure_keeps_valid_access_token_and_suppresses_until_file_update(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = TokenData {
+            access_token: "still-valid".to_string(),
+            refresh_token: Some("revoked-refresh".to_string()),
+            expiry: Some(Utc::now() + chrono::Duration::minutes(3)),
+        };
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error":"invalid_grant",
+                "error_description":"refresh token revoked"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old, auth, Some(token_path.clone()));
+        assert_eq!(backend.get_valid_token().await?, "still-valid");
+        assert_eq!(backend.get_valid_token().await?, "still-valid");
+
+        let updated = TokenData {
+            access_token: "new-access".to_string(),
+            refresh_token: Some("new-refresh".to_string()),
+            expiry: Some(Utc::now() + chrono::Duration::hours(1)),
+        };
+        save_token(&token_path, &updated)?;
+        assert_eq!(backend.get_valid_token().await?, "new-access");
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_auth_refresh_failure_returns_error_without_retries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = expired_token(Some("revoked-refresh"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error":"invalid_grant",
+                "error_description":"refresh token revoked"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old, auth, Some(token_path));
+        let first = backend.get_valid_token().await.expect_err("auth failure");
+        assert!(first.to_string().contains("invalid_grant"));
+        let second = backend
+            .get_valid_token()
+            .await
+            .expect_err("suppressed auth failure");
+        assert!(second.to_string().contains("invalid_grant"));
+        server.verify().await;
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_header_parses_seconds_and_http_date() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "15".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(15)));
+        let future = Utc::now() + chrono::Duration::seconds(60);
+        let formatted = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        headers.insert(reqwest::header::RETRY_AFTER, formatted.parse().unwrap());
+        let parsed = parse_retry_after(&headers).expect("http date");
+        assert!(parsed <= Duration::from_secs(60));
+        assert!(parsed >= Duration::from_secs(55));
+        headers.insert(reqwest::header::RETRY_AFTER, "not-a-date".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_failure_keeps_new_token_in_memory_and_disk_remains_old() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let token_dir = dir.path().join("state");
+        std::fs::create_dir_all(&token_dir)?;
+        let token_path = token_dir.join("token.json");
+        let old = expired_token(Some("refresh-1"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token":"memory-access",
+                "refresh_token":"refresh-2",
+                "expires_in":3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old, auth, Some(token_path.clone()));
+        std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o500))?;
+        let result = backend.get_valid_token().await;
+        let second = backend.get_valid_token().await;
+        std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o700))?;
+        assert_eq!(result?, "memory-access");
+        assert_eq!(second?, "memory-access");
+        let saved = load_token(&token_path)?;
+        assert_eq!(saved.access_token, "old-access");
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_completion_waiter_does_not_cancel_refresh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token.json");
+        let old = expired_token(Some("refresh-1"));
+        save_token(&token_path, &old)?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(100))
+                    .set_body_json(serde_json::json!({
+                        "access_token":"background-access",
+                        "refresh_token":"refresh-2",
+                        "expires_in":3600
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = test_auth_client_with_token_url(format!("{}/token", server.uri()));
+        let backend = OneDriveBackend::new(old, auth, Some(token_path.clone()));
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(10), backend.get_valid_token()).await;
+        assert!(timed_out.is_err());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if load_token(&token_path)?.access_token == "background-access" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background refresh expired"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(backend.get_valid_token().await?, "background-access");
+        server.verify().await;
         Ok(())
     }
 }

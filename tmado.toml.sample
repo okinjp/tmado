@@ -34,6 +34,8 @@ client_id = ""
 tenant_id = "common"
 # Optional: reserved for future browser authorization flows; not used by device_flow.
 # redirect_uri = "http://localhost:8080"
+# Backoff in seconds after a transient token refresh failure (Retry-After takes precedence).
+refresh_backoff_secs = 30
 
 [storage.ssh]
 # Starting remote path for --ssh without an explicit path ("." = remote home)

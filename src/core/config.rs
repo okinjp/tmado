@@ -339,6 +339,10 @@ pub struct OneDriveConfig {
     /// authorization-code/browser flows.
     #[serde(default)]
     pub redirect_uri: Option<String>,
+    /// Backoff applied after a transient token-refresh failure. Retry-After
+    /// from the OAuth server takes precedence when present.
+    #[serde(default = "default_onedrive_refresh_backoff_secs")]
+    pub refresh_backoff_secs: u64,
 }
 
 impl Default for OneDriveConfig {
@@ -348,8 +352,13 @@ impl Default for OneDriveConfig {
             client_id: default_onedrive_client_id(),
             tenant_id: default_onedrive_tenant_id(),
             redirect_uri: None,
+            refresh_backoff_secs: default_onedrive_refresh_backoff_secs(),
         }
     }
+}
+
+fn default_onedrive_refresh_backoff_secs() -> u64 {
+    30
 }
 
 fn default_onedrive_client_id() -> String {
@@ -1114,6 +1123,7 @@ mod tests {
         assert_eq!(config.storage.onedrive.auth_method.as_str(), "device_flow");
         assert!(config.storage.onedrive.redirect_uri.is_none());
         assert_eq!(config.storage.onedrive.configured_redirect_uri(), None);
+        assert_eq!(config.storage.onedrive.refresh_backoff_secs, 30);
 
         let parsed: Config = toml::from_str(
             r#"
@@ -1122,9 +1132,11 @@ mod tests {
             client_id = "client-id"
             tenant_id = "common"
             redirect_uri = "http://localhost:8080"
+            refresh_backoff_secs = 5
             "#,
         )
         .unwrap();
+        assert_eq!(parsed.storage.onedrive.refresh_backoff_secs, 5);
         assert_eq!(
             parsed.storage.onedrive.auth_method,
             OneDriveAuthMethod::DeviceFlow

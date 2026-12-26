@@ -450,14 +450,10 @@ struct OpenedLocation {
 }
 
 fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocation> {
-    open_non_ssh_location_impl(path_str, config, false)
+    open_non_ssh_location_impl(path_str, config)
 }
 
-fn open_non_ssh_location_impl(
-    path_str: &str,
-    config: &Config,
-    read_only: bool,
-) -> Result<OpenedLocation> {
+fn open_non_ssh_location_impl(path_str: &str, config: &Config) -> Result<OpenedLocation> {
     let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str
         .starts_with("od://")
     {
@@ -470,17 +466,13 @@ fn open_non_ssh_location_impl(
         let token_path = crate::core::onedrive::existing_token_path().ok_or_else(|| {
             anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)")
         })?;
-        let mut token_data = if token_path.exists() {
+        let token_data = if token_path.exists() {
             crate::core::onedrive::load_token(&token_path)?
         } else {
             anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
         };
-        if read_only {
-            token_data.refresh_token = None;
-        }
-        let token_save_path = (!read_only).then(|| {
-            crate::core::onedrive::default_token_path().unwrap_or_else(|| token_path.clone())
-        });
+        let token_save_path =
+            Some(crate::core::onedrive::default_token_path().unwrap_or_else(|| token_path.clone()));
         let auth_client = crate::core::onedrive::auth::create_client(
             config
                 .storage
@@ -491,11 +483,14 @@ fn open_non_ssh_location_impl(
             config.storage.onedrive.configured_redirect_uri()
         )?;
         (
-            Arc::new(crate::core::onedrive::OneDriveBackend::new(
-                token_data,
-                auth_client,
-                token_save_path,
-            )),
+            Arc::new(
+                crate::core::onedrive::OneDriveBackend::new(
+                    token_data,
+                    auth_client,
+                    token_save_path,
+                )
+                .with_refresh_backoff_secs(config.storage.onedrive.refresh_backoff_secs),
+            ),
             relative_path,
             "OneDrive".to_string(),
         )
@@ -623,6 +618,26 @@ async fn open_ssh_location(
         ssh_connection: Some(spec),
         ssh_home: Some(home),
     })
+}
+
+pub(crate) fn ssh_remote_backend_warning(
+    path_str: &str,
+    ssh_cli: &SshCliOptions,
+) -> Option<String> {
+    if ssh_cli.destination.is_none() {
+        return None;
+    }
+    let backend = if path_str.starts_with("od://") {
+        "OneDrive"
+    } else if path_str.starts_with("rc://") {
+        "rclone"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "--ssh is set: treating {} as an SSH remote path, not {}",
+        path_str, backend
+    ))
 }
 
 async fn open_start_location(
@@ -778,6 +793,7 @@ impl App {
     ) -> Result<Self> {
         log::debug!("App::new called with path: {:?}", path);
         let path_str = path.to_string_lossy().to_string();
+        let startup_warning = ssh_remote_backend_warning(&path_str, &ssh_cli);
         let previewer_registry = PreviewerRegistry::load(
             config_path.as_deref(),
             Config::user_config_path().as_deref(),
@@ -1054,6 +1070,9 @@ impl App {
             last_slideshow_tick: Instant::now(),
         };
         app.refresh_entries().await?;
+        if let Some(warning) = startup_warning {
+            app.notify(NotificationLevel::Warning, warning);
+        }
         app.tabs.push(app.snapshot_tab(1));
         Ok(app)
     }
@@ -7596,7 +7615,7 @@ impl App {
                 true,
             ));
         }
-        let opened = open_non_ssh_location_impl(prefix, &self.config, true).ok()?;
+        let opened = open_non_ssh_location_impl(prefix, &self.config).ok()?;
         Some((
             opened.backend,
             crate::tui::path_input::PathQuery {
@@ -7696,7 +7715,7 @@ impl App {
         let mut is_local_fs =
             self.ssh_connection.is_none() && self.backend.kind() == BackendKind::Local;
         let mut ssh_uri = false;
-        let mut read_only_onedrive = false;
+        let mut open_onedrive_backend = false;
         let query = if input.starts_with("tab://") {
             if !WORKSPACE_TABS_ENABLED {
                 return;
@@ -7717,8 +7736,6 @@ impl App {
                     spec,
                     &self.config.storage.ssh,
                 ));
-            } else if backend.kind() == BackendKind::OneDrive {
-                read_only_onedrive = true;
             }
             is_local_fs = backend.kind() == BackendKind::Local;
             let base = if index == self.active_tab {
@@ -7747,7 +7764,7 @@ impl App {
                 format!("od://{dir}/")
             };
             is_local_fs = false;
-            read_only_onedrive = true;
+            open_onedrive_backend = true;
             Some(crate::tui::path_input::PathQuery {
                 actual_dir: PathBuf::from("/").join(dir),
                 partial: partial.to_string(),
@@ -7770,8 +7787,6 @@ impl App {
                     spec,
                     &self.config.storage.ssh,
                 ));
-            } else if backend.kind() == BackendKind::OneDrive {
-                read_only_onedrive = true;
             }
             build_path_query(&input, &self.current_dir, home.as_deref())
         };
@@ -7815,9 +7830,9 @@ impl App {
                         Err(error) => Err(format!("Path completion failed: {}", error)),
                     }
                 } else {
-                    let backend = if read_only_onedrive {
+                    let backend = if open_onedrive_backend {
                         match tokio::task::spawn_blocking(move || {
-                            open_non_ssh_location_impl("od://", &config, true)
+                            open_non_ssh_location_impl("od://", &config)
                         })
                         .await
                         {
@@ -7852,12 +7867,16 @@ impl App {
                             Ok(suggestions)
                         }
                         Err(error) => {
-                            let text = format!("{:#}", error);
-                            let lower = text.to_ascii_lowercase();
-                            if lower.contains("no such file") || lower.contains("not found") {
+                            if crate::core::onedrive::is_suppressed_token_error(&error) {
                                 Ok(Vec::new())
                             } else {
-                                Err(text)
+                                let text = format!("{:#}", error);
+                                let lower = text.to_ascii_lowercase();
+                                if lower.contains("no such file") || lower.contains("not found") {
+                                    Ok(Vec::new())
+                                } else {
+                                    Err(text)
+                                }
                             }
                         }
                     }
