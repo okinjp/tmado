@@ -219,7 +219,11 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/task-failure-interactive-design.md`](docs/task-failure-interactive-design.md) | タスク失敗詳細、対話 Action、終了復元 |
 | [`docs/task-search-pane-ui-design.md`](docs/task-search-pane-ui-design.md) | Search Results / Tasks のペイン操作 |
 | [`docs/ui-mouse-terminal-design.md`](docs/ui-mouse-terminal-design.md) | マウス操作、Preview/Edit、Guide、狭い画面対応 |
-| [`docs/v0.2.0-tabs-cross-backend-design.md`](docs/v0.2.0-tabs-cross-backend-design.md) | タブ、宛先補完、バックエンド間転送の設計と実装上の制限 |
+| [`docs/action-form-source-header-design.md`](docs/action-form-source-header-design.md) | ActionForm ソースヘッダ表示の将来設計（Backend Operation 限定） |
+| [`docs/action-placeholders-design.md`](docs/action-placeholders-design.md) | パス値・Action プレースホルダー（`source` / `destination` URI・path）の設計 |
+| [`docs/backend-transfer-design.md`](docs/backend-transfer-design.md) | ストレージバックエンド間転送、衝突解決、排他作成・上書き・中止時の制限 |
+| [`docs/shared-selection-preview-design.md`](docs/shared-selection-preview-design.md) | 衝突・重複画面の選択/プレビュー UI 共通化、手動プレビュー、クロスバックエンド重複の将来設計 |
+| [`docs/tabs-design.md`](docs/tabs-design.md) | 複数タブ、タブ間転送、`tab://` 仮想ストレージ参照の将来設計（v0.1.4 では無効） |
 
 ## 既知の制約・未完了項目
 
@@ -227,7 +231,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 - `delete_marked` / `mark_smart` はまだ UI 上で直接 await しており、`TaskKind::DeleteFiles` / `TaskKind::SmartMark` への統合が未完了（`docs/loading-indicators-design.md` §4）
 - Terminal/Edit 開始時のプレースホルダ、起動時 SSH 接続メッセージは未実装
-- v0.1.4 は単一ワークスペース固定で、タブ UI と `tab://` は無効（v0.2.0 で有効化予定）。URI（`ssh://` / `od://` / `rc://`）宛ての Copy/Move は共通コーディネーターを使用し、転送先は Local / SSH / rclone / OneDrive に対応。rclone は一時ファイル + `moveto` の best-effort で原子的 no-clobber 保証なし、OneDrive は upload session の `conflictBehavior=fail` / `If-Match` / `deferCommit` + 明示コミット / 中止時 `DELETE` を使うが、session 作成後の同時変更や最終応答喪失に対する完全な原子性は Graph が保証しない。URI 宛ての sudo は拒否し、Action の `overwrite` 設定は自動適用せず衝突画面で解決する。通常パス Action は従来のバックエンド操作と PTY sudo を維持し、SSH/SFTP v3 の上書きは親ディレクトリ置換を原子的に防げない
+- v0.1.4 は単一ワークスペース固定で、タブ UI と `tab://` は無効（将来設計は `docs/tabs-design.md`）。URI（`ssh://` / `od://` / `rc://`）宛ての Copy/Move は共通コーディネーターを使用し、転送先は Local / SSH / rclone / OneDrive に対応。rclone は一時ファイル + `moveto` の best-effort で原子的 no-clobber 保証なし、OneDrive は upload session の `conflictBehavior=fail` / `If-Match` / `deferCommit` + 明示コミット / 中止時 `DELETE` を使うが、session 作成後の同時変更や最終応答喪失に対する完全な原子性は Graph が保証しない。URI 宛ての sudo は拒否し、Action の `overwrite` 設定は自動適用せず衝突画面で解決する。通常パス Action は従来のバックエンド操作と PTY sudo を維持し、SSH/SFTP v3 の上書きは親ディレクトリ置換を原子的に防げない
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
 - Windows は未対応。macOS など Unix 系もリリース前にビルド確認が必要
 - 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）
