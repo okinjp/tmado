@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     buffer::CellDiffOption,
@@ -35,16 +35,17 @@ use crate::core::{
     terminal::TerminalSession,
     ActionRunner, BackendKind, BackendOperationKind, CopyOptions, DuplicateDetector, FileMetadata,
     FileOperationArgs, MoveOptions, OperationContext, ProgressUpdate, SearchEngine, StorageBackend,
-    TaskData,
+    StorageLocation, TaskData,
 };
 use crate::tui::events::PreviewStage;
 use crate::tui::handler::InputControl;
 use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::notifications::{NotificationCenter, NotificationLevel};
 use crate::tui::path_input::{
-    backend_path_suggestions, build_path_query, clamp_char_boundary, input_cursor_layout,
-    local_path_suggestions, next_char_boundary, prev_char_boundary, recent_path_suggestions,
-    record_recent_path, ssh_host_suggestions, PathSuggestion,
+    backend_path_suggestions, bounded_completion, build_path_query, clamp_char_boundary,
+    input_cursor_layout, local_path_suggestions, next_char_boundary, parse_tab_path,
+    prev_char_boundary, recent_path_suggestions, record_recent_path, ssh_host_suggestions,
+    tab_label, PathSuggestion,
 };
 use crate::tui::preview_service::{
     build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey, PreviewImage,
@@ -168,7 +169,59 @@ pub enum PreviewPaneMode {
     Edit,
 }
 
+#[derive(Clone)]
+pub struct WorkspaceTab {
+    pub id: u64,
+    pub backend_instance_id: u64,
+    pub backend: Arc<dyn StorageBackend>,
+    pub current_dir: PathBuf,
+    pub start_dir: PathBuf,
+    pub ssh_connection: Option<SshConnectionSpec>,
+    pub ssh_home: Option<PathBuf>,
+    pub backend_label: String,
+    pub entries: Vec<FileMetadata>,
+    pub directory_entries: Vec<FileMetadata>,
+    pub directory_entries_dir: Option<PathBuf>,
+    pub name_filter: String,
+    pub table_state: TableState,
+    pub selected_paths: HashSet<PathBuf>,
+    pub marked_paths: HashSet<PathBuf>,
+    pub sort_by: SortBy,
+    pub sort_direction: SortDirection,
+    dirty: bool,
+}
+
+struct QueuedBackend {
+    backend: Arc<dyn StorageBackend>,
+    ssh: Option<SshConnectionSpec>,
+}
+
+struct TabTransfer {
+    destination: Arc<dyn StorageBackend>,
+    directory: PathBuf,
+    move_items: bool,
+}
+
+pub struct PendingTransferConflicts {
+    pub(crate) conflicts: Vec<crate::core::transfer::TransferConflict>,
+    pub(crate) prompt: crate::tui::components::transfer_conflicts::TransferConflicts,
+    pub(crate) reply: tokio::sync::oneshot::Sender<Vec<crate::core::transfer::ConflictDecision>>,
+}
+
 pub struct App {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_tab: usize,
+    next_tab_id: u64,
+    pub backend_instance_id: u64,
+    next_backend_instance_id: u64,
+    pub tab_bar_hits: Vec<(Rect, usize)>,
+    queued_backends: HashMap<TaskId, QueuedBackend>,
+    pending_transfers: HashMap<TaskId, TabTransfer>,
+    pub(crate) transfer_conflicts: HashMap<TaskId, PendingTransferConflicts>,
+    pub(crate) active_transfer_conflicts: Option<TaskId>,
+    pub(crate) reopen_transfer_conflicts: Option<TaskId>,
+    task_origins: HashMap<TaskId, u64>,
+    task_destinations: HashMap<TaskId, u64>,
     pub current_dir: PathBuf,
     pub start_dir: PathBuf,
     pub entries: Vec<FileMetadata>,
@@ -392,6 +445,14 @@ struct OpenedLocation {
 }
 
 fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocation> {
+    open_non_ssh_location_impl(path_str, config, false)
+}
+
+fn open_non_ssh_location_impl(
+    path_str: &str,
+    config: &Config,
+    read_only: bool,
+) -> Result<OpenedLocation> {
     let (backend, start_path, label): (Arc<dyn StorageBackend>, PathBuf, String) = if path_str
         .starts_with("od://")
     {
@@ -404,13 +465,17 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
         let token_path = crate::core::onedrive::existing_token_path().ok_or_else(|| {
             anyhow::anyhow!("Cannot determine OneDrive token path (set XDG_STATE_HOME or HOME)")
         })?;
-        let token_data = if token_path.exists() {
+        let mut token_data = if token_path.exists() {
             crate::core::onedrive::load_token(&token_path)?
         } else {
             anyhow::bail!("OneDrive not authenticated. Run `tmado --onedrive-auth` first.")
         };
-        let token_save_path =
-            crate::core::onedrive::default_token_path().unwrap_or_else(|| token_path.clone());
+        if read_only {
+            token_data.refresh_token = None;
+        }
+        let token_save_path = (!read_only).then(|| {
+            crate::core::onedrive::default_token_path().unwrap_or_else(|| token_path.clone())
+        });
         let auth_client = crate::core::onedrive::auth::create_client(
             config
                 .storage
@@ -424,7 +489,7 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
             Arc::new(crate::core::onedrive::OneDriveBackend::new(
                 token_data,
                 auth_client,
-                Some(token_save_path),
+                token_save_path,
             )),
             relative_path,
             "OneDrive".to_string(),
@@ -435,6 +500,13 @@ fn open_non_ssh_location(path_str: &str, config: &Config) -> Result<OpenedLocati
             .splitn(2, '/')
             .collect();
         let remote = parts[0].to_string();
+        anyhow::ensure!(
+            !remote.is_empty()
+                && !remote.starts_with('-')
+                && !remote.contains(':')
+                && !remote.chars().any(char::is_control),
+            "Invalid rclone remote"
+        );
         let relative_path = PathBuf::from(parts.get(1).unwrap_or(&""));
         (
             Arc::new(crate::core::rclone::RcloneBackend::new(remote)),
@@ -841,6 +913,19 @@ impl App {
         let task_manager = TaskManager::new(&final_config.tasks);
 
         let mut app = Self {
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 2,
+            backend_instance_id: 1,
+            next_backend_instance_id: 2,
+            tab_bar_hits: Vec::new(),
+            queued_backends: HashMap::new(),
+            pending_transfers: HashMap::new(),
+            transfer_conflicts: HashMap::new(),
+            active_transfer_conflicts: None,
+            reopen_transfer_conflicts: None,
+            task_origins: HashMap::new(),
+            task_destinations: HashMap::new(),
             current_dir: start_path.clone(),
             start_dir: start_path,
             entries: Vec::new(),
@@ -964,7 +1049,156 @@ impl App {
             last_slideshow_tick: Instant::now(),
         };
         app.refresh_entries().await?;
+        app.tabs.push(app.snapshot_tab(1));
         Ok(app)
+    }
+
+    fn snapshot_tab(&self, id: u64) -> WorkspaceTab {
+        WorkspaceTab {
+            id,
+            backend_instance_id: self.backend_instance_id,
+            backend: Arc::clone(&self.backend),
+            current_dir: self.current_dir.clone(),
+            start_dir: self.start_dir.clone(),
+            ssh_connection: self.ssh_connection.clone(),
+            ssh_home: self.ssh_home.clone(),
+            backend_label: self.terminal_info.backend.clone(),
+            entries: self.entries.clone(),
+            directory_entries: self.directory_entries.clone(),
+            directory_entries_dir: self.directory_entries_dir.clone(),
+            name_filter: self.name_filter.clone(),
+            table_state: self.table_state.clone(),
+            selected_paths: self.selected_paths.clone(),
+            marked_paths: self.marked_paths.clone(),
+            sort_by: self.sort_by,
+            sort_direction: self.sort_direction,
+            dirty: self
+                .tabs
+                .get(self.active_tab)
+                .map(|tab| tab.dirty)
+                .unwrap_or(false),
+        }
+    }
+
+    fn save_active_tab(&mut self) {
+        let id = self.tabs[self.active_tab].id;
+        self.tabs[self.active_tab] = self.snapshot_tab(id);
+    }
+
+    pub async fn new_tab(&mut self) -> Result<()> {
+        if self.focus == Focus::Terminal {
+            anyhow::bail!("Detach the terminal before creating a tab");
+        }
+        self.save_active_tab();
+        let mut tab = self.tabs[self.active_tab].clone();
+        tab.id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(tab);
+        self.switch_tab(self.tabs.len() - 1).await
+    }
+
+    pub async fn switch_tab(&mut self, index: usize) -> Result<()> {
+        if self.focus == Focus::Terminal {
+            anyhow::bail!("Detach the terminal before switching tabs");
+        }
+        if index >= self.tabs.len() || index == self.active_tab {
+            return Ok(());
+        }
+        self.active_transfer_conflicts = None;
+        self.reopen_transfer_conflicts = None;
+        self.cancel_activity();
+        self.save_active_tab();
+        self.active_tab = index;
+        let tab = self.tabs[index].clone();
+        let dirty = tab.dirty;
+        self.backend = tab.backend;
+        self.backend_instance_id = tab.backend_instance_id;
+        self.current_dir = tab.current_dir;
+        self.start_dir = tab.start_dir;
+        self.ssh_connection = tab.ssh_connection;
+        self.ssh_home = tab.ssh_home;
+        self.terminal_info.backend = tab.backend_label;
+        self.entries = tab.entries;
+        self.directory_entries = tab.directory_entries;
+        self.directory_entries_dir = tab.directory_entries_dir;
+        self.name_filter = tab.name_filter;
+        self.table_state = tab.table_state;
+        self.selected_paths = tab.selected_paths;
+        self.marked_paths = tab.marked_paths;
+        self.sort_by = tab.sort_by;
+        self.sort_direction = tab.sort_direction;
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+        self.view_mode = ViewMode::Explorer;
+        self.focus = Focus::Explorer;
+        self.view_history.clear();
+        self.slideshow_active = false;
+        self.update_preview().await?;
+        if dirty {
+            self.begin_directory_load_background(
+                self.current_dir.clone(),
+                DirectoryLoadMode::Refresh,
+                self.current_preview_path(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn close_tab(&mut self) -> Result<()> {
+        if self.focus == Focus::Terminal {
+            anyhow::bail!("Detach the terminal before closing tabs");
+        }
+        if self.tabs.len() == 1 {
+            anyhow::bail!("The last tab cannot be closed");
+        }
+        let old = self.active_tab;
+        let next = if old + 1 < self.tabs.len() {
+            old + 1
+        } else {
+            old - 1
+        };
+        self.switch_tab(next).await?;
+        self.tabs.remove(old);
+        if old < self.active_tab {
+            self.active_tab -= 1;
+        }
+        Ok(())
+    }
+
+    fn remember_queued_backend(&mut self, id: TaskId) {
+        self.queued_backends.insert(
+            id,
+            QueuedBackend {
+                backend: Arc::clone(&self.backend),
+                ssh: self.ssh_connection.clone(),
+            },
+        );
+        self.remember_task_origin(id);
+    }
+
+    fn remember_task_origin(&mut self, id: TaskId) {
+        let tab_id = self.tabs[self.active_tab].id;
+        let location = StorageLocation::new(
+            self.backend_instance_id,
+            self.backend.as_ref(),
+            self.current_dir.clone(),
+        )
+        .ok();
+        let context = crate::tui::tasks::TaskOriginContext {
+            backend: Arc::clone(&self.backend),
+            backend_instance_id: self.backend_instance_id,
+            current_dir: self.current_dir.clone(),
+            start_dir: self.start_dir.clone(),
+            ssh_connection: self.ssh_connection.clone(),
+            ssh_home: self.ssh_home.clone(),
+            backend_label: self.terminal_info.backend.clone(),
+        };
+        self.task_origins.insert(id, tab_id);
+        if let Some(task) = self.task_manager.get_mut(id) {
+            task.origin_tab = Some(tab_id);
+            task.origin_location = location;
+            task.origin_context = Some(context);
+        }
     }
 
     pub fn attach_preview_service(
@@ -1062,8 +1296,59 @@ impl App {
         if path_str.is_empty() {
             anyhow::bail!("Path is empty");
         }
+        if path_str.starts_with("tab://") {
+            let (id, suffix) = parse_tab_path(path_str).map_err(anyhow::Error::msg)?;
+            let index = self
+                .tabs
+                .iter()
+                .position(|tab| tab.id == id)
+                .context("Destination tab no longer exists")?;
+            self.switch_tab(index).await?;
+            if suffix.is_empty() {
+                return Ok(());
+            }
+            let target = self.current_dir.join(suffix);
+            let previous_dir = self.current_dir.clone();
+            let backend = Arc::clone(&self.backend);
+            let cancel = CancellationToken::new();
+            let job_cancel = cancel.clone();
+            let job = async move {
+                let (dir, select_path) = App::resolve_backend_jump_target(&backend, target).await;
+                let result = backend
+                    .list_directory_cancellable(&dir, job_cancel)
+                    .await
+                    .map_err(|error| format!("{:#}", error));
+                DirectoryJobOutcome {
+                    path: dir,
+                    result,
+                    opened: None,
+                    select_path,
+                }
+            };
+            return self
+                .begin_custom_directory_load(
+                    PathBuf::from(path_str),
+                    DirectoryLoadMode::Navigate,
+                    None,
+                    previous_dir,
+                    true,
+                    cancel,
+                    job,
+                )
+                .await;
+        }
 
-        if let Some(current) = self.ssh_connection.clone() {
+        let switching_backend = if let Some(current) = &self.ssh_connection {
+            if path_str.starts_with("ssh://") {
+                let (dest, _) = ssh::parse_ssh_uri(path_str)?;
+                dest.host != current.host || dest.user != current.user || dest.port != current.port
+            } else {
+                path_str.starts_with("od://") || path_str.starts_with("rc://")
+            }
+        } else {
+            false
+        };
+        if let Some(current) = self.ssh_connection.clone().filter(|_| !switching_backend) {
             let home = self.ssh_home.clone().unwrap_or_else(|| PathBuf::from("/"));
             let target_path = if path_str.starts_with("ssh://") {
                 let (dest, path_opt) = ssh::parse_ssh_uri(path_str)?;
@@ -2352,9 +2637,12 @@ impl App {
                 1,
             );
             f.render_widget(
-                Paragraph::new(text)
-                    .alignment(ratatui::layout::Alignment::Center)
-                    .style(Style::default().fg(Color::Gray)),
+                Paragraph::new(crate::tui::ui::truncate_middle_width(
+                    &text,
+                    inner.width as usize,
+                ))
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::default().fg(Color::Gray)),
                 rect,
             );
         }
@@ -2839,6 +3127,9 @@ impl App {
         raw_entries: Vec<FileMetadata>,
         select_path: Option<PathBuf>,
     ) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = false;
+        }
         let old_selection = self.table_state.selected();
         let selected_path = if mode == DirectoryLoadMode::Refresh {
             self.table_state
@@ -3039,6 +3330,8 @@ impl App {
 
     fn apply_opened_backend(&mut self, opened: crate::tui::events::OpenedBackend) {
         self.backend = opened.backend;
+        self.backend_instance_id = self.next_backend_instance_id;
+        self.next_backend_instance_id += 1;
         self.ssh_connection = opened.ssh_connection;
         self.ssh_home = opened.ssh_home;
         self.terminal_info.backend = opened.label;
@@ -3421,6 +3714,9 @@ impl App {
             task.status.label(),
             task.timestamp.format("%Y-%m-%d %H:%M:%S")
         );
+        if self.transfer_conflicts.contains_key(&task.id) {
+            details.push_str(" Interaction : Transfer conflicts (Enter to resolve)\n");
+        }
         if task.kind.is_interactive_terminal() {
             details.push_str(" Interaction : TTY (Enter in Tasks list to attach)\n");
         }
@@ -3557,12 +3853,14 @@ impl App {
                 TaskData::FileOperation {
                     operation,
                     completed,
+                    skipped,
                     errors,
                 } => {
                     details.push_str(&format!(
-                        "   {}: {} completed, {} failed.\n",
+                        "   {}: {} completed, {} skipped, {} failed.\n",
                         operation.as_str(),
                         completed.len(),
+                        skipped.len(),
                         errors.len()
                     ));
                     for p in completed.iter().take(10) {
@@ -3573,6 +3871,13 @@ impl App {
                             "   ... and {} more completed\n",
                             completed.len() - 10
                         ));
+                    }
+                    for p in skipped.iter().take(10) {
+                        details.push_str(&format!("   - skipped (source kept): {}\n", p.display()));
+                    }
+                    if skipped.len() > 10 {
+                        details
+                            .push_str(&format!("   ... and {} more skipped\n", skipped.len() - 10));
                     }
                     for (p, error) in errors.iter().take(10) {
                         details.push_str(&format!("   - failed: {}: {}\n", p.display(), error));
@@ -5604,6 +5909,217 @@ impl App {
         self.cancel_latest_running();
     }
 
+    pub(crate) fn receive_transfer_conflicts(
+        &mut self,
+        task_id: TaskId,
+        request: crate::core::transfer::TransferConflictPrompt,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::core::transfer::ConflictDecision>>,
+    ) {
+        use crate::tui::components::transfer_conflicts::{
+            EntryType, TransferConflict, TransferConflicts,
+        };
+        let conflicts = request.conflicts;
+        if reply.is_closed()
+            || conflicts.is_empty()
+            || self.transfer_conflicts.contains_key(&task_id)
+            || !self.task_manager.get(task_id).is_some_and(|task| {
+                task.status == TaskStatus::Running
+                    && matches!(task.kind, TaskKind::FileOperation { .. })
+            })
+        {
+            return;
+        }
+        let entries = conflicts
+            .iter()
+            .map(|conflict| {
+                TransferConflict::new(
+                    conflict.source.clone(),
+                    conflict.destination.clone(),
+                    conflict.destination_kind,
+                    if conflict.source_is_directory {
+                        EntryType::Directory
+                    } else {
+                        EntryType::File
+                    },
+                    if conflict.destination_is_symlink {
+                        EntryType::Symlink
+                    } else if conflict.destination_is_directory {
+                        EntryType::Directory
+                    } else {
+                        EntryType::File
+                    },
+                    conflict.can_overwrite,
+                )
+            })
+            .collect();
+        let mut prompt = TransferConflicts::new(entries);
+        if let Some(previous) = request.previous.as_deref() {
+            prompt.restore_decisions(previous, request.message);
+        } else if request.message.is_some() {
+            prompt.set_message(request.message.unwrap_or_default());
+        }
+        self.transfer_conflicts.insert(
+            task_id,
+            PendingTransferConflicts {
+                conflicts,
+                prompt,
+                reply,
+            },
+        );
+        if self.reopen_transfer_conflicts.take() == Some(task_id) {
+            self.active_transfer_conflicts = Some(task_id);
+        }
+        self.notify(
+            NotificationLevel::Warning,
+            format!("Task #{task_id} needs conflict decisions; open Tasks (t)"),
+        );
+    }
+
+    pub(crate) fn submit_transfer_conflicts(&mut self, task_id: TaskId) -> Result<()> {
+        use crate::core::transfer::{validate_transfer_basename, ConflictDecision};
+        use crate::tui::components::transfer_conflicts::ConflictChoice;
+
+        let pending = self
+            .transfer_conflicts
+            .get_mut(&task_id)
+            .ok_or_else(|| anyhow::anyhow!("Conflict request is no longer active"))?;
+        let active = !pending.reply.is_closed()
+            && self
+                .task_manager
+                .get(task_id)
+                .is_some_and(|task| task.status == TaskStatus::Running);
+        if !active {
+            pending
+                .prompt
+                .set_message("Conflict request is no longer active");
+            anyhow::bail!("Conflict request is no longer active");
+        }
+        let result = (|| -> Result<Vec<ConflictDecision>> {
+            let mut destinations = HashSet::new();
+            let mut decisions = Vec::with_capacity(pending.conflicts.len());
+            anyhow::ensure!(
+                pending.prompt.conflicts().len() == pending.conflicts.len(),
+                "Invalid conflict decisions"
+            );
+            for (conflict, entry) in pending.conflicts.iter().zip(pending.prompt.conflicts()) {
+                let (decision, destination) = match entry.choice() {
+                    ConflictChoice::Unresolved => {
+                        anyhow::bail!("Resolve every conflict before submitting")
+                    }
+                    ConflictChoice::Skip => (ConflictDecision::Skip, None),
+                    ConflictChoice::Overwrite => {
+                        anyhow::ensure!(
+                            conflict.can_overwrite,
+                            "Overwrite is not supported for {}",
+                            conflict.destination.display()
+                        );
+                        (
+                            ConflictDecision::Overwrite,
+                            Some(conflict.destination.clone()),
+                        )
+                    }
+                    ConflictChoice::SaveAs(name) => {
+                        validate_transfer_basename(
+                            conflict.destination_kind,
+                            std::ffi::OsStr::new(name),
+                        )
+                        .map_err(|message| anyhow::anyhow!(message))?;
+                        let parent = conflict
+                            .destination
+                            .parent()
+                            .ok_or_else(|| anyhow::anyhow!("Destination has no parent"))?;
+                        let target = parent.join(name);
+                        anyhow::ensure!(
+                            target != conflict.destination
+                                && !pending
+                                    .conflicts
+                                    .iter()
+                                    .any(|other| other.destination == target),
+                            "Save-as name conflicts with an existing destination"
+                        );
+                        (ConflictDecision::SaveAs(target.clone()), Some(target))
+                    }
+                };
+                if let Some(destination) = destination {
+                    anyhow::ensure!(
+                        destinations.insert(destination),
+                        "Multiple conflicts have the same destination"
+                    );
+                }
+                decisions.push(decision);
+            }
+            Ok(decisions)
+        })();
+        let decisions = match result {
+            Ok(decisions) => decisions,
+            Err(error) => {
+                pending.prompt.set_message(error.to_string());
+                return Err(error);
+            }
+        };
+        let pending = self
+            .transfer_conflicts
+            .remove(&task_id)
+            .expect("pending conflict");
+        self.active_transfer_conflicts = None;
+        self.reopen_transfer_conflicts = Some(task_id);
+        if pending.reply.send(decisions).is_err() {
+            self.reopen_transfer_conflicts = None;
+            anyhow::bail!("Conflict request is no longer active");
+        }
+        Ok(())
+    }
+
+    pub async fn open_transfer_conflicts_prompt(&mut self) {
+        let Some(id) = self
+            .notifications
+            .current()
+            .and_then(|notification| {
+                self.transfer_conflicts.keys().copied().find(|id| {
+                    notification
+                        .message
+                        .starts_with(&format!("Task #{id} needs conflict decisions"))
+                })
+            })
+            .or_else(|| self.transfer_conflicts.keys().copied().min())
+        else {
+            return;
+        };
+        self.navigate_to_tasks().await;
+        if let Some(index) = self
+            .task_manager
+            .tasks()
+            .iter()
+            .rev()
+            .position(|task| task.id == id)
+        {
+            self.select_task_row(index);
+            self.open_task_at(index).await;
+        }
+    }
+
+    pub(crate) fn reap_transfer_conflicts(&mut self) {
+        self.transfer_conflicts.retain(|id, pending| {
+            !pending.reply.is_closed()
+                && self
+                    .task_manager
+                    .get(*id)
+                    .is_some_and(|task| task.status == TaskStatus::Running)
+        });
+        if self
+            .active_transfer_conflicts
+            .is_some_and(|id| !self.transfer_conflicts.contains_key(&id))
+        {
+            self.active_transfer_conflicts = None;
+        }
+        if self
+            .reopen_transfer_conflicts
+            .is_some_and(|id| !self.transfer_conflicts.contains_key(&id))
+        {
+            self.reopen_transfer_conflicts = None;
+        }
+    }
+
     pub fn cancel_task_by_id(&mut self, id: TaskId) {
         let Some(task) = self.task_manager.get(id) else {
             return;
@@ -5615,6 +6131,10 @@ impl App {
             TaskStatus::Queued => {
                 self.task_manager.scan_queue.retain(|qid| *qid != id);
                 self.task_manager.terminal_queue.retain(|job| job.id != id);
+                self.queued_backends.remove(&id);
+                self.pending_transfers.remove(&id);
+                self.task_origins.remove(&id);
+                self.task_destinations.remove(&id);
                 self.task_manager.mark_cancelled(id);
                 self.notify(
                     NotificationLevel::Info,
@@ -5663,6 +6183,13 @@ impl App {
                 TaskKind::FileOperation { .. } => {}
             },
             _ => {}
+        }
+        self.transfer_conflicts.remove(&id);
+        if self.active_transfer_conflicts == Some(id) {
+            self.active_transfer_conflicts = None;
+        }
+        if self.reopen_transfer_conflicts == Some(id) {
+            self.reopen_transfer_conflicts = None;
         }
     }
 
@@ -5758,8 +6285,82 @@ impl App {
         };
         self.task_manager.mark_running(id);
         let event_tx = self.task_manager.sender();
-        let backend = Arc::clone(&self.backend);
+        let queued = self.queued_backends.remove(&id);
+        let backend = queued
+            .as_ref()
+            .map(|queued| Arc::clone(&queued.backend))
+            .unwrap_or_else(|| Arc::clone(&self.backend));
+        let queued_ssh = queued.as_ref().and_then(|queued| queued.ssh.clone());
         let detector = Arc::clone(&self.duplicate_detector);
+        if let Some(transfer) = self.pending_transfers.remove(&id) {
+            let resolver: Option<crate::core::transfer::ConflictResolver> =
+                self.event_tx.clone().map(|tx| {
+                    Arc::new(move |prompt| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            let (reply, response) = tokio::sync::oneshot::channel();
+                            tx.send(crate::tui::events::TuiEvent::Backend(
+                                crate::tui::events::BackendEvent::TransferConflicts {
+                                    task_id: id,
+                                    prompt,
+                                    reply,
+                                },
+                            ))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("Conflict selection is unavailable"))?;
+                            response
+                                .await
+                                .map_err(|_| anyhow::anyhow!("Conflict selection was cancelled"))
+                        })
+                            as std::pin::Pin<
+                                Box<
+                                    dyn std::future::Future<
+                                            Output = Result<
+                                                Vec<crate::core::transfer::ConflictDecision>,
+                                            >,
+                                        > + Send,
+                                >,
+                            >
+                    }) as crate::core::transfer::ConflictResolver
+                });
+            if let TaskKind::FileOperation {
+                operation, sources, ..
+            } = kind
+            {
+                spawn_core_task(
+                    id,
+                    token,
+                    event_tx,
+                    move |progress_tx, work_token| async move {
+                        let callback = Arc::new(move |current, total, message| {
+                            let _ = progress_tx.send(ProgressUpdate::Running {
+                                current,
+                                total,
+                                message,
+                            });
+                        });
+                        let ctx = OperationContext::with_progress(work_token, callback);
+                        let report = crate::core::transfer::transfer_with_resolver(
+                            backend,
+                            transfer.destination,
+                            sources.clone(),
+                            transfer.directory,
+                            transfer.move_items,
+                            ctx,
+                            resolver,
+                        )
+                        .await?;
+                        Ok(TaskData::FileOperation {
+                            operation,
+                            completed: report.completed_sources,
+                            skipped: report.skipped_sources,
+                            errors: Vec::new(),
+                        })
+                    },
+                );
+            }
+            return;
+        }
         match kind {
             TaskKind::DuplicateSearch { root } => {
                 spawn_core_task(
@@ -5990,6 +6591,7 @@ impl App {
                         Ok(TaskData::FileOperation {
                             operation,
                             completed,
+                            skipped: Vec::new(),
                             errors,
                         })
                     },
@@ -6156,7 +6758,7 @@ impl App {
             }
             TaskKind::BulkAction { commands, .. } => {
                 let work_token = token.clone();
-                let ssh_spec = self.ssh_connection.clone();
+                let ssh_spec = queued_ssh;
                 tokio::spawn(async move {
                     let total = commands.len();
                     let mut final_update = TaskUpdate::Finished {
@@ -6233,7 +6835,11 @@ impl App {
     }
 
     fn submit_scan_task(&mut self, kind: TaskKind, description: String) -> Result<()> {
-        if let Some(existing) = self.task_manager.find_active_duplicate(&kind) {
+        if let Some(existing) = self
+            .task_manager
+            .find_active_duplicate(&kind)
+            .filter(|id| self.task_origins.get(id) == Some(&self.tabs[self.active_tab].id))
+        {
             self.notify(
                 NotificationLevel::Error,
                 format!("Task already running (id {})", existing),
@@ -6242,6 +6848,7 @@ impl App {
         }
         let cwd = self.current_dir.clone();
         let (id, _) = self.task_manager.add_task(kind, description, cwd);
+        self.remember_queued_backend(id);
         self.task_manager.scan_queue.push_back(id);
         self.pump_tasks();
         Ok(())
@@ -6276,24 +6883,94 @@ impl App {
     }
 
     pub async fn jump_to_last_result(&mut self) {
-        let task_info = self
-            .task_manager
-            .tasks()
-            .iter()
-            .rev()
-            .find(|t| t.status == TaskStatus::Finished && t.result.is_some())
-            .map(|t| (t.kind.clone(), t.result.clone()));
-        if let Some((kind, Some(data))) = task_info {
-            match (kind, data) {
-                (TaskKind::DuplicateSearch { .. }, TaskData::Duplicates(d)) => {
-                    self.enter_duplicates_view(d).await;
-                }
-                (TaskKind::KeywordSearch { .. }, TaskData::Search(s)) => {
-                    self.enter_search_view(s).await;
-                }
-                _ => (),
-            }
+        let index = self.task_manager.tasks().iter().rev().position(|t| {
+            t.status == TaskStatus::Finished
+                && matches!(
+                    (&t.kind, &t.result),
+                    (
+                        TaskKind::DuplicateSearch { .. },
+                        Some(TaskData::Duplicates(_))
+                    ) | (TaskKind::KeywordSearch { .. }, Some(TaskData::Search(_)))
+                )
+        });
+        if let Some(index) = index {
+            self.open_task_at(index).await;
         }
+    }
+
+    async fn activate_task_origin(&mut self, id: TaskId) -> Result<()> {
+        let task = self.task_manager.get(id).expect("task exists");
+        let Some(origin) = task.origin_context.clone() else {
+            anyhow::ensure!(
+                task.origin_location.as_ref().is_none_or(|location| {
+                    location.backend_instance_id == self.backend_instance_id
+                }),
+                "Task's original backend is unavailable"
+            );
+            return Ok(());
+        };
+        let origin_tab = task.origin_tab;
+        if self.backend_instance_id == origin.backend_instance_id
+            && self.current_dir == origin.current_dir
+        {
+            return Ok(());
+        }
+        let matches = |index: usize, tab: &WorkspaceTab| {
+            if index == self.active_tab {
+                self.backend_instance_id == origin.backend_instance_id
+                    && self.current_dir == origin.current_dir
+            } else {
+                tab.backend_instance_id == origin.backend_instance_id
+                    && tab.current_dir == origin.current_dir
+            }
+        };
+        let index = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(i, tab)| Some(tab.id) == origin_tab && matches(*i, tab))
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, tab)| matches(*i, tab))
+            })
+            .map(|(i, _)| i);
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                self.tabs.push(WorkspaceTab {
+                    id,
+                    backend_instance_id: origin.backend_instance_id,
+                    backend: origin.backend,
+                    current_dir: origin.current_dir,
+                    start_dir: origin.start_dir,
+                    ssh_connection: origin.ssh_connection,
+                    ssh_home: origin.ssh_home,
+                    backend_label: origin.backend_label,
+                    entries: Vec::new(),
+                    directory_entries: Vec::new(),
+                    directory_entries_dir: None,
+                    name_filter: String::new(),
+                    table_state: TableState::default(),
+                    selected_paths: HashSet::new(),
+                    marked_paths: HashSet::new(),
+                    sort_by: self.sort_by,
+                    sort_direction: self.sort_direction,
+                    dirty: true,
+                });
+                self.tabs.len() - 1
+            }
+        };
+        let was_tasks = self.view_mode == ViewMode::Tasks;
+        self.switch_tab(index).await?;
+        if was_tasks {
+            self.selected_task_id = Some(id);
+            self.enter_tasks_view().await;
+        }
+        Ok(())
     }
 
     pub async fn open_task_at(&mut self, index: usize) {
@@ -6301,17 +6978,53 @@ impl App {
             return;
         };
         let kind = task.kind.clone();
+        let id = task.id;
         let status = task.status.clone();
+        if status == TaskStatus::Running && self.transfer_conflicts.contains_key(&id) {
+            self.selected_task_id = Some(id);
+            self.view_mode = ViewMode::Tasks;
+            self.focus = Focus::Explorer;
+            self.active_transfer_conflicts = Some(id);
+            return;
+        }
         let cwd = task.cwd.clone();
         let result = task.result.clone();
+        let opens_result = matches!(
+            (&kind, &status, &result),
+            (
+                TaskKind::DuplicateSearch { .. },
+                TaskStatus::Finished,
+                Some(TaskData::Duplicates(_))
+            ) | (
+                TaskKind::KeywordSearch { .. },
+                TaskStatus::Finished,
+                Some(TaskData::Search(_))
+            )
+        );
+        let opens_terminal = kind.is_interactive_terminal()
+            && matches!(status, TaskStatus::Running | TaskStatus::Cancelling)
+            && kind
+                .terminal_path()
+                .is_some_and(|path| self.terminals.contains_key(path));
+        if opens_result || opens_terminal {
+            if let Err(error) = self.activate_task_origin(id).await {
+                self.notify(
+                    NotificationLevel::Error,
+                    format!("Cannot open task: {error:#}"),
+                );
+                return;
+            }
+        }
         match kind {
             TaskKind::DuplicateSearch { .. } => {
                 if status == TaskStatus::Finished {
                     if let Some(TaskData::Duplicates(d)) = result {
                         self.enter_duplicates_view(d).await;
                     }
+                } else if status.is_terminal() {
+                    self.notify(NotificationLevel::Info, "See Task Details for the outcome");
                 } else {
-                    self.notify(NotificationLevel::Error, "Task is still running");
+                    self.notify(NotificationLevel::Info, "Task is still running or queued");
                 }
             }
             TaskKind::KeywordSearch { .. } => {
@@ -6319,8 +7032,10 @@ impl App {
                     if let Some(TaskData::Search(s)) = result {
                         self.enter_search_view(s).await;
                     }
+                } else if status.is_terminal() {
+                    self.notify(NotificationLevel::Info, "See Task Details for the outcome");
                 } else {
-                    self.notify(NotificationLevel::Error, "Task is still running");
+                    self.notify(NotificationLevel::Info, "Task is still running or queued");
                 }
             }
             TaskKind::Terminal { path, .. }
@@ -6330,7 +7045,7 @@ impl App {
                 pty_path: Some(path),
                 ..
             } => {
-                if self.terminals.contains_key(&path) {
+                if opens_terminal {
                     if self.view_mode == ViewMode::Tasks {
                         self.terminal_origin = Some(self.make_view_snapshot());
                     }
@@ -6424,12 +7139,34 @@ impl App {
         cols: u16,
         focus_on_start: bool,
     ) -> Result<TaskId> {
+        anyhow::ensure!(
+            !self.task_manager.tasks().iter().any(|task| {
+                task.status.is_active()
+                    && task.kind.terminal_path() == Some(&target_path)
+                    && task
+                        .origin_context
+                        .as_ref()
+                        .map(|origin| origin.backend_instance_id)
+                        .or_else(|| {
+                            task.origin_location
+                                .as_ref()
+                                .map(|location| location.backend_instance_id)
+                        })
+                        .is_some_and(|id| id != self.backend_instance_id)
+            }),
+            "A terminal with this path is already active on another backend"
+        );
         let (id, _) = self.task_manager.add_task(kind, description, cwd.clone());
+        self.remember_task_origin(id);
         let job = PendingTerminal {
             id,
             target_path,
             command,
-            cwd,
+            local_cwd: if self.ssh_connection.is_some() {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            } else {
+                cwd.clone()
+            },
             rows,
             cols,
         };
@@ -6449,12 +7186,7 @@ impl App {
     }
 
     fn launch_terminal_job(&mut self, job: PendingTerminal, focus_on_start: bool) {
-        let local_cwd = if self.ssh_connection.is_some() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            job.cwd.clone()
-        };
-        match TerminalSession::new(&job.command, &local_cwd, job.rows, job.cols) {
+        match TerminalSession::new(&job.command, &job.local_cwd, job.rows, job.cols) {
             Ok(session) => {
                 self.terminals.insert(job.target_path.clone(), session);
                 self.task_manager.mark_running(job.id);
@@ -6572,6 +7304,23 @@ impl App {
             return Ok(());
         }
         let (rows, cols) = self.terminal_dimensions();
+        anyhow::ensure!(
+            !self.task_manager.tasks().iter().any(|task| {
+                task.status.is_active()
+                    && task.kind.terminal_path() == Some(&target_path)
+                    && task
+                        .origin_context
+                        .as_ref()
+                        .map(|context| context.backend_instance_id)
+                        .or_else(|| {
+                            task.origin_location
+                                .as_ref()
+                                .map(|location| location.backend_instance_id)
+                        })
+                        .is_some_and(|id| id != self.backend_instance_id)
+            }),
+            "A terminal with this path is already active on another backend"
+        );
         if self.terminals.contains_key(&target_path) {
             self.active_terminal = Some(target_path);
             self.focus = Focus::Terminal;
@@ -6707,6 +7456,91 @@ impl App {
     }
 
     pub fn request_path_suggestions(&mut self) {
+        self.request_suggestions_for(self.input_value.clone());
+    }
+
+    pub fn action_destination_changed(&mut self) {
+        self.path_error = None;
+        if self.action_destination_focused() {
+            self.request_suggestions_for(self.action_inputs[0].clone());
+        } else {
+            self.cancel_path_suggestions();
+        }
+    }
+
+    pub fn action_destination_focused(&self) -> bool {
+        self.input_mode == InputMode::Action
+            && self.action_focus_idx == 0
+            && !self.action_inputs.is_empty()
+            && self
+                .pending_action
+                .as_ref()
+                .and_then(|a| a.operation_kind().ok().flatten())
+                .is_some_and(|op| {
+                    matches!(op, BackendOperationKind::Copy | BackendOperationKind::Move)
+                })
+    }
+
+    pub(crate) fn uri_completion_target(
+        &self,
+        input: &str,
+    ) -> Option<(
+        Arc<dyn StorageBackend>,
+        crate::tui::path_input::PathQuery,
+        bool,
+    )> {
+        let scheme_len = if input.starts_with("ssh://") || input.starts_with("od://") {
+            if input.starts_with("ssh://") {
+                6
+            } else {
+                5
+            }
+        } else if input.starts_with("rc://") {
+            5
+        } else {
+            return None;
+        };
+        let rest = &input[scheme_len..];
+        let (prefix, partial) = match rest.rfind('/') {
+            Some(index) => (&input[..scheme_len + index + 1], &rest[index + 1..]),
+            None if input.starts_with("od://") => ("od://", rest),
+            None => return None,
+        };
+        if input.starts_with("ssh://") {
+            let (dest, path) = ssh::parse_ssh_uri(input).ok()?;
+            let (_, dir) = ssh::parse_ssh_uri(prefix).ok()?;
+            let spec =
+                SshConnectionSpec::from_destination(dest, &self.ssh_cli, &self.config.storage.ssh)
+                    .ok()?;
+            let backend: Arc<dyn StorageBackend> = Arc::new(SshBackend::deferred_noninteractive(
+                spec,
+                &self.config.storage.ssh,
+            ));
+            let decoded = path?;
+            let partial = decoded.rsplit('/').next().unwrap_or("").to_string();
+            return Some((
+                backend,
+                crate::tui::path_input::PathQuery {
+                    actual_dir: PathBuf::from(dir?),
+                    partial,
+                    display_prefix: prefix.to_string(),
+                },
+                true,
+            ));
+        }
+        let opened = open_non_ssh_location_impl(prefix, &self.config, true).ok()?;
+        Some((
+            opened.backend,
+            crate::tui::path_input::PathQuery {
+                actual_dir: opened.start_path,
+                partial: partial.to_string(),
+                display_prefix: prefix.to_string(),
+            },
+            false,
+        ))
+    }
+
+    fn request_suggestions_for(&mut self, input: String) {
         if let Some(token) = self.path_suggestion_cancel.take() {
             token.cancel();
         }
@@ -6716,29 +7550,160 @@ impl App {
         self.path_suggestions.clear();
         self.path_suggestions_loading = false;
 
-        let input = self.input_value.clone();
         if input.is_empty() {
-            self.path_suggestions = recent_path_suggestions(&self.recent_paths);
+            if self.input_mode == InputMode::Path {
+                self.path_suggestions = recent_path_suggestions(&self.recent_paths);
+            } else if self.action_destination_focused() {
+                self.path_suggestions = self
+                    .tabs
+                    .iter()
+                    .map(|tab| PathSuggestion {
+                        value: tab_label(tab.id, &tab.backend_label),
+                        is_dir: true,
+                    })
+                    .collect();
+            }
             return;
         }
 
-        if self.ssh_connection.is_none()
-            && self.backend.kind() == BackendKind::Local
-            && input.starts_with("ssh://")
-        {
-            let config_text = self
-                .path_input_home()
-                .and_then(|home| std::fs::read_to_string(home.join(".ssh").join("config")).ok());
-            self.path_suggestions = ssh_host_suggestions(&input, config_text.as_deref());
+        if input.starts_with("tab://") && !input["tab://".len()..].contains('/') {
+            self.path_suggestions = self
+                .tabs
+                .iter()
+                .map(|tab| PathSuggestion {
+                    value: tab_label(tab.id, &tab.backend_label),
+                    is_dir: true,
+                })
+                .filter(|item| item.value.starts_with(&input))
+                .collect();
+            return;
+        }
+
+        if input.starts_with("ssh://") && !input["ssh://".len()..].contains('/') {
+            let config_path = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".ssh").join("config"));
+            if let Some(tx) = self.event_tx.clone() {
+                let token = CancellationToken::new();
+                self.path_suggestion_cancel = Some(token.clone());
+                self.path_suggestions_loading = true;
+                tokio::spawn(async move {
+                    let child = token.child_token();
+                    let work = async move {
+                        tokio::task::spawn_blocking(move || {
+                            let text =
+                                config_path.and_then(|path| std::fs::read_to_string(path).ok());
+                            ssh_host_suggestions(&input, text.as_deref())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                    };
+                    if let Some(result) =
+                        bounded_completion(&token, &child, Duration::from_secs(3), work).await
+                    {
+                        if !token.is_cancelled() {
+                            let _ = tx
+                                .send(crate::tui::events::TuiEvent::Backend(
+                                    crate::tui::events::BackendEvent::PathSuggestions {
+                                        request_id,
+                                        result,
+                                    },
+                                ))
+                                .await;
+                        }
+                    }
+                });
+            } else {
+                let config_text = config_path.and_then(|path| std::fs::read_to_string(path).ok());
+                self.path_suggestions = ssh_host_suggestions(&input, config_text.as_deref());
+            }
             return;
         }
 
         let home = self.path_input_home();
-        let Some(query) = build_path_query(&input, &self.current_dir, home.as_deref()) else {
+        let mut backend = Arc::clone(&self.backend);
+        let mut is_local_fs =
+            self.ssh_connection.is_none() && self.backend.kind() == BackendKind::Local;
+        let mut ssh_uri = false;
+        let mut read_only_onedrive = false;
+        let query = if input.starts_with("tab://") {
+            let Ok((id, suffix)) = parse_tab_path(&input) else {
+                return;
+            };
+            let Some((index, tab)) = self.tabs.iter().enumerate().find(|(_, tab)| tab.id == id)
+            else {
+                return;
+            };
+            backend = Arc::clone(&tab.backend);
+            if backend.kind() == BackendKind::Ssh {
+                let Some(spec) = tab.ssh_connection.clone() else {
+                    return;
+                };
+                backend = Arc::new(SshBackend::deferred_noninteractive(
+                    spec,
+                    &self.config.storage.ssh,
+                ));
+            } else if backend.kind() == BackendKind::OneDrive {
+                read_only_onedrive = true;
+            }
+            is_local_fs = backend.kind() == BackendKind::Local;
+            let base = if index == self.active_tab {
+                &self.current_dir
+            } else {
+                &tab.current_dir
+            };
+            let relative = if suffix.is_empty() { "./" } else { suffix };
+            let Some(mut query) = build_path_query(relative, base, None) else {
+                return;
+            };
+            let authority_end = input["tab://".len()..].find('/').unwrap() + "tab://".len() + 1;
+            let prefix = &input[..authority_end];
+            if suffix.is_empty() {
+                query.display_prefix.clear();
+            }
+            query.display_prefix = format!("{}{}", prefix, query.display_prefix);
+            Some(query)
+        } else if let Some(rest) = input.strip_prefix("od://") {
+            let (dir, partial) = rest
+                .rsplit_once('/')
+                .map_or(("", rest), |(dir, partial)| (dir, partial));
+            let display_prefix = if dir.is_empty() {
+                "od://".to_string()
+            } else {
+                format!("od://{dir}/")
+            };
+            is_local_fs = false;
+            read_only_onedrive = true;
+            Some(crate::tui::path_input::PathQuery {
+                actual_dir: PathBuf::from("/").join(dir),
+                partial: partial.to_string(),
+                display_prefix,
+            })
+        } else if input.starts_with("ssh://") || input.starts_with("rc://") {
+            let Some((uri_backend, query, is_ssh)) = self.uri_completion_target(&input) else {
+                return;
+            };
+            backend = uri_backend;
+            is_local_fs = false;
+            ssh_uri = is_ssh;
+            Some(query)
+        } else {
+            if backend.kind() == BackendKind::Ssh {
+                let Some(spec) = self.ssh_connection.clone() else {
+                    return;
+                };
+                backend = Arc::new(SshBackend::deferred_noninteractive(
+                    spec,
+                    &self.config.storage.ssh,
+                ));
+            } else if backend.kind() == BackendKind::OneDrive {
+                read_only_onedrive = true;
+            }
+            build_path_query(&input, &self.current_dir, home.as_deref())
+        };
+        let Some(query) = query else {
             return;
         };
-        let is_local_fs =
-            self.ssh_connection.is_none() && self.backend.kind() == BackendKind::Local;
         let Some(tx) = self.event_tx.clone() else {
             if is_local_fs {
                 match local_path_suggestions(&query) {
@@ -6753,7 +7718,7 @@ impl App {
         self.path_suggestions_loading = true;
         let token = CancellationToken::new();
         self.path_suggestion_cancel = Some(token.clone());
-        let backend = Arc::clone(&self.backend);
+        let config = self.config.clone();
         tokio::spawn(async move {
             let debounce_ms = if is_local_fs { 70 } else { 120 };
             tokio::select! {
@@ -6763,27 +7728,71 @@ impl App {
             if token.is_cancelled() {
                 return;
             }
-            let result = if is_local_fs {
-                let query_for_job = query.clone();
-                match tokio::task::spawn_blocking(move || local_path_suggestions(&query_for_job))
+            let work_cancel = token.child_token();
+            let work = async {
+                if is_local_fs {
+                    let query_for_job = query.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        local_path_suggestions(&query_for_job)
+                    })
                     .await
-                {
-                    Ok(result) => result,
-                    Err(error) => Err(format!("Path completion failed: {}", error)),
-                }
-            } else {
-                match backend.list_directory(&query.actual_dir).await {
-                    Ok(entries) => Ok(backend_path_suggestions(&query, &entries)),
-                    Err(error) => {
-                        let text = format!("{:#}", error);
-                        let lower = text.to_ascii_lowercase();
-                        if lower.contains("no such file") || lower.contains("not found") {
-                            Ok(Vec::new())
-                        } else {
-                            Err(text)
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("Path completion failed: {}", error)),
+                    }
+                } else {
+                    let backend = if read_only_onedrive {
+                        match tokio::task::spawn_blocking(move || {
+                            open_non_ssh_location_impl("od://", &config, true)
+                        })
+                        .await
+                        {
+                            Ok(Ok(opened)) => opened.backend,
+                            Ok(Err(error)) => return Err(format!("{:#}", error)),
+                            Err(error) => {
+                                return Err(format!("Completion setup failed: {}", error))
+                            }
+                        }
+                    } else {
+                        backend
+                    };
+                    match backend
+                        .list_directory_cancellable(&query.actual_dir, work_cancel.clone())
+                        .await
+                    {
+                        Ok(entries) => {
+                            let mut suggestions = backend_path_suggestions(&query, &entries);
+                            if ssh_uri {
+                                for suggestion in &mut suggestions {
+                                    if let Some(suffix) =
+                                        suggestion.value.strip_prefix(&query.display_prefix)
+                                    {
+                                        suggestion.value = format!(
+                                            "{}{}",
+                                            query.display_prefix,
+                                            suffix.replace('%', "%25")
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(suggestions)
+                        }
+                        Err(error) => {
+                            let text = format!("{:#}", error);
+                            let lower = text.to_ascii_lowercase();
+                            if lower.contains("no such file") || lower.contains("not found") {
+                                Ok(Vec::new())
+                            } else {
+                                Err(text)
+                            }
                         }
                     }
                 }
+            };
+            let Some(result) =
+                bounded_completion(&token, &work_cancel, Duration::from_secs(3), work).await
+            else {
+                return;
             };
             if token.is_cancelled() {
                 return;
@@ -6824,6 +7833,7 @@ impl App {
             self.path_suggestion_index = None;
             return;
         }
+
         let len = self.path_suggestions.len() as isize;
         let index = match self.path_suggestion_index {
             Some(current) => (current as isize + delta).rem_euclid(len) as usize,
@@ -6836,6 +7846,18 @@ impl App {
             }
         };
         self.path_suggestion_index = Some(index);
+    }
+
+    pub fn complete_action_destination(&mut self) {
+        let suggestion = self
+            .path_suggestion_index
+            .and_then(|index| self.path_suggestions.get(index))
+            .or_else(|| self.path_suggestions.first())
+            .cloned();
+        if let Some(suggestion) = suggestion {
+            self.action_inputs[0] = suggestion.value;
+            self.action_destination_changed();
+        }
     }
 
     pub fn selected_path_target(&self) -> String {
@@ -7145,6 +8167,32 @@ impl App {
 
     fn resolve_action_path(&self, raw: &str) -> Result<PathBuf> {
         let raw = raw.trim();
+        if raw.starts_with("tab://") {
+            return Ok(self.resolve_tab_destination(raw)?.2);
+        }
+        if raw.starts_with("ssh://") {
+            let (_, path) = ssh::parse_ssh_uri(raw)?;
+            let path = PathBuf::from(path.unwrap_or_else(|| ".".to_string()));
+            anyhow::ensure!(
+                !path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir)),
+                "Destination path must not contain '..'"
+            );
+            return Ok(path);
+        }
+        if raw.starts_with("od://") || raw.starts_with("rc://") {
+            let opened = open_non_ssh_location(raw, &self.config)?;
+            anyhow::ensure!(
+                !opened
+                    .start_path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir)),
+                "Destination path must not contain '..'"
+            );
+            return Ok(opened.start_path);
+        }
+        anyhow::ensure!(!raw.contains("://"), "Destination URI requires an open tab");
         if raw.is_empty() {
             return Ok(self.current_dir.clone());
         }
@@ -7166,6 +8214,30 @@ impl App {
         } else {
             Ok(self.current_dir.join(path))
         }
+    }
+
+    fn resolve_tab_destination(
+        &self,
+        raw: &str,
+    ) -> Result<(u64, Arc<dyn StorageBackend>, PathBuf, bool)> {
+        let (id, suffix) = parse_tab_path(raw).map_err(anyhow::Error::msg)?;
+        let (index, tab) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, tab)| tab.id == id)
+            .context("Destination tab no longer exists")?;
+        let base = if index == self.active_tab {
+            &self.current_dir
+        } else {
+            &tab.current_dir
+        };
+        Ok((
+            id,
+            Arc::clone(&tab.backend),
+            base.join(suffix),
+            tab.backend_instance_id == self.backend_instance_id,
+        ))
     }
 
     fn parse_backend_operation_inputs(
@@ -7337,8 +8409,93 @@ impl App {
         args: &[String],
         elevated: bool,
     ) -> Result<()> {
+        let raw = args.first().map(|s| s.trim()).unwrap_or("");
+        let target = if raw.starts_with("tab://") {
+            let (id, backend, path, _) = self.resolve_tab_destination(raw)?;
+            Some((Some(id), backend, path))
+        } else if raw.starts_with("ssh://") {
+            let (dest, _) = ssh::parse_ssh_uri(raw)?;
+            let spec =
+                SshConnectionSpec::from_destination(dest, &self.ssh_cli, &self.config.storage.ssh)?;
+            let same = self
+                .ssh_connection
+                .as_ref()
+                .is_some_and(|current| current.scope_id() == spec.scope_id());
+            let backend: Arc<dyn StorageBackend> = if same {
+                Arc::clone(&self.backend)
+            } else {
+                Arc::new(SshBackend::deferred(
+                    spec,
+                    &self.config.storage.ssh,
+                    self.ssh_auth.clone(),
+                ))
+            };
+            Some((None, backend, self.resolve_action_path(raw)?))
+        } else if raw.starts_with("od://") || raw.starts_with("rc://") {
+            let opened = open_non_ssh_location(raw, &self.config)?;
+            let same = self.backend.kind() == opened.backend.kind()
+                && self.backend.scope_id() == opened.backend.scope_id();
+            let backend = if same {
+                Arc::clone(&self.backend)
+            } else {
+                opened.backend
+            };
+            Some((None, backend, self.resolve_action_path(raw)?))
+        } else {
+            None
+        };
         let (operation, sources, destination, op_args) =
             self.parse_backend_operation_inputs(action, args)?;
+        if let Some((tab_id, target, directory)) = target {
+            anyhow::ensure!(
+                matches!(
+                    operation,
+                    BackendOperationKind::Copy | BackendOperationKind::Move
+                ),
+                "URI destinations are supported only for copy and move"
+            );
+            anyhow::ensure!(
+                !elevated,
+                "Elevation is not supported for safe tab transfers"
+            );
+            anyhow::ensure!(
+                operation != BackendOperationKind::Copy || op_args.recursive,
+                "Safe tab copies require recursive mode"
+            );
+            anyhow::ensure!(
+                target.supports_transfer_write(),
+                "Destination backend does not support safe exclusive creation"
+            );
+            let count = sources.len();
+            let kind = TaskKind::FileOperation {
+                operation,
+                sources,
+                destination: Some(directory.clone()),
+                args: op_args,
+                privileged: false,
+                pty_path: None,
+            };
+            let (id, _) = self.task_manager.add_task(
+                kind,
+                format!("{}: {} item(s)", action.name, count),
+                self.current_dir.clone(),
+            );
+            self.remember_queued_backend(id);
+            if let Some(tab_id) = tab_id {
+                self.task_destinations.insert(id, tab_id);
+            }
+            self.pending_transfers.insert(
+                id,
+                TabTransfer {
+                    destination: target,
+                    directory,
+                    move_items: operation == BackendOperationKind::Move,
+                },
+            );
+            self.task_manager.scan_queue.push_back(id);
+            self.pump_tasks();
+            return Ok(());
+        }
         if elevated && !self.backend.capabilities().elevation {
             anyhow::bail!(
                 "Elevation is not supported on {}",
@@ -7407,6 +8564,7 @@ impl App {
             let description = format!("{}: {} item(s)", action.name, count);
             let cwd = self.current_dir.clone();
             let (id, _) = self.task_manager.add_task(kind, description, cwd);
+            self.remember_queued_backend(id);
             self.task_manager.scan_queue.push_back(id);
             self.pump_tasks();
         }
@@ -7451,13 +8609,53 @@ impl App {
             return self.execute_backend_operation(action, args, elevated);
         }
         let selected = self.selected_action_paths();
-        let commands = ActionRunner::format_command(
-            &action.command,
-            &selected,
-            args,
-            action.bulk,
-            &action.separator,
-        )?;
+        let commands =
+            if action.command.contains("{source.") || action.command.contains("{destination.") {
+                let sources = selected
+                    .iter()
+                    .map(|path| {
+                        StorageLocation::new(
+                            self.backend_instance_id,
+                            self.backend.as_ref(),
+                            path.clone(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let other_tabs: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != self.active_tab)
+                    .map(|(_, tab)| tab)
+                    .collect();
+                let destination = if other_tabs.len() == 1 {
+                    let tab = other_tabs[0];
+                    Some(StorageLocation::new(
+                        tab.backend_instance_id,
+                        tab.backend.as_ref(),
+                        tab.current_dir.clone(),
+                    )?)
+                } else {
+                    None
+                };
+                ActionRunner::format_command_with_locations(
+                    &action.command,
+                    &sources,
+                    destination.as_ref(),
+                    self.backend_instance_id,
+                    args,
+                    action.bulk,
+                    &action.separator,
+                )?
+            } else {
+                ActionRunner::format_command(
+                    &action.command,
+                    &selected,
+                    args,
+                    action.bulk,
+                    &action.separator,
+                )?
+            };
         if commands.is_empty() {
             return Ok(());
         }
@@ -7537,6 +8735,7 @@ impl App {
                 return Ok(());
             }
             let (id, _) = self.task_manager.add_task(kind, description, cwd);
+            self.remember_queued_backend(id);
             self.task_manager.scan_queue.push_back(id);
             self.pump_tasks();
         }
@@ -7544,9 +8743,10 @@ impl App {
     }
 
     pub fn execute_pending_action(&mut self) -> Result<()> {
-        if let Some(action) = self.pending_action.take() {
+        if let Some(action) = self.pending_action.clone() {
             let inputs = self.action_inputs.clone();
             self.execute_action_task(&action, &inputs)?;
+            self.pending_action = None;
         }
         self.action_elevated_now = false;
         self.input_mode = InputMode::Normal;
@@ -7574,6 +8774,7 @@ impl App {
     }
 
     fn apply_task_event(&mut self, event: TaskEvent) -> bool {
+        let finished = !matches!(&event.update, TaskUpdate::Progress(_));
         let failure = match &event.update {
             TaskUpdate::Failed { failure, .. } => Some(failure.clone()),
             _ => None,
@@ -7581,6 +8782,9 @@ impl App {
         let task_id = event.task_id;
         let changed = self.task_manager.apply_event(event);
         if changed {
+            if finished {
+                self.task_origins.remove(&task_id);
+            }
             if let Some(failure) = failure {
                 self.notify_task_failure(task_id, &failure);
             }
@@ -7594,6 +8798,7 @@ impl App {
                 operation,
                 completed,
                 errors,
+                ..
             } => {
                 let completed_set: HashSet<PathBuf> = completed.iter().cloned().collect();
                 if *operation == BackendOperationKind::Delete {
@@ -7657,6 +8862,19 @@ impl App {
         let events = self.task_manager.process_events();
         let changed = !events.is_empty();
         for event in events {
+            let finished = !matches!(&event.update, TaskUpdate::Progress(_));
+            let origin = self.task_origins.get(&event.task_id).copied();
+            let active_tab_id = self.tabs[self.active_tab].id;
+            if finished {
+                if let Some(destination) = self.task_destinations.remove(&event.task_id) {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == destination) {
+                        tab.dirty = true;
+                        if destination == active_tab_id {
+                            self.pending_refresh = true;
+                        }
+                    }
+                }
+            }
             let finished_deleted = match &event.update {
                 TaskUpdate::Finished {
                     data: Some(TaskData::Deleted { deleted, errors }),
@@ -7671,7 +8889,27 @@ impl App {
                 TaskUpdate::Progress(_) => None,
             };
             if let Some(data) = result_data.as_ref() {
-                self.apply_task_result_data(data);
+                if origin.is_none() || origin == Some(active_tab_id) {
+                    self.apply_task_result_data(data);
+                } else if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == origin) {
+                    tab.dirty = true;
+                    if let TaskData::FileOperation {
+                        operation,
+                        completed,
+                        ..
+                    } = data
+                    {
+                        if matches!(
+                            operation,
+                            BackendOperationKind::Move
+                                | BackendOperationKind::Delete
+                                | BackendOperationKind::Rename
+                        ) {
+                            tab.selected_paths.retain(|path| !completed.contains(path));
+                            tab.marked_paths.retain(|path| !completed.contains(path));
+                        }
+                    }
+                }
             }
             if let TaskUpdate::Failed { failure, .. } = &event.update {
                 self.notify_task_failure(event.task_id, failure);
@@ -7681,6 +8919,16 @@ impl App {
                     NotificationLevel::Success,
                     format!("Deleted {} file(s)", deleted),
                 );
+            }
+            if finished {
+                self.transfer_conflicts.remove(&event.task_id);
+                if self.active_transfer_conflicts == Some(event.task_id) {
+                    self.active_transfer_conflicts = None;
+                }
+                if self.reopen_transfer_conflicts == Some(event.task_id) {
+                    self.reopen_transfer_conflicts = None;
+                }
+                self.task_origins.remove(&event.task_id);
             }
         }
         changed
@@ -7892,5 +9140,57 @@ impl Drop for App {
         if let Some(token) = self.preview_prefetch_token.take() {
             token.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn captured_command_cancellation_kills_child_process() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("pid");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", marker.display()));
+        let token = CancellationToken::new();
+        let task_token = token.clone();
+        let task = tokio::spawn(async move { run_captured_command(command, &task_token).await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "captured command did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        token.cancel();
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("captured command cancellation hung")
+            .expect("captured command task panicked")?;
+        assert!(captured.status.is_none());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("captured command child {pid} survived cancellation");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(())
     }
 }

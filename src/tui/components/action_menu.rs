@@ -348,6 +348,7 @@ impl ActionMenuComponent {
             app.action_focus_idx = 0;
             app.action_elevated_now = false;
             app.input_mode = InputMode::Action;
+            app.action_destination_changed();
         }
         Message::Consume
     }

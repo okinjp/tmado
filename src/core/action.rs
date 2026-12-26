@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::core::ssh::shell_quote;
+use crate::core::StorageLocation;
 
 pub struct ActionRunner;
 
@@ -10,6 +11,15 @@ pub struct ActionRunner;
 struct Placeholder {
     index: usize,
     hint: Option<String>,
+    location: Option<LocationPlaceholder>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocationPlaceholder {
+    SourceUri,
+    SourcePath,
+    DestinationUri,
+    DestinationPath,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,12 +47,30 @@ impl ShellContext {
 
 fn parse_placeholder(template: &str, start: usize) -> Option<(usize, Placeholder)> {
     let rest = template.get(start + 1..)?;
+    for (name, location) in [
+        ("source.uri}", LocationPlaceholder::SourceUri),
+        ("source.path}", LocationPlaceholder::SourcePath),
+        ("destination.uri}", LocationPlaceholder::DestinationUri),
+        ("destination.path}", LocationPlaceholder::DestinationPath),
+    ] {
+        if rest.starts_with(name) {
+            return Some((
+                start + 1 + name.len(),
+                Placeholder {
+                    index: usize::MAX,
+                    hint: None,
+                    location: Some(location),
+                },
+            ));
+        }
+    }
     if rest.starts_with('}') {
         return Some((
             start + 2,
             Placeholder {
                 index: 0,
                 hint: None,
+                location: None,
             },
         ));
     }
@@ -66,7 +94,14 @@ fn parse_placeholder(template: &str, start: usize) -> Option<(usize, Placeholder
             Some(after_colon[..close].to_string()),
         )
     };
-    Some((start + 1 + consumed, Placeholder { index, hint }))
+    Some((
+        start + 1 + consumed,
+        Placeholder {
+            index,
+            hint,
+            location: None,
+        },
+    ))
 }
 
 fn is_word_boundary(ch: Option<char>) -> bool {
@@ -79,7 +114,17 @@ fn is_word_boundary(ch: Option<char>) -> bool {
 fn placeholder_is_standalone(template: &str, start: usize, end: usize) -> bool {
     let prev = template[..start].chars().next_back();
     let next = template[end..].chars().next();
-    is_word_boundary(prev) && is_word_boundary(next)
+    let escaped_previous = prev.is_some_and(|ch| {
+        let before = start - ch.len_utf8();
+        template[..before]
+            .bytes()
+            .rev()
+            .take_while(|byte| *byte == b'\\')
+            .count()
+            % 2
+            != 0
+    });
+    is_word_boundary(prev) && !escaped_previous && is_word_boundary(next)
 }
 
 fn render_template<F>(template: &str, bulk: bool, mut replacement: F) -> Result<String>
@@ -140,6 +185,11 @@ where
                 }
                 '{' => {
                     if let Some((end, placeholder)) = parse_placeholder(template, idx) {
+                        if placeholder.location.is_some()
+                            && !placeholder_is_standalone(template, idx, end)
+                        {
+                            bail!("Location placeholders must be standalone shell words");
+                        }
                         if placeholder.index == 0 && placeholder.hint.is_some() {
                             bail!(
                                 "Invalid placeholder at byte {}: path placeholder only supports {{0}} or {{}}",
@@ -335,6 +385,41 @@ fn placeholder_value(placeholder: &Placeholder, args: &[String]) -> Result<Strin
     Ok(shell_quote(value))
 }
 
+fn location_value(
+    placeholder: LocationPlaceholder,
+    sources: &[StorageLocation],
+    destination: Option<&StorageLocation>,
+    execution_backend: u64,
+    separator: &str,
+) -> Result<String> {
+    let (locations, as_path): (Vec<&StorageLocation>, bool) = match placeholder {
+        LocationPlaceholder::SourceUri => (sources.iter().collect(), false),
+        LocationPlaceholder::SourcePath => (sources.iter().collect(), true),
+        LocationPlaceholder::DestinationUri => (
+            vec![destination.context("Destination location is required")?],
+            false,
+        ),
+        LocationPlaceholder::DestinationPath => (
+            vec![destination.context("Destination location is required")?],
+            true,
+        ),
+    };
+    locations
+        .into_iter()
+        .map(|location| {
+            if as_path {
+                if location.backend_instance_id != execution_backend {
+                    bail!("Location path is not available in the action's execution context");
+                }
+                quoted_path(&location.path)
+            } else {
+                Ok(shell_quote(&location.uri))
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|values| values.join(separator))
+}
+
 impl ActionRunner {
     pub fn get_placeholders(template: &str) -> Vec<(usize, String)> {
         let mut placeholders = Vec::new();
@@ -366,6 +451,41 @@ impl ActionRunner {
         bulk: bool,
         separator: &str,
     ) -> Result<Vec<String>> {
+        Self::format_command_inner(template, selected, args, bulk, separator, None, None, 0)
+    }
+
+    pub fn format_command_with_locations(
+        template: &str,
+        sources: &[StorageLocation],
+        destination: Option<&StorageLocation>,
+        execution_backend: u64,
+        args: &[String],
+        bulk: bool,
+        separator: &str,
+    ) -> Result<Vec<String>> {
+        let paths: Vec<PathBuf> = sources.iter().map(|source| source.path.clone()).collect();
+        Self::format_command_inner(
+            template,
+            &paths,
+            args,
+            bulk,
+            separator,
+            Some(sources),
+            destination,
+            execution_backend,
+        )
+    }
+
+    fn format_command_inner(
+        template: &str,
+        selected: &[PathBuf],
+        args: &[String],
+        bulk: bool,
+        separator: &str,
+        locations: Option<&[StorageLocation]>,
+        destination: Option<&StorageLocation>,
+        execution_backend: u64,
+    ) -> Result<Vec<String>> {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
@@ -375,9 +495,10 @@ impl ActionRunner {
             // Bulk mode with safety chunking (to avoid ARG_MAX issues).
             let max_len = 120_000usize;
             let mut current_chunk: Vec<PathBuf> = Vec::new();
+            let mut location_chunk: Vec<StorageLocation> = Vec::new();
             let mut current_len = 0usize;
 
-            for path in selected {
+            for (index, path) in selected.iter().enumerate() {
                 let quoted = quoted_path(path)?;
                 let needed = quoted.len().saturating_add(separator.len());
                 if !current_chunk.is_empty() && current_len.saturating_add(needed) > max_len {
@@ -386,12 +507,19 @@ impl ActionRunner {
                         &current_chunk,
                         args,
                         separator,
+                        locations.map(|_| location_chunk.as_slice()),
+                        destination,
+                        execution_backend,
                     )?);
                     current_chunk.clear();
+                    location_chunk.clear();
                     current_len = 0;
                 }
                 current_len = current_len.saturating_add(needed);
                 current_chunk.push(path.clone());
+                if let Some(locations) = locations {
+                    location_chunk.push(locations[index].clone());
+                }
             }
             if !current_chunk.is_empty() {
                 commands.push(Self::format_bulk_chunk(
@@ -399,13 +527,27 @@ impl ActionRunner {
                     &current_chunk,
                     args,
                     separator,
+                    locations.map(|_| location_chunk.as_slice()),
+                    destination,
+                    execution_backend,
                 )?);
             }
         } else {
-            for path in selected {
+            for (index, path) in selected.iter().enumerate() {
                 let quoted = quoted_path(path)?;
                 let cmd = render_template(template, false, |placeholder| {
-                    if placeholder.index == 0 {
+                    if let Some(location) = placeholder.location {
+                        location_value(
+                            location,
+                            locations
+                                .context("Location placeholders require backend context")?
+                                .get(index..=index)
+                                .context("Missing source location")?,
+                            destination,
+                            execution_backend,
+                            separator,
+                        )
+                    } else if placeholder.index == 0 {
                         Ok(quoted.clone())
                     } else {
                         placeholder_value(placeholder, args)
@@ -422,6 +564,9 @@ impl ActionRunner {
         chunk: &[PathBuf],
         args: &[String],
         separator: &str,
+        locations: Option<&[StorageLocation]>,
+        destination: Option<&StorageLocation>,
+        execution_backend: u64,
     ) -> Result<String> {
         let joined = chunk
             .iter()
@@ -429,7 +574,15 @@ impl ActionRunner {
             .collect::<Result<Vec<_>>>()?
             .join(separator);
         render_template(template, true, |placeholder| {
-            if placeholder.index == 0 {
+            if let Some(location) = placeholder.location {
+                location_value(
+                    location,
+                    locations.context("Location placeholders require backend context")?,
+                    destination,
+                    execution_backend,
+                    separator,
+                )
+            } else if placeholder.index == 0 {
                 Ok(joined.clone())
             } else {
                 placeholder_value(placeholder, args)
@@ -441,6 +594,72 @@ impl ActionRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn location_placeholders_keep_context_and_shell_word_boundaries() -> Result<()> {
+        let source = StorageLocation {
+            backend_instance_id: 7,
+            path: "/src/a ' b".into(),
+            uri: "ssh://one/src/a%20%27%20b".into(),
+        };
+        let destination = StorageLocation {
+            backend_instance_id: 8,
+            path: "/dst".into(),
+            uri: "ssh://two/dst".into(),
+        };
+        let commands = ActionRunner::format_command_with_locations(
+            "cmd {0} {source.path} {source.uri} {destination.uri}",
+            std::slice::from_ref(&source),
+            Some(&destination),
+            7,
+            &[],
+            false,
+            " ",
+        )?;
+        assert_eq!(
+            commands[0],
+            "cmd '/src/a '\\'' b' '/src/a '\\'' b' 'ssh://one/src/a%20%27%20b' 'ssh://two/dst'"
+        );
+        assert!(ActionRunner::format_command_with_locations(
+            "cmd {destination.path}",
+            std::slice::from_ref(&source),
+            Some(&destination),
+            7,
+            &[],
+            false,
+            " "
+        )
+        .is_err());
+        assert!(ActionRunner::format_command_with_locations(
+            "cmd \"{source.uri}\"",
+            std::slice::from_ref(&source),
+            Some(&destination),
+            7,
+            &[],
+            false,
+            " "
+        )
+        .is_err());
+        assert!(ActionRunner::format_command_with_locations(
+            "cmd prefix{source.uri}",
+            &[source],
+            Some(&destination),
+            7,
+            &[],
+            false,
+            " "
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn location_placeholder_rejects_escaped_word_boundaries() {
+        for template in [r"cmd prefix\ {source.uri}", r"cmd x\;{destination.uri}"] {
+            assert!(ActionRunner::validate_template(template, false).is_err());
+        }
+        assert!(ActionRunner::validate_template(r"cmd prefix\\ {source.uri}", false).is_ok());
+    }
 
     #[test]
     fn test_action_runner_format() -> Result<()> {

@@ -36,12 +36,13 @@ cargo build --release
 src/
   main.rs            CLI 引数解析、OneDrive 認証 CLI、TUI 起動
   core/
-    mod.rs           StorageBackend trait、共通型、バックエンド間コピー
-    local.rs         Local バックエンド
-    ssh.rs           OpenSSH + SFTP v3 バックエンド、認証ブリッジ、リモート監視ヘルパー
+    mod.rs           StorageBackend trait、共通型、転送 session trait
+    transfer.rs      URI/tab 宛て転送コーディネーター、衝突検証、排他書き込み
+    local.rs         Local バックエンド、symlink 親の同一性検証付き転送書き込み
+    ssh.rs           OpenSSH + SFTP v3 バックエンド、タスク単位転送 session、認証ブリッジ、監視ヘルパー
     ssh_pty.rs       SFTP pipe と分離した SSH 認証用制御端末
-    onedrive.rs      Microsoft Graph バックエンド、OAuth2 デバイスフロー
-    rclone.rs        rclone CLI バックエンド
+    onedrive.rs      Microsoft Graph バックエンド、OAuth2 デバイスフロー、範囲読み取り検証
+    rclone.rs        rclone CLI バックエンド、子プロセス RAII / キャンセル終了
     duplicate.rs     重複検出（サイズ + BLAKE3 + キャッシュ）
     search.rs        キーワード検索
     cache.rs         SQLite ハッシュキャッシュ、TTL/LRU 整理
@@ -62,7 +63,7 @@ src/
     marquee.rs       ステータスバー等の自動スクロール状態
     task_display.rs  タスク表示の短縮・コマンド要約
     notifications.rs 通知レベル・TTL
-    components/      Explorer / Preview / StatusBar / Task などの UI 部品
+    components/      Explorer / Preview / StatusBar / Task / TransferConflicts などの UI 部品
 docs/                設計ドキュメント
 tests/fixtures/      画像プレビュー検証用フィクスチャ
 tmado.toml.sample    全設定のコメント付きサンプル
@@ -74,7 +75,8 @@ tmado.toml.sample    全設定のコメント付きサンプル
 - **非同期ランタイム**: `tokio` をベースにし、バックエンド I/O や検索・重複探索・アクションをバックグラウンドで実行します。
 - **TUI**: `ratatui` + `crossterm`。`Component` trait で描画と入力処理を分離し、`App` が画面状態とフォーカスを管理します。
 - **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
-- **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。
+- **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。転送の衝突待ちは全タブ共通の通知・Tasks・ステータスバーから開き直せます。
+- **タブと転送**: `WorkspaceTab` はバックエンド Arc・場所・一覧・選択を保持し、タスクは開始元タブ ID と backend handle/location を保持します。`tab://` を含む URI 宛ての Copy/Move だけが `core::transfer` コーディネーターを使い、通常パスは従来のバックエンド操作を使います。転送先は Local/SSH の `begin_transfer_write` / `begin_transfer_overwrite` とタスク単位 `TransferSession` を使い、OneDrive/rclone は転送元のみ対応します。
 - **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。
 - **ランタイムデータ**: キャッシュと認証状態を分離し、XDG ディレクトリ配下へ保存します（後述）。
 
@@ -217,6 +219,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/task-failure-interactive-design.md`](docs/task-failure-interactive-design.md) | タスク失敗詳細、対話 Action、終了復元 |
 | [`docs/task-search-pane-ui-design.md`](docs/task-search-pane-ui-design.md) | Search Results / Tasks のペイン操作 |
 | [`docs/ui-mouse-terminal-design.md`](docs/ui-mouse-terminal-design.md) | マウス操作、Preview/Edit、Guide、狭い画面対応 |
+| [`docs/v0.2.0-tabs-cross-backend-design.md`](docs/v0.2.0-tabs-cross-backend-design.md) | タブ、宛先補完、バックエンド間転送の設計と実装上の制限 |
 
 ## 既知の制約・未完了項目
 
@@ -224,7 +227,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 - `delete_marked` / `mark_smart` はまだ UI 上で直接 await しており、`TaskKind::DeleteFiles` / `TaskKind::SmartMark` への統合が未完了（`docs/loading-indicators-design.md` §4）
 - Terminal/Edit 開始時のプレースホルダ、起動時 SSH 接続メッセージは未実装
-- 複数 SSH ホストの同時接続・ローカル↔SSH の同時切替、バックエンド間転送は対象外
+- タブ間のバックエンド転送は URI/tab 宛てのみ共通コーディネーターを使用し、転送先は Local/SSH のみ。OneDrive/rclone は転送元のみで、排他書き込み session と安全な目的地復旧は未実装。URI 宛ての sudo は拒否し、Action の `overwrite` 設定は自動適用せず衝突画面で解決する。通常パス Action は従来のバックエンド操作と PTY sudo を維持し、SSH/SFTP v3 の上書きは親ディレクトリ置換を原子的に防げない
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
 - Windows は未対応。macOS など Unix 系もリリース前にビルド確認が必要
 - 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）

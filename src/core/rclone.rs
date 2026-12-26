@@ -7,16 +7,59 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 pub struct RcloneBackend {
     remote: String,
+    binary: PathBuf,
+}
+
+/// Kills a spawned rclone process on every early return or dropped future.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already reaped")
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child_mut().wait().await?;
+        self.0 = None;
+        Ok(status)
+    }
+
+    async fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
 }
 
 impl RcloneBackend {
     pub fn new(remote: String) -> Self {
-        Self { remote }
+        Self {
+            remote,
+            binary: PathBuf::from("rclone"),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_binary(remote: String, binary: PathBuf) -> Self {
+        Self { remote, binary }
     }
 
     fn full_path(&self, path: &std::path::Path) -> String {
@@ -49,37 +92,40 @@ impl RcloneBackend {
         Ok(entries)
     }
 
-    async fn run_rclone(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("rclone").args(args).output().await?;
-
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).to_string())
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            Err(anyhow!("rclone failed: {}", err))
-        }
-    }
-
-    async fn run_rclone_output_cancellable(
-        &self,
-        args: &[&str],
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>> {
-        if cancel.is_cancelled() {
-            anyhow::bail!("Directory loading cancelled");
-        }
-        let mut child = Command::new("rclone")
+    fn base_command<I, S>(&self, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let mut command = Command::new(&self.binary);
+        command
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdout = child
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn run_output(
+        &self,
+        args: &[String],
+        cancel: Option<&CancellationToken>,
+        cancel_message: &str,
+    ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+            anyhow::bail!("{}", cancel_message);
+        }
+        let mut command = self.base_command(args);
+        let child = command.spawn()?;
+        let mut guard = ChildGuard::new(child);
+        let mut stdout = guard
+            .child_mut()
             .stdout
             .take()
             .ok_or_else(|| anyhow!("rclone stdout unavailable"))?;
-        let mut stderr = child
+        let mut stderr = guard
+            .child_mut()
             .stderr
             .take()
             .ok_or_else(|| anyhow!("rclone stderr unavailable"))?;
@@ -93,19 +139,52 @@ impl RcloneBackend {
             let _ = stderr.read_to_end(&mut buffer).await;
             buffer
         });
-        let status = tokio::select! {
-            status = child.wait() => Some(status?),
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                None
+        let outcome = match cancel {
+            Some(cancel) => {
+                tokio::select! {
+                    biased;
+                    result = guard.wait() => result.map(Some).map_err(anyhow::Error::from),
+                    _ = cancel.cancelled() => {
+                        guard.kill_and_wait().await;
+                        Ok(None)
+                    }
+                }
+            }
+            None => guard.wait().await.map(Some).map_err(anyhow::Error::from),
+        };
+        let outcome = match outcome {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => Err(anyhow!("{}", cancel_message)),
+            Err(error) => {
+                guard.kill_and_wait().await;
+                Err(error)
             }
         };
         let stdout = stdout_task.await.unwrap_or_default();
         let stderr = stderr_task.await.unwrap_or_default();
-        let Some(status) = status else {
-            anyhow::bail!("Directory loading cancelled");
-        };
+        Ok((outcome?, stdout, stderr))
+    }
+
+    async fn run_rclone(&self, args: &[&str]) -> Result<String> {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let (status, stdout, stderr) = self.run_output(&args, None, "").await?;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&stdout).to_string())
+        } else {
+            let err = String::from_utf8_lossy(&stderr);
+            Err(anyhow!("rclone failed: {}", err))
+        }
+    }
+
+    async fn run_rclone_output_cancellable(
+        &self,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let (status, stdout, stderr) = self
+            .run_output(&args, Some(cancel), "Directory loading cancelled")
+            .await?;
         if status.success() {
             Ok(stdout)
         } else {
@@ -120,36 +199,34 @@ impl RcloneBackend {
         ctx: &OperationContext,
     ) -> Result<String> {
         ctx.check_cancel()?;
-        let mut child = Command::new("rclone")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let status = tokio::select! {
-            status = child.wait() => status?,
-            _ = ctx.cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                anyhow::bail!("Operation cancelled");
-            }
-        };
+        let (status, _stdout, stderr) = self
+            .run_output(args, Some(&ctx.cancel), "Operation cancelled")
+            .await?;
         if status.success() {
             Ok(String::new())
-        } else {
+        } else if stderr.is_empty() {
             anyhow::bail!("rclone failed with status {}", status)
+        } else {
+            anyhow::bail!(
+                "rclone failed with status {}: {}",
+                status,
+                String::from_utf8_lossy(&stderr).trim()
+            )
         }
     }
 
     async fn destination_exists(&self, path: &std::path::Path) -> bool {
         let full = self.full_path(path);
-        Command::new("rclone")
-            .args(["lsjson", "--stat", &full])
-            .stdin(std::process::Stdio::null())
+        let mut command = self.base_command(["lsjson", "--stat", &full]);
+        command
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+            .stderr(std::process::Stdio::null());
+        let Ok(child) = command.spawn() else {
+            return false;
+        };
+        let mut guard = ChildGuard::new(child);
+        guard
+            .wait()
             .await
             .map(|status| status.success())
             .unwrap_or(false)
@@ -158,6 +235,17 @@ impl RcloneBackend {
 
 #[async_trait]
 impl StorageBackend for RcloneBackend {
+    fn storage_uri(&self, path: &std::path::Path) -> Result<String> {
+        let mut uri = reqwest::Url::parse("rc://placeholder/")?;
+        uri.set_host(Some(&self.remote))
+            .map_err(|_| anyhow!("Invalid rclone remote name"))?;
+        uri.set_path(&format!(
+            "/{}",
+            path.to_string_lossy().trim_start_matches('/')
+        ));
+        Ok(uri.to_string())
+    }
+
     fn preview_policy(&self) -> super::PreviewPolicy {
         super::PreviewPolicy::Remote
     }
@@ -202,15 +290,12 @@ impl StorageBackend for RcloneBackend {
 
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
-        let output = Command::new("rclone")
-            .args(["cat", &full_path])
-            .output()
-            .await?;
-
-        if output.status.success() {
-            Ok(output.stdout)
+        let args = vec!["cat".to_string(), full_path];
+        let (status, stdout, stderr) = self.run_output(&args, None, "").await?;
+        if status.success() {
+            Ok(stdout)
         } else {
-            let err = String::from_utf8_lossy(&output.stderr);
+            let err = String::from_utf8_lossy(&stderr);
             Err(anyhow!("rclone cat failed: {}", err))
         }
     }
@@ -219,39 +304,53 @@ impl StorageBackend for RcloneBackend {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
         let offset_str = offset.to_string();
         let count_str = length.to_string();
-        let output = Command::new("rclone")
-            .args([
-                "cat",
-                "--offset",
-                &offset_str,
-                "--count",
-                &count_str,
-                &full_path,
-            ])
-            .output()
-            .await?;
-        if output.status.success() {
-            Ok(output.stdout)
+        let args = vec![
+            "cat".to_string(),
+            "--offset".to_string(),
+            offset_str,
+            "--count".to_string(),
+            count_str,
+            full_path,
+        ];
+        let (status, stdout, stderr) = self.run_output(&args, None, "").await?;
+        if status.success() {
+            Ok(stdout)
         } else {
-            let err = String::from_utf8_lossy(&output.stderr);
+            let err = String::from_utf8_lossy(&stderr);
             Err(anyhow!("rclone cat range failed: {}", err))
         }
     }
 
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
-        let mut child = Command::new("rclone")
-            .args(["rcat", &full_path])
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-
+        let mut command = self.base_command(["rcat", &full_path]);
+        command.stdin(std::process::Stdio::piped());
+        let child = command.spawn()?;
+        let mut guard = ChildGuard::new(child);
         use tokio::io::AsyncWriteExt;
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(data).await?;
-        stdin.flush().await?;
+        let mut stdin = guard
+            .child_mut()
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("rclone rcat stdin unavailable"))?;
+        let write_result = async {
+            stdin.write_all(data).await?;
+            stdin.flush().await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
         drop(stdin);
-
-        let status = child.wait().await?;
+        if let Err(error) = write_result {
+            guard.kill_and_wait().await;
+            return Err(error.into());
+        }
+        let status = match guard.wait().await {
+            Ok(status) => status,
+            Err(error) => {
+                guard.kill_and_wait().await;
+                return Err(error.into());
+            }
+        };
         if status.success() {
             Ok(())
         } else {
@@ -268,16 +367,16 @@ impl StorageBackend for RcloneBackend {
         progress: Option<super::ProgressCallback>,
     ) -> Result<u64> {
         let full_path = self.full_path(path);
-        let mut child = Command::new("rclone")
-            .args(["cat", &full_path])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let mut stdout = child
+        let mut command = self.base_command(["cat", &full_path]);
+        let child = command.spawn()?;
+        let mut guard = ChildGuard::new(child);
+        let mut stdout = guard
+            .child_mut()
             .stdout
             .take()
             .ok_or_else(|| anyhow!("rclone cat stdout unavailable"))?;
-        let mut stderr = child
+        let mut stderr = guard
+            .child_mut()
             .stderr
             .take()
             .ok_or_else(|| anyhow!("rclone cat stderr unavailable"))?;
@@ -309,8 +408,7 @@ impl StorageBackend for RcloneBackend {
         let result: Result<u64> = loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    guard.kill_and_wait().await;
                     break Err(anyhow!("Operation cancelled"));
                 }
                 read = stdout.read(&mut buf) => match read {
@@ -318,13 +416,11 @@ impl StorageBackend for RcloneBackend {
                     Ok(n) => {
                         let next = total.saturating_add(n as u64);
                         if max_bytes > 0 && next > max_bytes {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                            guard.kill_and_wait().await;
                             break Err(anyhow!("File exceeds external preview input limit"));
                         }
                         if let Err(error) = file.write_all(&buf[..n]).await {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                            guard.kill_and_wait().await;
                             break Err(error.into());
                         }
                         total = next;
@@ -333,8 +429,7 @@ impl StorageBackend for RcloneBackend {
                         }
                     }
                     Err(error) => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        guard.kill_and_wait().await;
                         break Err(error.into());
                     }
                 }
@@ -344,7 +439,14 @@ impl StorageBackend for RcloneBackend {
             let _ = stderr_task.await;
             return result;
         }
-        let status = child.wait().await?;
+        let status = match guard.wait().await {
+            Ok(status) => status,
+            Err(error) => {
+                guard.kill_and_wait().await;
+                let _ = stderr_task.await;
+                return Err(error.into());
+            }
+        };
         let stderr_text = stderr_task.await.unwrap_or_default();
         if !status.success() {
             return Err(anyhow!("rclone cat failed: {}", stderr_text.trim()));
@@ -355,11 +457,8 @@ impl StorageBackend for RcloneBackend {
 
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
         let full_path = format!("{}:{}", self.remote, path.to_string_lossy());
-        let status = Command::new("rclone")
-            .args(["deletefile", &full_path])
-            .status()
-            .await?;
-
+        let args = vec!["deletefile".to_string(), full_path];
+        let (status, _stdout, _stderr) = self.run_output(&args, None, "").await?;
         if status.success() {
             Ok(())
         } else {
@@ -575,5 +674,130 @@ mod tests {
         assert!(!caps.shell && !caps.elevation && !caps.chmod && !caps.chown);
         assert!(caps.create_dir && caps.copy && caps.move_items && caps.rename);
         assert!(caps.recursive_delete);
+    }
+
+    #[cfg(unix)]
+    fn write_sleeping_script(dir: &std::path::Path, marker_name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = dir.join(marker_name);
+        let script = dir.join("fake-rclone");
+        let body = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_file(path: &std::path::Path) -> i32 {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake rclone did not record its pid"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_exited(pid: i32) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // Clean up before failing so the test runner does not leak it.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("child process {pid} was not terminated");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellable_rclone_directory_load_kills_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pid");
+        let script = write_sleeping_script(dir.path(), "pid");
+        let backend = RcloneBackend::with_binary("remote".into(), script);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                backend
+                    .list_directory_cancellable(&PathBuf::from("/dir"), cancel)
+                    .await
+            }
+        });
+        let pid = wait_for_pid_file(&marker).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("cancellable rclone call did not stop")
+            .unwrap();
+        assert!(result.is_err());
+        assert_process_exited(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_to_local_file_cancellation_kills_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pid");
+        let script = write_sleeping_script(dir.path(), "pid");
+        let backend = RcloneBackend::with_binary("remote".into(), script);
+        let cancel = CancellationToken::new();
+        let destination = dir.path().join("out");
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            let destination = destination.clone();
+            async move {
+                backend
+                    .copy_to_local_file(&PathBuf::from("/file"), &destination, 1024, &cancel, None)
+                    .await
+            }
+        });
+        let pid = wait_for_pid_file(&marker).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("copy_to_local_file did not observe cancellation")
+            .unwrap();
+        assert!(result.is_err());
+        assert_process_exited(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_rclone_write_future_kills_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pid");
+        let script = write_sleeping_script(dir.path(), "pid");
+        let backend = std::sync::Arc::new(RcloneBackend::with_binary("remote".into(), script));
+        let destination = PathBuf::from("/file");
+        let task = tokio::spawn({
+            let backend = std::sync::Arc::clone(&backend);
+            async move {
+                let data = vec![0u8; 64 * 1024];
+                backend.write_file(&destination, &data).await
+            }
+        });
+        let pid = wait_for_pid_file(&marker).await;
+        task.abort();
+        let _ = task.await;
+        assert_process_exited(pid).await;
     }
 }

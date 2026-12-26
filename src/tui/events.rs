@@ -21,6 +21,11 @@ pub struct OpenedBackend {
 }
 
 pub enum BackendEvent {
+    TransferConflicts {
+        task_id: crate::tui::tasks::TaskId,
+        prompt: crate::core::transfer::TransferConflictPrompt,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::core::transfer::ConflictDecision>>,
+    },
     FileChanged(PathBuf),
     SshWatcherStopped {
         generation: u64,

@@ -18,6 +18,7 @@ pub struct ActionFormComponent {
     run_area: Option<Rect>,
     cancel_area: Option<Rect>,
     last_full_area: Option<Rect>,
+    suggestion_areas: Vec<(usize, Rect)>,
 }
 
 impl ActionFormComponent {
@@ -28,6 +29,7 @@ impl ActionFormComponent {
             run_area: None,
             cancel_area: None,
             last_full_area: None,
+            suggestion_areas: Vec::new(),
         }
     }
 
@@ -38,6 +40,14 @@ impl ActionFormComponent {
     #[cfg(test)]
     pub fn cancel_rect(&self) -> Option<Rect> {
         self.cancel_area
+    }
+
+    #[cfg(test)]
+    pub fn suggestion_rect(&self, index: usize) -> Option<Rect> {
+        self.suggestion_areas
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, rect)| *rect)
     }
 
     fn has_optional_toggle(action: &crate::core::config::ActionConfig, app: &App) -> bool {
@@ -61,6 +71,7 @@ impl ActionFormComponent {
 
 impl Component for ActionFormComponent {
     fn draw(&mut self, f: &mut Frame, _area: Rect, app: &mut App) {
+        self.suggestion_areas.clear();
         if app.input_mode != InputMode::Action || app.pending_action.is_none() {
             self.last_full_area = None;
             self.input_areas.clear();
@@ -205,63 +216,102 @@ impl Component for ActionFormComponent {
                 ),
             );
             if preview_rect.height > 0 {
-                let (preview_body, preview_title) = if action.is_backend_operation() {
-                    let summary =
-                        app.backend_operation_preview(&action, &app.action_inputs, elevated);
-                    let title = if elevated {
-                        " Operation [sudo] "
-                    } else {
-                        " Operation "
-                    };
-                    (summary, title)
+                if app.action_destination_focused() && !app.path_suggestions.is_empty() {
+                    let rows = preview_rect.height as usize;
+                    let selected = app.path_suggestion_index.unwrap_or(0);
+                    let start = selected.saturating_add(1).saturating_sub(rows);
+                    for (row, (index, suggestion)) in app
+                        .path_suggestions
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(rows)
+                        .enumerate()
+                    {
+                        let rect = Rect::new(
+                            preview_rect.x,
+                            preview_rect.y + row as u16,
+                            preview_rect.width,
+                            1,
+                        );
+                        let style = if app.path_suggestion_index == Some(index) {
+                            Style::default().fg(Color::Black).bg(Color::Cyan)
+                        } else {
+                            Style::default().fg(Color::Cyan)
+                        };
+                        f.render_widget(
+                            Paragraph::new(truncate_end_width(
+                                &suggestion.value,
+                                rect.width as usize,
+                            ))
+                            .style(style),
+                            rect,
+                        );
+                        self.suggestion_areas.push((index, rect));
+                    }
                 } else {
-                    let selected_paths = app.selected_action_paths();
-                    let cmd_preview = match ActionRunner::format_command(
-                        &action.command,
-                        &selected_paths,
-                        &app.action_inputs,
-                        action.bulk,
-                        &action.separator,
-                    ) {
-                        Ok(commands) => {
-                            let display_commands: Vec<String> = if elevated {
-                                commands
-                                    .iter()
-                                    .map(|cmd| ssh::sudo_wrap_command(cmd))
-                                    .collect()
-                            } else {
-                                commands
-                            };
-                            if display_commands.len() > 5 {
-                                format!(
-                                    "{} commands generated (e.g. {})",
-                                    display_commands.len(),
-                                    display_commands[0]
-                                )
-                            } else {
-                                display_commands.join("\n")
-                            }
-                        }
-                        Err(error) => format!("Invalid template: {}", error),
-                    };
-                    let title = if elevated {
-                        " Preview [sudo] "
+                    let (preview_body, preview_title) = if app.action_destination_focused()
+                        && app.path_error.is_some()
+                    {
+                        (app.path_error.clone().unwrap_or_default(), " Completion ")
+                    } else if action.is_backend_operation() {
+                        let summary =
+                            app.backend_operation_preview(&action, &app.action_inputs, elevated);
+                        let title = if elevated {
+                            " Operation [sudo] "
+                        } else {
+                            " Operation "
+                        };
+                        (summary, title)
                     } else {
-                        " Preview "
+                        let selected_paths = app.selected_action_paths();
+                        let cmd_preview = match ActionRunner::format_command(
+                            &action.command,
+                            &selected_paths,
+                            &app.action_inputs,
+                            action.bulk,
+                            &action.separator,
+                        ) {
+                            Ok(commands) => {
+                                let display_commands: Vec<String> = if elevated {
+                                    commands
+                                        .iter()
+                                        .map(|cmd| ssh::sudo_wrap_command(cmd))
+                                        .collect()
+                                } else {
+                                    commands
+                                };
+                                if display_commands.len() > 5 {
+                                    format!(
+                                        "{} commands generated (e.g. {})",
+                                        display_commands.len(),
+                                        display_commands[0]
+                                    )
+                                } else {
+                                    display_commands.join("\n")
+                                }
+                            }
+                            Err(error) => format!("Invalid template: {}", error),
+                        };
+                        let title = if elevated {
+                            " Preview [sudo] "
+                        } else {
+                            " Preview "
+                        };
+                        (format!("Command:\n{}", cmd_preview), title)
                     };
-                    (format!("Command:\n{}", cmd_preview), title)
-                };
-                f.render_widget(
-                    Paragraph::new(preview_body)
-                        .block(
-                            Block::default()
-                                .title(preview_title)
-                                .borders(Borders::ALL)
-                                .border_style(Style::default().dim()),
-                        )
-                        .wrap(ratatui::widgets::Wrap { trim: false }),
-                    preview_rect,
-                );
+                    f.render_widget(
+                        Paragraph::new(preview_body)
+                            .block(
+                                Block::default()
+                                    .title(preview_title)
+                                    .borders(Borders::ALL)
+                                    .border_style(Style::default().dim()),
+                            )
+                            .wrap(ratatui::widgets::Wrap { trim: false }),
+                        preview_rect,
+                    );
+                }
             }
         }
 
@@ -367,8 +417,29 @@ impl Component for ActionFormComponent {
                 let (run_idx, cancel_idx, total) = Self::focus_indices(optional, field_count);
                 let toggle_idx = if optional { Some(field_count) } else { None };
                 match key.code {
+                    KeyCode::Down
+                        if app.action_destination_focused() && !app.path_suggestions.is_empty() =>
+                    {
+                        app.move_path_suggestion(1);
+                        return Ok(Message::Consume);
+                    }
+                    KeyCode::Up
+                        if app.action_destination_focused()
+                            && app.path_suggestion_index.is_some() =>
+                    {
+                        app.move_path_suggestion(-1);
+                        return Ok(Message::Consume);
+                    }
+                    KeyCode::Tab | KeyCode::Enter
+                        if app.action_destination_focused()
+                            && app.path_suggestion_index.is_some() =>
+                    {
+                        app.complete_action_destination();
+                        return Ok(Message::Consume);
+                    }
                     KeyCode::Tab | KeyCode::Down => {
                         app.action_focus_idx = (app.action_focus_idx + 1) % total;
+                        app.action_destination_changed();
                         return Ok(Message::Consume);
                     }
                     KeyCode::BackTab | KeyCode::Up => {
@@ -377,18 +448,22 @@ impl Component for ActionFormComponent {
                         } else {
                             app.action_focus_idx - 1
                         };
+                        app.action_destination_changed();
                         return Ok(Message::Consume);
                     }
                     KeyCode::Enter => {
                         if app.action_focus_idx < field_count {
                             app.action_focus_idx += 1;
+                            app.action_destination_changed();
                         } else if Some(app.action_focus_idx) == toggle_idx {
                             app.action_elevated_now = !app.action_elevated_now;
                         } else if app.action_focus_idx == run_idx {
+                            app.cancel_path_suggestions();
                             if let Err(e) = app.execute_pending_action() {
                                 return Ok(Message::Error(e.to_string()));
                             }
                         } else if app.action_focus_idx == cancel_idx {
+                            app.cancel_path_suggestions();
                             app.input_mode = InputMode::Normal;
                             app.pending_action = None;
                             app.action_elevated_now = false;
@@ -400,6 +475,7 @@ impl Component for ActionFormComponent {
                         return Ok(Message::Consume);
                     }
                     KeyCode::Esc => {
+                        app.cancel_path_suggestions();
                         app.input_mode = InputMode::Normal;
                         app.pending_action = None;
                         app.action_elevated_now = false;
@@ -407,10 +483,12 @@ impl Component for ActionFormComponent {
                     }
                     KeyCode::Char(c) if app.action_focus_idx < field_count => {
                         app.action_inputs[app.action_focus_idx].push(c);
+                        app.action_destination_changed();
                         return Ok(Message::Consume);
                     }
                     KeyCode::Backspace if app.action_focus_idx < field_count => {
                         app.action_inputs[app.action_focus_idx].pop();
+                        app.action_destination_changed();
                         return Ok(Message::Consume);
                     }
                     _ => {}
@@ -426,6 +504,15 @@ impl Component for ActionFormComponent {
                 let (run_idx, _, _) = Self::focus_indices(optional, field_count);
                 let toggle_idx = if optional { Some(field_count) } else { None };
 
+                for (index, area) in &self.suggestion_areas {
+                    if x >= area.x && x < area.right() && y >= area.y && y < area.bottom() {
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                            app.path_suggestion_index = Some(*index);
+                            app.complete_action_destination();
+                        }
+                        return Ok(Message::Consume);
+                    }
+                }
                 for (i, area) in &self.input_areas {
                     if x >= area.x
                         && x < area.x + area.width
@@ -434,6 +521,7 @@ impl Component for ActionFormComponent {
                     {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                             app.action_focus_idx = *i;
+                            app.action_destination_changed();
                         }
                         return Ok(Message::Consume);
                     }
@@ -463,6 +551,7 @@ impl Component for ActionFormComponent {
                     {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                             app.action_focus_idx = run_idx;
+                            app.cancel_path_suggestions();
                             if let Err(e) = app.execute_pending_action() {
                                 return Ok(Message::Error(e.to_string()));
                             }
@@ -478,6 +567,7 @@ impl Component for ActionFormComponent {
                         && y < area.y + area.height
                     {
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                            app.cancel_path_suggestions();
                             app.input_mode = InputMode::Normal;
                             app.pending_action = None;
                             app.action_elevated_now = false;

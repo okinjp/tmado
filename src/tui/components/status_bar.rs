@@ -22,6 +22,7 @@ pub enum StatusBarAction {
     OpenGuide,
     Refresh,
     OpenPathInput,
+    OpenConflicts,
 }
 
 pub struct StatusBarComponent;
@@ -73,6 +74,13 @@ impl StatusBarComponent {
             if rect_contains(rect, x, y) {
                 return StatusBarAction::OpenPathInput;
             }
+        }
+        if app
+            .ui_layout
+            .status_conflict_rect
+            .is_some_and(|rect| rect_contains(rect, x, y))
+        {
+            return StatusBarAction::OpenConflicts;
         }
         if in_status {
             StatusBarAction::Consume
@@ -187,6 +195,8 @@ impl StatusBarComponent {
             } else {
                 Self::notification_hint(app)
             };
+            // Keep the notification message first so narrow status bars do
+            // not truncate the actionable text ("needs conflict", errors).
             let text = format!(
                 " {}: {} {}",
                 notification.level.label(),
@@ -197,6 +207,13 @@ impl StatusBarComponent {
                 PrimaryKind::Notification,
                 text,
                 Some(style_for_level(notification.level)),
+            );
+        }
+        if !app.transfer_conflicts.is_empty() {
+            return (
+                PrimaryKind::Task,
+                format!(" Conflicts: {} (click)", app.transfer_conflicts.len()),
+                Some(style_for_level(NotificationLevel::Warning)),
             );
         }
         if let Some(activity) = &app.activity {
@@ -290,8 +307,12 @@ impl Component for StatusBarComponent {
         let now = Instant::now();
         let tier = Self::tier_for_width(area.width);
         let (hints_raw, refresh_text) = Self::build_hints(app);
+        let conflict_only =
+            !app.transfer_conflicts.is_empty() && app.notifications.current().is_none();
         let max_hint_width = match tier {
-            StatusTier::Wide => area.width as usize,
+            StatusTier::Wide => {
+                (area.width as usize).saturating_sub(if conflict_only { 22 } else { 0 })
+            }
             StatusTier::Medium => ((area.width as usize * 45) / 100).max(10),
             StatusTier::Narrow => {
                 if area.width >= 40 {
@@ -322,8 +343,12 @@ impl Component for StatusBarComponent {
 
         let (kind, mut primary_text, notification_style) = Self::build_primary(app, tier);
         if kind == PrimaryKind::Task && tier == StatusTier::Narrow {
-            let (narrow_text, _) = Self::narrow_task_primary(app, left_width as usize);
-            primary_text = narrow_text;
+            if app.transfer_conflicts.is_empty() {
+                let (narrow_text, _) = Self::narrow_task_primary(app, left_width as usize);
+                primary_text = narrow_text;
+            } else {
+                primary_text = format!(" Conflicts: {}", app.transfer_conflicts.len());
+            }
         }
         let project_badge_in_title = app
             .preview_title_for_width(app.preview_area.width)
@@ -438,6 +463,12 @@ impl Component for StatusBarComponent {
         app.ui_layout.status_guide_rect = rect_for("[h] Guide ");
         app.ui_layout.status_refresh_rect = refresh_text.as_deref().and_then(rect_for);
         app.ui_layout.status_dir_rect = dir_rect;
+        app.ui_layout.status_conflict_rect = if !app.transfer_conflicts.is_empty() {
+            let width = dir_rect.map_or(chunks[0].width, |rect| rect.x.saturating_sub(area.x));
+            Some(Rect::new(area.x, area.y, width, area.height))
+        } else {
+            None
+        };
 
         let status_style = notification_style
             .unwrap_or_else(|| Style::default().bg(Color::White).fg(Color::Black));

@@ -32,6 +32,7 @@ pub struct UiLayout {
     pub status_guide_rect: Option<Rect>,
     pub status_refresh_rect: Option<Rect>,
     pub status_dir_rect: Option<Rect>,
+    pub status_conflict_rect: Option<Rect>,
     pub terminal_inner: Option<Rect>,
 }
 
@@ -48,6 +49,7 @@ impl UiLayout {
         self.status_guide_rect = None;
         self.status_refresh_rect = None;
         self.status_dir_rect = None;
+        self.status_conflict_rect = None;
         self.terminal_inner = None;
     }
 }

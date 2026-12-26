@@ -17,6 +17,73 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 
+async fn bounded_range_response(
+    mut response: reqwest::Response,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>> {
+    let status = response.status();
+    let expected_length = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let value = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .context("Missing Content-Range in range response")?
+            .to_str()?;
+        let range = value
+            .strip_prefix("bytes ")
+            .and_then(|value| value.split_once('/'))
+            .map(|(range, _)| range)
+            .and_then(|range| range.split_once('-'))
+            .context("Invalid Content-Range in range response")?;
+        let start = range.0.parse::<u64>()?;
+        let end = range.1.parse::<u64>()?;
+        let count = end
+            .checked_sub(start)
+            .and_then(|n| n.checked_add(1))
+            .context("Invalid Content-Range bounds")?;
+        anyhow::ensure!(
+            start == offset && count <= length,
+            "Unexpected Content-Range in range response"
+        );
+        Some(count)
+    } else {
+        anyhow::ensure!(
+            status == reqwest::StatusCode::OK && offset == 0,
+            "Server did not honor the requested byte range"
+        );
+        None
+    };
+    if let Some(size) = response.content_length() {
+        anyhow::ensure!(size <= length, "Range response exceeds requested length");
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let next = (data.len() as u64)
+            .checked_add(chunk.len() as u64)
+            .context("Range response length overflow")?;
+        anyhow::ensure!(next <= length, "Range response exceeds requested length");
+        data.extend_from_slice(&chunk);
+    }
+    if let Some(expected) = expected_length {
+        anyhow::ensure!(
+            data.len() as u64 == expected,
+            "Range response length does not match Content-Range"
+        );
+    }
+    Ok(data)
+}
+
+async fn operation_or_cancel<F, T>(ctx: &OperationContext, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => anyhow::bail!("Operation cancelled"),
+        result = future => result,
+    }
+}
+
 pub type OneDriveAuthClient = oauth2::basic::BasicClient<
     EndpointSet,
     EndpointSet,
@@ -1042,52 +1109,63 @@ impl OneDriveBackend {
 
         if move_item && src_drive_id == dest_drive_id {
             let url = self.item_by_id_url(&src_drive_id, &src_item_id);
-            let response = self
-                .client
-                .patch(url)
-                .bearer_auth(&token)
-                .json(&serde_json::json!({
-                    "name": name,
-                    "parentReference": { "id": parent_item_id }
-                }))
-                .send()
-                .await?;
-            Self::ensure_success(response, "move item").await?;
+            operation_or_cancel(ctx, async {
+                let response = self
+                    .client
+                    .patch(url)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({
+                        "name": name,
+                        "parentReference": { "id": parent_item_id }
+                    }))
+                    .send()
+                    .await?;
+                Self::ensure_success(response, "move item").await
+            })
+            .await?;
             ctx.report(1, 1, format!("Moving {}", src.display()));
             return Ok(());
         }
 
         let copy_url = format!("{}/copy", self.item_by_id_url(&src_drive_id, &src_item_id));
-        let response = self
-            .client
-            .post(copy_url)
-            .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "name": name,
-                "parentReference": {
-                    "driveId": dest_drive_id,
-                    "id": parent_item_id
-                }
-            }))
-            .send()
-            .await?;
-        let monitor = response
-            .headers()
-            .get("location")
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.to_string());
-        Self::ensure_success(response, "copy item").await?;
+        let monitor = operation_or_cancel(ctx, async {
+            let response = self
+                .client
+                .post(copy_url)
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "name": name,
+                    "parentReference": {
+                        "driveId": dest_drive_id,
+                        "id": parent_item_id
+                    }
+                }))
+                .send()
+                .await?;
+            let monitor = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string());
+            Self::ensure_success(response, "copy item").await?;
+            Ok(monitor)
+        })
+        .await?;
         if let Some(monitor_url) = monitor {
             for attempt in 0..600u32 {
                 ctx.check_cancel()?;
-                let status_resp = self
-                    .client
-                    .get(&monitor_url)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = status_resp.status();
-                let body = status_resp.text().await.unwrap_or_default();
+                let (status, body) = operation_or_cancel(ctx, async {
+                    let status_resp = self
+                        .client
+                        .get(&monitor_url)
+                        .bearer_auth(&token)
+                        .send()
+                        .await?;
+                    let status = status_resp.status();
+                    let body = status_resp.text().await.unwrap_or_default();
+                    Ok((status, body))
+                })
+                .await?;
                 if !status.is_success() {
                     anyhow::bail!("OneDrive copy monitor failed: {} - {}", status, body);
                 }
@@ -1105,9 +1183,14 @@ impl OneDriveBackend {
                 if attempt == 599 {
                     anyhow::bail!("OneDrive copy did not complete in time");
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => anyhow::bail!("Operation cancelled"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
             }
         }
+        ctx.check_cancel()?;
         if move_item && src_drive_id != dest_drive_id {
             if let Err(error) = self
                 .delete_by_ref(&token, &src_drive_id, &src_item_id)
@@ -1206,6 +1289,15 @@ impl OneDriveBackend {
 
 #[async_trait]
 impl StorageBackend for OneDriveBackend {
+    fn storage_uri(&self, path: &Path) -> Result<String> {
+        let mut uri = reqwest::Url::parse("od://placeholder/")?;
+        uri.set_path(&format!(
+            "/{}",
+            path.to_string_lossy().trim_start_matches('/')
+        ));
+        Ok(format!("od://{}", uri.path().trim_start_matches('/')))
+    }
+
     fn scope_id(&self) -> String {
         "od://".to_string()
     }
@@ -1420,6 +1512,9 @@ impl StorageBackend for OneDriveBackend {
     }
 
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
         let token = self.get_valid_token().await?;
         let target = self.resolve_operation_target(&token, path).await?;
         let url = match target {
@@ -1441,7 +1536,7 @@ impl StorageBackend for OneDriveBackend {
             .send()
             .await?;
         let response = Self::ensure_success(response, "read file range").await?;
-        Ok(response.bytes().await?.to_vec())
+        bounded_range_response(response, offset, length).await
     }
 
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
@@ -1884,6 +1979,52 @@ mod tests {
         };
         let auth_client = auth::create_client("id", "common", None).unwrap();
         OneDriveBackend::new(token_data, auth_client, None).with_base_url(server_uri.to_string())
+    }
+
+    #[tokio::test]
+    async fn range_response_is_bounded_and_checks_offsets() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/partial"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 2-4/10")
+                    .set_body_bytes(b"cde"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ignored"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abcdefghij"))
+            .mount(&server)
+            .await;
+        let client = Client::new();
+        let partial = format!("{}/partial", server.uri());
+        let ignored = format!("{}/ignored", server.uri());
+        assert_eq!(
+            bounded_range_response(client.get(&partial).send().await?, 2, 3).await?,
+            b"cde"
+        );
+        assert!(
+            bounded_range_response(client.get(&partial).send().await?, 0, 3)
+                .await
+                .is_err()
+        );
+        assert!(
+            bounded_range_response(client.get(&ignored).send().await?, 0, 3)
+                .await
+                .is_err()
+        );
+        assert!(
+            bounded_range_response(client.get(&ignored).send().await?, 2, 20)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            bounded_range_response(client.get(&ignored).send().await?, 0, 10).await?,
+            b"abcdefghij"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -2436,6 +2577,98 @@ mod tests {
         let message = format!("{:#}", error);
         assert!(message.contains("Failed to create OneDrive token directory"));
         assert!(message.contains("blocked"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copy_move_cancellation_interrupts_monitor_polling() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"personal","name":"OneDrive"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"root-id","name":"root","folder":{},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/src.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"src-id","name":"src.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/dest.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/src-id/copy"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", format!("{}/slow-monitor", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/slow-monitor"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(serde_json::json!({"status":"completed"})),
+            )
+            .mount(&server)
+            .await;
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+        let cancel = ctx.cancel.clone();
+        let task = tokio::spawn(async move {
+            backend
+                .copy_entry(
+                    &PathBuf::from("/onedrive/src.txt"),
+                    &PathBuf::from("/onedrive/dest.txt"),
+                    &CopyOptions {
+                        overwrite: false,
+                        recursive: true,
+                    },
+                    &ctx,
+                )
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let requests = server.received_requests().await.unwrap_or_default();
+            if requests
+                .iter()
+                .any(|request| request.url.path() == "/slow-monitor")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "copy monitor polling did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("copy cancellation did not stop monitor polling")
+            .expect("copy task panicked");
+        let error = result.expect_err("slow monitor should have been cancelled");
+        assert!(
+            format!("{:#}", error).contains("Operation cancelled"),
+            "unexpected error: {:#}",
+            error
+        );
         Ok(())
     }
 

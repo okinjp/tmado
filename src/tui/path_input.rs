@@ -2,6 +2,27 @@ use crate::core::FileMetadata;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub async fn bounded_completion<F>(
+    request: &tokio_util::sync::CancellationToken,
+    work_cancel: &tokio_util::sync::CancellationToken,
+    timeout: std::time::Duration,
+    work: F,
+) -> Option<Result<Vec<PathSuggestion>, String>>
+where
+    F: std::future::Future<Output = Result<Vec<PathSuggestion>, String>>,
+{
+    tokio::select! {
+        _ = request.cancelled() => None,
+        result = tokio::time::timeout(timeout, work) => Some(match result {
+            Ok(result) => result,
+            Err(_) => {
+                work_cancel.cancel();
+                Err("Completion timed out".to_string())
+            }
+        }),
+    }
+}
+
 pub const MAX_PATH_SUGGESTIONS: usize = 100;
 pub const MAX_RECENT_PATHS: usize = 20;
 
@@ -16,6 +37,47 @@ pub struct PathQuery {
     pub actual_dir: PathBuf,
     pub partial: String,
     pub display_prefix: String,
+}
+
+/// Parse a tab URI without letting its suffix escape the tab's directory.
+pub fn parse_tab_path(input: &str) -> Result<(u64, &str), &'static str> {
+    let rest = input.strip_prefix("tab://").ok_or("Not a tab URI")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let id = if let Some((id, label)) = authority.split_once('[') {
+        if !label.ends_with(']') || label[..label.len() - 1].contains(['[', ']']) {
+            return Err("Invalid tab label");
+        }
+        id
+    } else {
+        authority
+    };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("Invalid tab ID");
+    }
+    let id = id.parse().map_err(|_| "Invalid tab ID")?;
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path.split('/').any(|part| part == "." || part == "..")
+        || path.contains("://")
+        || path.chars().any(char::is_control)
+    {
+        return Err("Invalid tab path");
+    }
+    Ok((id, path))
+}
+
+pub fn tab_label(id: u64, label: &str) -> String {
+    let label: String = label
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '[' | ']') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("tab://{}[{}]/", id, label)
 }
 
 /// Split the typed path into the directory to list, the partial final
@@ -322,6 +384,68 @@ mod tests {
         PathSuggestion {
             value: value.to_string(),
             is_dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_timeout_and_cancellation_drop_pending_work() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        let child = token.child_token();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Guard(dropped.clone());
+        let work = async move {
+            let _guard = guard;
+            std::future::pending::<Result<Vec<PathSuggestion>, String>>().await
+        };
+        let result =
+            bounded_completion(&token, &child, std::time::Duration::from_millis(10), work).await;
+        assert!(result.unwrap().unwrap_err().contains("timed out"));
+        assert!(child.is_cancelled());
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let child = token.child_token();
+        token.cancel();
+        assert!(bounded_completion(
+            &token,
+            &child,
+            std::time::Duration::from_secs(1),
+            std::future::pending()
+        )
+        .await
+        .is_none());
+    }
+
+    #[test]
+    fn tab_uri_uses_stable_id_and_rejects_escaping_paths() {
+        assert_eq!(
+            parse_tab_path("tab://12[日本語]/folder/file"),
+            Ok((12, "folder/file"))
+        );
+        assert_eq!(parse_tab_path("tab://12/folder"), Ok((12, "folder")));
+        assert_eq!(parse_tab_path("tab://12"), Ok((12, "")));
+        assert_eq!(tab_label(12, "日本語/a[b]"), "tab://12[日本語_a_b_]/");
+        for value in [
+            "tab://",
+            "tab://abc/x",
+            "tab://1[bad/x",
+            "tab://1//absolute",
+            "tab://1/../secret",
+            "tab://1/./x",
+            "tab://1/a\\b",
+            "tab://1/ssh://host",
+        ] {
+            assert!(parse_tab_path(value).is_err(), "{value}");
         }
     }
 

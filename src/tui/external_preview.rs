@@ -894,6 +894,76 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_kills_previewer_process_group() {
+        use crate::core::local::LocalBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let shell_marker = dir.path().join("shell.pid");
+        let child_marker = dir.path().join("child.pid");
+        let command = format!(
+            "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+            shell_marker.display(),
+            child_marker.display()
+        );
+        let rule = test_rule(&command, PreviewerOutput::Text, PreviewerTextFormat::Plain);
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let task = tokio::spawn(execute_external_preview(
+            1,
+            file,
+            rule,
+            backend,
+            ExternalPreviewConfig::default(),
+            1_000_000,
+            4096,
+            640,
+            480,
+            tx,
+            token,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let (shell_pid, child_pid) = loop {
+            let read_pid = |path: &Path| -> Option<i32> {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+            };
+            if let (Some(shell), Some(child)) = (read_pid(&shell_marker), read_pid(&child_marker)) {
+                break (shell, child);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "previewer process group did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("previewer cancellation hung")
+            .expect("preview task panicked");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        for pid in [shell_pid, child_pid] {
+            loop {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    panic!("previewer process {pid} survived cancellation");
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_external_timeout_reports_failure() {
         let rule = test_rule("sleep 2", PreviewerOutput::Text, PreviewerTextFormat::Plain);

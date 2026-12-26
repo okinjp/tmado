@@ -2,9 +2,10 @@ use crate::core::config::SshConfig;
 use crate::core::ssh_pty::{read_master, write_master, SshPtyProcess};
 use crate::core::{
     expand_path, BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind, FileMetadata,
-    MoveOptions, OperationContext, PreviewPolicy, StorageBackend,
+    MoveOptions, OperationContext, PreviewPolicy, StorageBackend, TransferSession,
+    TransferWriteSession,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -261,6 +262,7 @@ const FXF_READ: u32 = 0x0000_0001;
 const FXF_WRITE: u32 = 0x0000_0002;
 const FXF_CREAT: u32 = 0x0000_0008;
 const FXF_TRUNC: u32 = 0x0000_0010;
+const FXF_EXCL: u32 = 0x0000_0020;
 
 const ATTR_SIZE: u32 = 0x0000_0001;
 const ATTR_UIDGID: u32 = 0x0000_0002;
@@ -269,6 +271,7 @@ const ATTR_ACMODTIME: u32 = 0x0000_0008;
 const ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
 
@@ -795,6 +798,18 @@ impl SftpCommand {
 
 #[async_trait]
 pub trait RemoteSftp: Send + Sync {
+    fn supports_transfer_write(&self) -> bool {
+        false
+    }
+    async fn begin_transfer_write(&self, _path: &str) -> Result<Box<dyn TransferWriteSession>> {
+        anyhow::bail!("Streaming exclusive creation is unavailable for this SFTP transport")
+    }
+    async fn begin_transfer_overwrite(&self, _path: &str) -> Result<Box<dyn TransferWriteSession>> {
+        anyhow::bail!("Streaming overwrite is unavailable for this SFTP transport")
+    }
+    fn begin_transfer_session(&self) -> Option<Box<dyn TransferSession>> {
+        None
+    }
     async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError>;
     async fn list_dir(&self, path: &str) -> std::result::Result<Vec<SftpDirEntry>, SftpError>;
     async fn list_dir_cancellable(
@@ -816,6 +831,18 @@ pub trait RemoteSftp: Send + Sync {
         offset: u64,
         length: u64,
     ) -> std::result::Result<Vec<u8>, SftpError>;
+    async fn read_range_cancellable(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        tokio::select! {
+            result = self.read_range(path, offset, length) => result,
+            _ = cancel.cancelled() => Err(SftpError::Transport("SFTP request cancelled".to_string())),
+        }
+    }
     async fn write_file(&self, path: &str, data: &[u8]) -> std::result::Result<(), SftpError>;
     async fn remove_file(&self, path: &str) -> std::result::Result<(), SftpError>;
     async fn mkdir(&self, _path: &str) -> std::result::Result<(), SftpError> {
@@ -1512,6 +1539,24 @@ impl Drop for SftpClient {
     }
 }
 
+const MAX_IDLE_TRANSFER_CONNECTIONS: usize = 2;
+const MAX_CACHED_READ_HANDLES: usize = 16;
+
+#[derive(Default)]
+struct TransferReadCache {
+    client: Option<SftpClient>,
+    handles: HashMap<String, Vec<u8>>,
+}
+
+impl TransferReadCache {
+    async fn reset(&mut self) {
+        if let Some(mut client) = self.client.take() {
+            client.kill().await;
+        }
+        self.handles.clear();
+    }
+}
+
 #[derive(Clone)]
 struct SftpPool {
     spec: SshConnectionSpec,
@@ -1519,7 +1564,389 @@ struct SftpPool {
     next: Arc<AtomicUsize>,
     auth: Option<Arc<SshAuthBroker>>,
     #[cfg(test)]
-    test_command: Option<fn() -> Command>,
+    test_command: Option<Arc<dyn Fn() -> Command + Send + Sync>>,
+}
+
+/// Transfer-scoped resources: persistent read handles and reusable writer
+/// connections belong to one coordinator transfer task and are closed with it.
+struct SshTransferSession {
+    pool: SftpPool,
+    read: TransferReadCache,
+    writers: Arc<AsyncMutex<Vec<SftpClient>>>,
+}
+
+impl SshTransferSession {
+    fn new(pool: SftpPool) -> Self {
+        Self {
+            pool,
+            read: TransferReadCache::default(),
+            writers: Arc::new(AsyncMutex::new(Vec::new())),
+        }
+    }
+
+    async fn read_range_remote(
+        &mut self,
+        path: &str,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        if cancel.is_cancelled() {
+            return Err(SftpPool::cancelled_error());
+        }
+        if self.read.client.is_none() {
+            let connected = self.pool.connect_sftp(Some(cancel)).await?;
+            if cancel.is_cancelled() {
+                let mut connected = connected;
+                connected.kill().await;
+                return Err(SftpPool::cancelled_error());
+            }
+            self.read.client = Some(connected);
+        }
+        if !self.read.handles.contains_key(path) {
+            if self.read.handles.len() >= MAX_CACHED_READ_HANDLES {
+                let handles: Vec<Vec<u8>> = self.read.handles.values().cloned().collect();
+                for handle in handles {
+                    if cancel.is_cancelled() {
+                        self.read.reset().await;
+                        return Err(SftpPool::cancelled_error());
+                    }
+                    let closed = {
+                        let client = self
+                            .read
+                            .client
+                            .as_mut()
+                            .expect("read connection initialized");
+                        tokio::select! {
+                            _ = client.close_handle(&handle) => true,
+                            _ = cancel.cancelled() => false,
+                        }
+                    };
+                    if !closed {
+                        self.read.reset().await;
+                        return Err(SftpPool::cancelled_error());
+                    }
+                }
+                self.read.handles.clear();
+            }
+            let opened = {
+                let client = self
+                    .read
+                    .client
+                    .as_mut()
+                    .expect("read connection initialized");
+                tokio::select! {
+                    biased;
+                    result = client.open_handle(path, FXF_READ) => Some(result),
+                    _ = cancel.cancelled() => None,
+                }
+            };
+            let opened = match opened {
+                Some(result) => result,
+                None => {
+                    self.read.reset().await;
+                    return Err(SftpPool::cancelled_error());
+                }
+            };
+            match opened {
+                Ok(handle) => {
+                    self.read.handles.insert(path.to_string(), handle);
+                }
+                Err(error) => {
+                    if error.is_transport() {
+                        self.read.reset().await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let handle = self.read.handles[path].clone();
+        let read = {
+            let client = self
+                .read
+                .client
+                .as_mut()
+                .expect("read connection initialized");
+            tokio::select! {
+                biased;
+                result = client.read_all_from_handle(&handle, offset, Some(length)) => Some(result),
+                _ = cancel.cancelled() => None,
+            }
+        };
+        match read {
+            Some(Ok(data)) => Ok(data),
+            Some(Err(error)) => {
+                if error.is_transport() {
+                    self.read.reset().await;
+                } else {
+                    self.read.handles.remove(path);
+                }
+                Err(error)
+            }
+            None => {
+                self.read.reset().await;
+                Err(SftpPool::cancelled_error())
+            }
+        }
+    }
+
+    async fn begin_write_remote(
+        &mut self,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        if cancel.is_cancelled() {
+            return Err(SftpPool::cancelled_error().into());
+        }
+        let idle_client = {
+            let mut writers = self.writers.lock().await;
+            writers.pop()
+        };
+        let mut client = match idle_client {
+            Some(client) => client,
+            None => self.pool.connect_sftp(Some(cancel)).await?,
+        };
+        let handle_result = tokio::select! {
+            biased;
+            result = client.open_handle(path, FXF_WRITE | FXF_CREAT | FXF_EXCL) => result,
+            _ = cancel.cancelled() => {
+                client.kill().await;
+                return Err(SftpPool::cancelled_error().into());
+            }
+        };
+        let handle = match handle_result {
+            Ok(handle) => handle,
+            Err(error) => {
+                client.kill().await;
+                return Err(error.into());
+            }
+        };
+        if cancel.is_cancelled() {
+            let mut writer = SftpTransferWriter {
+                client: Some(client),
+                handle,
+                offset: 0,
+                path: path.to_string(),
+                idle: Arc::clone(&self.writers),
+                remove_on_abort: true,
+            };
+            writer.abort().await;
+            return Err(SftpPool::cancelled_error().into());
+        }
+        Ok(Box::new(SftpTransferWriter {
+            client: Some(client),
+            handle,
+            offset: 0,
+            path: path.to_string(),
+            idle: Arc::clone(&self.writers),
+            remove_on_abort: true,
+        }))
+    }
+
+    async fn begin_overwrite_remote(
+        &mut self,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        if cancel.is_cancelled() {
+            return Err(SftpPool::cancelled_error().into());
+        }
+        let attrs = self.pool.lstat(path).await.map_err(anyhow::Error::from)?;
+        let mode = attrs.permissions.unwrap_or(0) & S_IFMT;
+        anyhow::ensure!(
+            mode == S_IFREG,
+            "Overwrite destination is not a regular file: {}",
+            path
+        );
+        let idle_client = {
+            let mut writers = self.writers.lock().await;
+            writers.pop()
+        };
+        let mut client = match idle_client {
+            Some(client) => client,
+            None => self.pool.connect_sftp(Some(cancel)).await?,
+        };
+        let handle_result = tokio::select! {
+            biased;
+            result = client.open_handle(path, FXF_WRITE | FXF_TRUNC) => result,
+            _ = cancel.cancelled() => {
+                client.kill().await;
+                return Err(SftpPool::cancelled_error().into());
+            }
+        };
+        let handle = match handle_result {
+            Ok(handle) => handle,
+            Err(error) => {
+                client.kill().await;
+                return Err(error.into());
+            }
+        };
+        if cancel.is_cancelled() {
+            let mut writer = SftpTransferWriter {
+                client: Some(client),
+                handle,
+                offset: 0,
+                path: path.to_string(),
+                idle: Arc::clone(&self.writers),
+                remove_on_abort: false,
+            };
+            writer.abort().await;
+            return Err(SftpPool::cancelled_error().into());
+        }
+        Ok(Box::new(SftpTransferWriter {
+            client: Some(client),
+            handle,
+            offset: 0,
+            path: path.to_string(),
+            idle: Arc::clone(&self.writers),
+            remove_on_abort: false,
+        }))
+    }
+
+    async fn close_remote(&mut self) {
+        self.read.reset().await;
+        let clients: Vec<SftpClient> = {
+            let mut writers = self.writers.lock().await;
+            writers.drain(..).collect()
+        };
+        for mut client in clients {
+            client.kill().await;
+        }
+    }
+}
+
+#[async_trait]
+impl TransferSession for SshTransferSession {
+    async fn read_range(
+        &mut self,
+        path: &PathBuf,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        Ok(self
+            .read_range_remote(&path_for_remote(path), offset, length, cancel)
+            .await?)
+    }
+
+    async fn begin_write(
+        &mut self,
+        path: &PathBuf,
+        _size: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        self.begin_write_remote(&path_for_remote(path), cancel)
+            .await
+    }
+
+    async fn close(&mut self) {
+        self.close_remote().await;
+    }
+}
+
+struct SftpTransferWriter {
+    client: Option<SftpClient>,
+    handle: Vec<u8>,
+    offset: u64,
+    path: String,
+    idle: Arc<AsyncMutex<Vec<SftpClient>>>,
+    /// Only exclusively created destinations are removed on abort; an
+    /// overwritten destination keeps its partial contents like Local.
+    remove_on_abort: bool,
+}
+
+impl Drop for SftpTransferWriter {
+    fn drop(&mut self) {
+        // Explicit abort/finish normally release the client; dropping an
+        // unfinished writer must still tear down the SSH process and handle.
+        if let Some(client) = self.client.take() {
+            drop(client);
+        }
+        self.handle.clear();
+    }
+}
+
+impl SftpTransferWriter {
+    fn client_mut(&mut self) -> Result<&mut SftpClient> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| anyhow!("SFTP transfer session is closed"))
+    }
+
+    async fn release_client(&mut self) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        let mut idle = self.idle.lock().await;
+        if idle.len() < MAX_IDLE_TRANSFER_CONNECTIONS {
+            idle.push(client);
+        } else {
+            drop(idle);
+            let mut client = client;
+            client.kill().await;
+        }
+    }
+}
+
+#[async_trait]
+impl TransferWriteSession for SftpTransferWriter {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        for chunk in data.chunks(SFTP_READ_CHUNK) {
+            let mut body = Vec::new();
+            put_string(&mut body, &self.handle);
+            put_u64(&mut body, self.offset);
+            put_string(&mut body, chunk);
+            match self.client_mut()?.request_result(FXP_WRITE, &body).await? {
+                SftpResult::Status => self.offset += chunk.len() as u64,
+                other => anyhow::bail!("Unexpected SFTP WRITE response: {:?}", other),
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        let mut body = Vec::new();
+        put_string(&mut body, &self.handle);
+        let result = match self.client_mut()?.request_result(FXP_CLOSE, &body).await {
+            Ok(SftpResult::Status) => Ok(()),
+            Ok(other) => Err(anyhow!("Unexpected SFTP CLOSE response: {:?}", other)),
+            Err(error) => Err(error.into()),
+        };
+        if result.is_ok() {
+            self.handle.clear();
+            self.release_client().await;
+        }
+        result
+    }
+
+    async fn abort(&mut self) {
+        if let Some(mut client) = self.client.take() {
+            // Close the handle when the transport is still synchronized, then
+            // remove the exclusively created partial destination. Ignore
+            // cleanup failures because the connection is discarded below.
+            let mut close = Vec::new();
+            put_string(&mut close, &self.handle);
+            let close_ok = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    client.request_result(FXP_CLOSE, &close),
+                )
+                .await,
+                Ok(Ok(SftpResult::Status))
+            );
+            if close_ok && self.remove_on_abort {
+                let mut remove = Vec::new();
+                put_string(&mut remove, self.path.as_bytes());
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    client.request_result(FXP_REMOVE, &remove),
+                )
+                .await;
+            }
+            client.kill().await;
+        }
+        self.handle.clear();
+    }
 }
 
 impl SftpPool {
@@ -1563,7 +1990,7 @@ impl SftpPool {
 
     async fn connect_client(&self) -> std::result::Result<SftpClient, SftpError> {
         #[cfg(test)]
-        if let Some(command) = self.test_command {
+        if let Some(command) = self.test_command.as_ref() {
             return SftpClient::connect_command(
                 command(),
                 self.spec.display_destination(),
@@ -1675,6 +2102,42 @@ impl SftpPool {
 }
 #[async_trait]
 impl RemoteSftp for SftpPool {
+    fn supports_transfer_write(&self) -> bool {
+        true
+    }
+
+    async fn begin_transfer_write(&self, path: &str) -> Result<Box<dyn TransferWriteSession>> {
+        let mut session = SshTransferSession::new(self.clone());
+        session
+            .begin_write_remote(path, &CancellationToken::new())
+            .await
+    }
+
+    async fn begin_transfer_overwrite(&self, path: &str) -> Result<Box<dyn TransferWriteSession>> {
+        let mut session = SshTransferSession::new(self.clone());
+        session
+            .begin_overwrite_remote(path, &CancellationToken::new())
+            .await
+    }
+
+    fn begin_transfer_session(&self) -> Option<Box<dyn TransferSession>> {
+        Some(Box::new(SshTransferSession::new(self.clone())))
+    }
+
+    async fn read_range_cancellable(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        let mut session = SshTransferSession::new(self.clone());
+        let result = session
+            .read_range_remote(path, offset, length, &cancel)
+            .await;
+        session.close_remote().await;
+        result
+    }
     async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
         match self
             .execute(SftpCommand::RealPath(path.to_string()))
@@ -1860,6 +2323,7 @@ impl RemoteSftp for SftpPool {
 // StorageBackend implementation
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct SshBackend {
     spec: SshConnectionSpec,
     ops: Arc<dyn RemoteSftp>,
@@ -1869,6 +2333,44 @@ pub struct SshBackend {
 }
 
 impl SshBackend {
+    /// Create a backend without opening a connection; the first operation connects.
+    pub fn deferred(
+        spec: SshConnectionSpec,
+        config: &SshConfig,
+        auth: Option<Arc<SshAuthBroker>>,
+    ) -> Self {
+        let ops: Arc<dyn RemoteSftp> =
+            Arc::new(SftpPool::new(spec.clone(), config.pool_size, auth));
+        Self {
+            spec,
+            ops,
+            search_max_file_bytes: config.search_max_file_bytes,
+            resolve_remote_names: true,
+            name_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Completion must never prompt, create multiplexers, or update host keys.
+    pub fn deferred_noninteractive(mut spec: SshConnectionSpec, config: &SshConfig) -> Self {
+        let options = [
+            "BatchMode=yes",
+            "NumberOfPasswordPrompts=0",
+            "StrictHostKeyChecking=yes",
+            "UpdateHostKeys=no",
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ClearAllForwardings=yes",
+        ];
+        let mut args = Vec::new();
+        for option in options {
+            args.push("-o".to_string());
+            args.push(option.to_string());
+        }
+        args.append(&mut spec.extra_args);
+        spec.extra_args = args;
+        Self::deferred(spec, config, None)
+    }
+
     pub async fn connect(spec: SshConnectionSpec, config: &SshConfig) -> Result<(Self, PathBuf)> {
         Self::connect_inner(spec, config, None).await
     }
@@ -2189,119 +2691,6 @@ impl SshBackend {
         Ok(())
     }
 
-    async fn copy_recursive(
-        &self,
-        src: &Path,
-        dest: &Path,
-        options: &CopyOptions,
-        ctx: &OperationContext,
-        current: &mut u64,
-    ) -> Result<()> {
-        ctx.check_cancel()?;
-        let src_remote = path_for_remote(src);
-        let dest_remote = path_for_remote(dest);
-        let attrs = self
-            .ops
-            .lstat(&src_remote)
-            .await
-            .map_err(anyhow::Error::from)?;
-        let is_dir = Self::is_dir_attrs(&attrs);
-        if is_dir {
-            if !options.recursive {
-                anyhow::bail!("Directory copy requires recursive mode: {}", src.display());
-            }
-            let dest_exists = self.ops.lstat(&dest_remote).await.ok();
-            if let Some(existing) = &dest_exists {
-                if !Self::is_dir_attrs(existing) {
-                    if !options.overwrite {
-                        anyhow::bail!("Destination already exists: {}", dest.display());
-                    }
-                    self.delete_recursive(dest, true, ctx, current).await?;
-                    self.ops
-                        .mkdir(&dest_remote)
-                        .await
-                        .map_err(anyhow::Error::from)?;
-                } else if !options.overwrite {
-                    anyhow::bail!("Destination already exists: {}", dest.display());
-                }
-            } else {
-                self.ops
-                    .mkdir(&dest_remote)
-                    .await
-                    .map_err(anyhow::Error::from)?;
-            }
-            let entries = self
-                .ops
-                .list_dir(&src_remote)
-                .await
-                .map_err(anyhow::Error::from)?;
-            for entry in entries {
-                if entry.name == "." || entry.name == ".." || entry.name.is_empty() {
-                    continue;
-                }
-                Box::pin(self.copy_recursive(
-                    &src.join(&entry.name),
-                    &dest.join(&entry.name),
-                    options,
-                    ctx,
-                    current,
-                ))
-                .await?;
-            }
-            if let Some(permissions) = attrs.permissions {
-                let _ = self
-                    .ops
-                    .set_stat(
-                        &dest_remote,
-                        &SftpAttrs {
-                            permissions: Some(permissions),
-                            ..SftpAttrs::default()
-                        },
-                    )
-                    .await;
-            }
-        } else {
-            if self.ops.lstat(&dest_remote).await.is_ok() {
-                if !options.overwrite {
-                    anyhow::bail!("Destination already exists: {}", dest.display());
-                }
-                let existing = self
-                    .ops
-                    .lstat(&dest_remote)
-                    .await
-                    .map_err(anyhow::Error::from)?;
-                if Self::is_dir_attrs(&existing) {
-                    Box::pin(self.delete_recursive(dest, true, ctx, current)).await?;
-                }
-            }
-            let data = self
-                .ops
-                .read_file(&src_remote)
-                .await
-                .map_err(anyhow::Error::from)?;
-            ctx.check_cancel()?;
-            self.ops
-                .write_file(&dest_remote, &data)
-                .await
-                .map_err(anyhow::Error::from)?;
-            if let Some(permissions) = attrs.permissions {
-                let _ = self
-                    .ops
-                    .set_stat(
-                        &dest_remote,
-                        &SftpAttrs {
-                            permissions: Some(permissions),
-                            ..SftpAttrs::default()
-                        },
-                    )
-                    .await;
-            }
-        }
-        *current = current.saturating_add(1);
-        ctx.report(*current, 0, format!("Copying {}", src.display()));
-        Ok(())
-    }
-
     async fn set_mode_recursive(
         &self,
         path: &Path,
@@ -2401,8 +2790,37 @@ impl SshBackend {
     }
 }
 
+struct SshOverwriteTarget {
+    ops: Arc<dyn RemoteSftp>,
+    path: String,
+}
+
+#[async_trait]
+impl super::TransferOverwriteTarget for SshOverwriteTarget {
+    async fn begin(self: Box<Self>) -> Result<Box<dyn TransferWriteSession>> {
+        self.ops.begin_transfer_overwrite(&self.path).await
+    }
+}
+
 #[async_trait]
 impl StorageBackend for SshBackend {
+    fn storage_uri(&self, path: &Path) -> Result<String> {
+        let host = if self.spec.host.contains(':') && !self.spec.host.starts_with('[') {
+            format!("[{}]", self.spec.host)
+        } else {
+            self.spec.host.clone()
+        };
+        let mut uri = reqwest::Url::parse(&format!("ssh://{}/", host))?;
+        if let Some(user) = &self.spec.user {
+            uri.set_username(user)
+                .map_err(|_| anyhow!("Invalid SSH user"))?;
+        }
+        uri.set_port(Some(self.spec.port.unwrap_or(22)))
+            .map_err(|_| anyhow!("Invalid SSH port"))?;
+        uri.set_path(&path_for_remote(path));
+        Ok(uri.to_string())
+    }
+
     fn preview_policy(&self) -> PreviewPolicy {
         PreviewPolicy::Remote
     }
@@ -2559,11 +2977,69 @@ impl StorageBackend for SshBackend {
             .map_err(anyhow::Error::from)
     }
 
+    async fn read_transfer_range(
+        &self,
+        path: &PathBuf,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        Ok(self
+            .ops
+            .read_range_cancellable(&path_for_remote(path), offset, length, cancel.clone())
+            .await?)
+    }
+
+    async fn transfer_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
+        let attrs = self.ops.lstat(&path_for_remote(path)).await?;
+        let mode = attrs.permissions.context("SFTP server omitted file type")? & S_IFMT;
+        if mode == S_IFREG {
+            anyhow::ensure!(attrs.size.is_some(), "SFTP server omitted file size");
+        } else {
+            anyhow::ensure!(
+                mode == S_IFDIR || mode == S_IFLNK,
+                "Unsupported remote file type"
+            );
+        }
+        Ok(self.metadata_for_entry(path, &attrs).await?)
+    }
+
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         self.ops
             .write_file(&path_for_remote(path), data)
             .await
             .map_err(anyhow::Error::from)
+    }
+
+    fn supports_transfer_write(&self) -> bool {
+        self.ops.supports_transfer_write()
+    }
+
+    async fn begin_transfer_write(&self, path: &PathBuf) -> Result<Box<dyn TransferWriteSession>> {
+        self.ops.begin_transfer_write(&path_for_remote(path)).await
+    }
+
+    async fn prepare_transfer_overwrite(
+        &self,
+        path: &PathBuf,
+    ) -> Result<Option<Box<dyn super::TransferOverwriteTarget>>> {
+        let remote = path_for_remote(path);
+        let attrs = match self.ops.lstat(&remote).await {
+            Ok(attrs) => attrs,
+            Err(_) => return Ok(None),
+        };
+        let mode = attrs.permissions.unwrap_or(0) & S_IFMT;
+        if mode != S_IFREG {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(SshOverwriteTarget {
+            ops: Arc::clone(&self.ops),
+            path: remote,
+        })))
+    }
+
+    fn begin_transfer_session(&self) -> Option<Box<dyn TransferSession>> {
+        self.ops.begin_transfer_session()
     }
 
     async fn delete_file(&self, path: &PathBuf) -> Result<()> {
@@ -2632,9 +3108,18 @@ impl StorageBackend for SshBackend {
         options: &CopyOptions,
         ctx: &OperationContext,
     ) -> Result<()> {
-        let mut current = 0;
-        self.copy_recursive(src, dest, options, ctx, &mut current)
-            .await
+        if !options.recursive && self.transfer_metadata(src).await?.is_dir {
+            anyhow::bail!("Directory copy requires recursive mode: {}", src.display());
+        }
+        super::transfer::transfer_exact(
+            Arc::new(self.clone()),
+            src.clone(),
+            dest.clone(),
+            false,
+            options.overwrite,
+            ctx.clone(),
+        )
+        .await
     }
 
     async fn move_entry(
@@ -2647,17 +3132,15 @@ impl StorageBackend for SshBackend {
         if src == dest {
             return Ok(());
         }
-        if self.ops.lstat(&path_for_remote(dest)).await.is_ok() {
-            if !options.overwrite {
-                anyhow::bail!("Destination already exists: {}", dest.display());
-            }
-            let mut current = 0;
-            self.delete_recursive(dest, true, ctx, &mut current).await?;
-        }
-        self.ops
-            .rename(&path_for_remote(src), &path_for_remote(dest))
-            .await
-            .map_err(anyhow::Error::from)
+        super::transfer::transfer_exact(
+            Arc::new(self.clone()),
+            src.clone(),
+            dest.clone(),
+            true,
+            options.overwrite,
+            ctx.clone(),
+        )
+        .await
     }
 
     async fn set_mode(
@@ -2884,6 +3367,436 @@ mod tests {
     use super::*;
     use crate::core::config::SshConfig;
     use std::collections::HashMap;
+
+    fn mock_streaming_command() -> Command {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import struct, sys
+r, w = sys.stdin.buffer, sys.stdout.buffer
+def packet():
+    n = r.read(4)
+    if len(n) != 4: return None
+    size = struct.unpack('>I', n)[0]
+    data = r.read(size)
+    return data if len(data) == size else None
+def send(data):
+    w.write(struct.pack('>I',len(data)) + data); w.flush()
+def status(i, code):
+    send(bytes([101]) + i + struct.pack('>III',code,0,0))
+init = packet()
+if init != bytes([1,0,0,0,3]): sys.exit(1)
+send(bytes([2,0,0,0,3]))
+offset = 0
+while True:
+    p = packet()
+    if p is None: break
+    typ, ident = p[0], p[1:5]
+    if typ == 3:
+        n = struct.unpack('>I',p[5:9])[0]
+        flags = struct.unpack('>I',p[9+n:13+n])[0]
+        if flags != 0x2a: status(ident,4); continue
+        if p[9:9+n] == b'/exists': status(ident,4); continue
+        send(bytes([102]) + ident + struct.pack('>I',1) + b'h')
+    elif typ == 6:
+        n = struct.unpack('>I',p[5:9])[0]
+        pos = 9+n
+        at = struct.unpack('>Q',p[pos:pos+8])[0]
+        count = struct.unpack('>I',p[pos+8:pos+12])[0]
+        data = p[pos+12:]
+        valid = at == offset and count == len(data) and count <= 32768 and all(x == 7 for x in data)
+        if valid: offset += count
+        status(ident,0 if valid else 4)
+    elif typ == 4:
+        status(ident,0 if offset == 100000 else 4)
+        break
+    else:
+        status(ident,4)
+"#,
+        ]);
+        command
+    }
+
+    #[tokio::test]
+    async fn sftp_transfer_writer_uses_exclusive_open_and_bounded_chunks() -> Result<()> {
+        let spec = SshConnectionSpec {
+            host: "example".into(),
+            user: None,
+            port: None,
+            extra_args: Vec::new(),
+        };
+        let mut pool = SftpPool::new(spec, 1, None);
+        pool.test_command = Some(Arc::new(mock_streaming_command));
+        let mut writer = pool.begin_transfer_write("/dest").await?;
+        writer.write_chunk(&vec![7; 100000]).await?;
+        writer.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sftp_transfer_writer_propagates_open_and_close_failures() -> Result<()> {
+        let spec = SshConnectionSpec {
+            host: "example".into(),
+            user: None,
+            port: None,
+            extra_args: Vec::new(),
+        };
+        let mut pool = SftpPool::new(spec, 1, None);
+        pool.test_command = Some(Arc::new(mock_streaming_command));
+        assert!(pool.begin_transfer_write("/exists").await.is_err());
+        let mut writer = pool.begin_transfer_write("/dest").await?;
+        writer.write_chunk(&[7]).await?;
+        assert!(writer.finish().await.is_err());
+        Ok(())
+    }
+
+    fn test_ssh_spec() -> SshConnectionSpec {
+        SshConnectionSpec {
+            host: "example".into(),
+            user: None,
+            port: None,
+            extra_args: Vec::new(),
+        }
+    }
+
+    fn mock_transfer_session_command(marker: PathBuf) -> Command {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import os, struct, sys, time
+marker = sys.argv[1]
+def note(line):
+    with open(marker, 'a') as f:
+        f.write(line + '\n')
+def read_str(buf, pos):
+    n = struct.unpack('>I', buf[pos:pos+4])[0]
+    pos += 4
+    return buf[pos:pos+n], pos + n
+r, w = sys.stdin.buffer, sys.stdout.buffer
+def packet():
+    n = r.read(4)
+    if len(n) != 4: return None
+    size = struct.unpack('>I', n)[0]
+    data = r.read(size)
+    return data if len(data) == size else None
+def send(data):
+    w.write(struct.pack('>I', len(data)) + data); w.flush()
+def status(i, code):
+    send(bytes([101]) + i + struct.pack('>III', code, 0, 0))
+note('start:' + str(os.getpid()))
+init = packet()
+if init != bytes([1, 0, 0, 0, 3]): sys.exit(1)
+send(bytes([2, 0, 0, 0, 3]))
+open_path = b''
+while True:
+    p = packet()
+    if p is None: break
+    typ, ident = p[0], p[1:5]
+    pos = 5
+    if typ == 3:
+        path, pos = read_str(p, pos)
+        open_path = path
+        note('open:' + path.decode(errors='replace'))
+        if path == b'/exists':
+            status(ident, 4)
+        elif path == b'/hang':
+            note('hang-open')
+            time.sleep(30)
+        else:
+            h = b'h'
+            send(bytes([102]) + ident + struct.pack('>I', len(h)) + h)
+    elif typ == 6:
+        h, pos = read_str(p, pos)
+        at = struct.unpack('>Q', p[pos:pos+8])[0]
+        pos += 8
+        data, pos = read_str(p, pos)
+        note('write:%d:%d' % (at, len(data)))
+        status(ident, 0)
+    elif typ == 4:
+        if open_path == b'/hangclose':
+            note('hang-close')
+            time.sleep(30)
+        status(ident, 0)
+    elif typ == 13:
+        path, pos = read_str(p, pos)
+        note('remove:' + path.decode(errors='replace'))
+        status(ident, 0)
+    elif typ == 5:
+        h, pos = read_str(p, pos)
+        at = struct.unpack('>Q', p[pos:pos+8])[0]
+        count = struct.unpack('>I', p[pos+8:pos+12])[0]
+        note('read:%d:%d' % (at, count))
+        if open_path == b'/hangread':
+            note('hang-read')
+            time.sleep(30)
+        data = bytes([65 + (at % 26)]) * count
+        send(bytes([103]) + ident + struct.pack('>I', len(data)) + data)
+    else:
+        status(ident, 4)
+"#,
+        ]);
+        command.arg(marker);
+        command
+    }
+
+    fn mock_hanging_connect_command(marker: PathBuf) -> Command {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 30", marker.display()),
+        ]);
+        command
+    }
+
+    async fn wait_for_marker(path: &std::path::Path, needle: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if text.contains(needle) {
+                    return text;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "marker {} never contained {needle:?}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn marker_pid(marker_text: &str) -> i32 {
+        marker_text
+            .lines()
+            .find_map(|line| line.strip_prefix("start:"))
+            .or_else(|| marker_text.lines().next())
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    async fn assert_process_exited(pid: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("child process {pid} was not terminated");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_abort_removes_partial_file_and_terminates_connection(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_transfer_session_command(command_marker.clone())
+        }));
+        let mut session = pool.begin_transfer_session().expect("ssh session");
+        let cancel = CancellationToken::new();
+        let mut writer = session
+            .begin_write(&PathBuf::from("/partial"), 100, &cancel)
+            .await?;
+        writer.write_chunk(b"abc").await?;
+        writer.abort().await;
+        let text = wait_for_marker(&marker, "remove:/partial").await;
+        assert!(text.contains("open:/partial"));
+        assert!(text.contains("write:0:3"));
+        let pid = marker_pid(&text);
+        assert_process_exited(pid).await;
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_reuses_writer_connection_and_closes_it_with_session() -> Result<()>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_transfer_session_command(command_marker.clone())
+        }));
+        let mut session = pool.begin_transfer_session().expect("ssh session");
+        let cancel = CancellationToken::new();
+        for (path, data) in [("/one", b"111".as_slice()), ("/two", b"2222".as_slice())] {
+            let mut writer = session
+                .begin_write(&PathBuf::from(path), data.len() as u64, &cancel)
+                .await?;
+            writer.write_chunk(data).await?;
+            writer.finish().await?;
+        }
+        let text = wait_for_marker(&marker, "open:/two").await;
+        assert_eq!(text.matches("start:").count(), 1);
+        let pid = marker_pid(&text);
+        session.close().await;
+        assert_process_exited(pid).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_cancels_during_connect_and_terminates_process() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_hanging_connect_command(command_marker.clone())
+        }));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut session = pool.begin_transfer_session().expect("ssh session");
+            session
+                .begin_write(&PathBuf::from("/dest"), 1, &task_cancel)
+                .await
+        });
+        let text = wait_for_marker(&marker, "").await;
+        let pid: i32 = text.trim().parse().unwrap();
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("cancelled connect did not stop")
+            .unwrap();
+        assert!(result.is_err());
+        assert_process_exited(pid).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_cancels_during_open_and_terminates_process() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_transfer_session_command(command_marker.clone())
+        }));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut session = pool.begin_transfer_session().expect("ssh session");
+            session
+                .begin_write(&PathBuf::from("/hang"), 1, &task_cancel)
+                .await
+        });
+        let text = wait_for_marker(&marker, "hang-open").await;
+        let pid = marker_pid(&text);
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("cancelled open did not stop")
+            .unwrap();
+        assert!(result.is_err());
+        assert_process_exited(pid).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_reuses_read_handle_and_closes_on_session_end() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_transfer_session_command(command_marker.clone())
+        }));
+        let mut session = pool.begin_transfer_session().expect("ssh session");
+        let cancel = CancellationToken::new();
+        let first = session
+            .read_range(&PathBuf::from("/file"), 0, 5, &cancel)
+            .await?;
+        assert_eq!(first, vec![b'A'; 5]);
+        let second = session
+            .read_range(&PathBuf::from("/file"), 5, 3, &cancel)
+            .await?;
+        assert_eq!(second, vec![b'F'; 3]);
+        let text = wait_for_marker(&marker, "read:5:3").await;
+        assert_eq!(text.matches("open:/file").count(), 1);
+        assert_eq!(text.matches("read:").count(), 2);
+        let pid = marker_pid(&text);
+        session.close().await;
+        assert_process_exited(pid).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_abort_bounds_unresponsive_cleanup() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_transfer_session_command(command_marker.clone())
+        }));
+        let mut session = pool.begin_transfer_session().expect("ssh session");
+        let cancel = CancellationToken::new();
+        let mut writer = session
+            .begin_write(&PathBuf::from("/hangclose"), 4, &cancel)
+            .await?;
+        writer.write_chunk(b"data").await?;
+        let task_marker = marker.clone();
+        let abort_task = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            writer.abort().await;
+            started.elapsed()
+        });
+        let text = wait_for_marker(&task_marker, "hang-close").await;
+        let pid = marker_pid(&text);
+        let elapsed = tokio::time::timeout(Duration::from_secs(4), abort_task)
+            .await
+            .expect("abort did not time out unresponsive cleanup")
+            .unwrap();
+        assert!(elapsed < Duration::from_secs(3));
+        assert_process_exited(pid).await;
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_transfer_session_cancels_during_read_and_resets_connection() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut pool = SftpPool::new(test_ssh_spec(), 1, None);
+        let command_marker = marker.clone();
+        pool.test_command = Some(Arc::new(move || {
+            mock_transfer_session_command(command_marker.clone())
+        }));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut session = pool.begin_transfer_session().expect("ssh session");
+            session
+                .read_range(&PathBuf::from("/hangread"), 0, 4, &task_cancel)
+                .await
+        });
+        let text = wait_for_marker(&marker, "hang-read").await;
+        let pid = marker_pid(&text);
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("cancelled read did not stop")
+            .unwrap();
+        assert!(result.is_err());
+        assert_process_exited(pid).await;
+        Ok(())
+    }
 
     fn mock_auth_command() -> Command {
         let mut command = Command::new("sh");
@@ -3208,7 +4121,7 @@ exit 1"#,
         )
         .unwrap();
         let mut pool = SftpPool::new(spec, 2, Some(broker));
-        pool.test_command = Some(mock_auth_command);
+        pool.test_command = Some(Arc::new(mock_auth_command));
         for _ in 0..3 {
             assert_eq!(pool.realpath(".").await.unwrap(), "/home/test");
         }
@@ -3400,19 +4313,42 @@ exit 1"#,
     }
 
     struct MockSftp {
-        files: Mutex<HashMap<String, (Vec<u8>, Option<u32>)>>,
-        dirs: Mutex<HashMap<String, Vec<String>>>,
-        symlinks: Mutex<HashMap<String, String>>,
+        files: Arc<Mutex<HashMap<String, (Vec<u8>, Option<u32>)>>>,
+        dirs: Arc<Mutex<HashMap<String, Vec<String>>>>,
+        symlinks: Arc<Mutex<HashMap<String, String>>>,
     }
 
     impl MockSftp {
         fn new() -> Self {
             Self {
-                files: Mutex::new(HashMap::new()),
-                dirs: Mutex::new(HashMap::new()),
-                symlinks: Mutex::new(HashMap::new()),
+                files: Arc::new(Mutex::new(HashMap::new())),
+                dirs: Arc::new(Mutex::new(HashMap::new())),
+                symlinks: Arc::new(Mutex::new(HashMap::new())),
             }
         }
+    }
+
+    struct MockTransferWriter {
+        files: Arc<Mutex<HashMap<String, (Vec<u8>, Option<u32>)>>>,
+        path: String,
+    }
+
+    #[async_trait]
+    impl TransferWriteSession for MockTransferWriter {
+        async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .get_mut(&self.path)
+                .unwrap()
+                .0
+                .extend_from_slice(data);
+            Ok(())
+        }
+        async fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
     }
 
     fn attrs_for_file(len: usize) -> SftpAttrs {
@@ -3439,6 +4375,50 @@ exit 1"#,
 
     #[async_trait]
     impl RemoteSftp for MockSftp {
+        fn supports_transfer_write(&self) -> bool {
+            true
+        }
+        async fn begin_transfer_write(&self, path: &str) -> Result<Box<dyn TransferWriteSession>> {
+            anyhow::ensure!(
+                !self.files.lock().unwrap().contains_key(path)
+                    && !self.dirs.lock().unwrap().contains_key(path)
+                    && !self.symlinks.lock().unwrap().contains_key(path),
+                "already exists"
+            );
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), (Vec::new(), None));
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if let Some(children) = self.dirs.lock().unwrap().get_mut(parent) {
+                    children.push(name.to_owned());
+                }
+            }
+            Ok(Box::new(MockTransferWriter {
+                files: self.files.clone(),
+                path: path.to_owned(),
+            }))
+        }
+        async fn begin_transfer_overwrite(
+            &self,
+            path: &str,
+        ) -> Result<Box<dyn TransferWriteSession>> {
+            anyhow::ensure!(
+                !self.dirs.lock().unwrap().contains_key(path)
+                    && !self.symlinks.lock().unwrap().contains_key(path),
+                "destination is not a regular file"
+            );
+            let mut files = self.files.lock().unwrap();
+            let entry = files
+                .get_mut(path)
+                .ok_or_else(|| anyhow::anyhow!("destination does not exist"))?;
+            entry.0.clear();
+            drop(files);
+            Ok(Box::new(MockTransferWriter {
+                files: self.files.clone(),
+                path: path.to_owned(),
+            }))
+        }
         async fn realpath(&self, _path: &str) -> std::result::Result<String, SftpError> {
             Ok("/home/test".to_string())
         }
@@ -3931,6 +4911,26 @@ exit 1"#,
             )
             .await
             .is_err());
+        // Plain-path legacy overwrite updates an existing regular file.
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("/home/test/copy.txt".to_string(), (b"old".to_vec(), None));
+        backend
+            .copy_entry(
+                &PathBuf::from("/home/test/a.txt"),
+                &PathBuf::from("/home/test/copy.txt"),
+                &CopyOptions {
+                    overwrite: true,
+                    recursive: true,
+                },
+                &ctx,
+            )
+            .await?;
+        assert_eq!(
+            mock.files.lock().unwrap()["/home/test/copy.txt"].0,
+            b"hello".to_vec()
+        );
         backend
             .copy_entry(
                 &PathBuf::from("/home/test/dir"),
@@ -4024,6 +5024,77 @@ exit 1"#,
             .lock()
             .unwrap()
             .contains_key("/home/test/dir_copy"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_native_copy_and_move_reject_destination_symlink() -> Result<()> {
+        let mock = Arc::new(MockSftp::new());
+        mock.dirs.lock().unwrap().insert(
+            "/home/test".to_string(),
+            vec!["source".to_string(), "link".to_string()],
+        );
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("/home/test/source".to_string(), (b"source".to_vec(), None));
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("/home/test/victim".to_string(), (b"victim".to_vec(), None));
+        mock.files.lock().unwrap().insert(
+            "/home/test/overwrite.txt".to_string(),
+            (b"old".to_vec(), None),
+        );
+        mock.symlinks.lock().unwrap().insert(
+            "/home/test/link".to_string(),
+            "/home/test/victim".to_string(),
+        );
+        let config = SshConfig::default();
+        let dest = parse_ssh_destination("host").unwrap();
+        let spec = SshConnectionSpec::from_destination(dest, &SshCliOptions::default(), &config)?;
+        let backend = SshBackend::with_ops(spec, mock.clone(), 1024 * 1024);
+        let ctx = OperationContext::new(CancellationToken::new());
+        let source = PathBuf::from("/home/test/source");
+        let link = PathBuf::from("/home/test/link");
+        assert!(backend
+            .copy_entry(
+                &source,
+                &link,
+                &CopyOptions {
+                    overwrite: true,
+                    recursive: true
+                },
+                &ctx
+            )
+            .await
+            .is_err());
+        assert!(backend
+            .move_entry(&source, &link, &MoveOptions { overwrite: true }, &ctx)
+            .await
+            .is_err());
+        assert!(mock
+            .symlinks
+            .lock()
+            .unwrap()
+            .contains_key("/home/test/link"));
+        assert_eq!(mock.files.lock().unwrap()["/home/test/victim"].0, b"victim");
+        assert!(mock.files.lock().unwrap().contains_key("/home/test/source"));
+
+        // Overwriting a regular destination is available on the trusted
+        // directory constraint; abort keeps partial overwritten contents.
+        let overwrite = PathBuf::from("/home/test/overwrite.txt");
+        let target = backend
+            .prepare_transfer_overwrite(&overwrite)
+            .await?
+            .expect("regular overwrite target");
+        let mut writer = target.begin().await?;
+        writer.write_chunk(b"partial").await?;
+        writer.abort().await;
+        assert_eq!(
+            mock.files.lock().unwrap()[&"/home/test/overwrite.txt".to_string()].0,
+            b"partial".to_vec()
+        );
         Ok(())
     }
 }

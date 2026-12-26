@@ -34,3 +34,4 @@ pub mod quit_confirm;
 pub mod search;
 pub mod status_bar;
 pub mod task;
+pub mod transfer_conflicts;

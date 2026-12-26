@@ -194,6 +194,48 @@ mod tests {
     use tempfile::tempdir;
     use tokio::time::timeout;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_watcher_kills_child_process() -> Result<()> {
+        let dir = tempdir()?;
+        let marker = dir.path().join("pid");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", marker.display()));
+        let (tx, _rx) = mpsc::channel(4);
+        let watcher =
+            SshWatcher::start_test_command(command, PathBuf::from("/remote"), tx, 30, 1).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher child did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        drop(watcher);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("watcher child {pid} survived watcher drop");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_ssh_watcher_debounces_events_and_maps_paths() -> Result<()> {
         let dir = tempdir()?;

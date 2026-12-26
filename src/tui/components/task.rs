@@ -178,7 +178,9 @@ impl Component for TaskComponent {
             let items: Vec<ListItem> = tasks
                 .iter()
                 .map(|task| {
-                    let tty_marker = if task.kind.is_interactive_terminal() {
+                    let tty_marker = if app.transfer_conflicts.contains_key(&task.id) {
+                        "[CONFLICT] "
+                    } else if task.kind.is_interactive_terminal() {
                         "[TTY] "
                     } else {
                         ""

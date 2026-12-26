@@ -201,6 +201,122 @@ fn e2e_startup_navigation_and_text_preview() -> Result<()> {
 }
 
 #[test]
+fn e2e_copy_to_explicit_tab_destination_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(cwd.join("z_dest"))?;
+    fs::write(cwd.join("a_source.txt"), b"transfer contents")?;
+    let config = r#"
+show_current = false
+show_dotdot = false
+
+[[actions]]
+name = "Copy"
+operation = "copy"
+recursive = true
+"#;
+    let mut session = TuiSession::spawn(root, &cwd, Some(config))?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("transfer contents"))?;
+    session.send(b"a")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("Actions"))?;
+    session.send(b"\x1b[F\r")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("destination"))?;
+    session.send(b"tab://1/z_dest/renamed.txt\r\r")?;
+
+    let target = cwd.join("z_dest/renamed.txt");
+    let start = Instant::now();
+    loop {
+        if fs::read(&target).ok().as_deref() == Some(b"transfer contents") {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            anyhow::bail!("copy did not finish. Screen:\n{}", session.screen_text());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(fs::read(cwd.join("a_source.txt"))?, b"transfer contents");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_recursive_copy_resolves_conflicts_without_overwriting_symlinks() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().join("cwd");
+    let source = cwd.join("a_source");
+    let destination = cwd.join("z_dest/a_source");
+    fs::create_dir_all(&source)?;
+    fs::create_dir_all(&destination)?;
+    fs::write(source.join("a.txt"), b"new-a")?;
+    fs::write(source.join("b.txt"), b"new-b")?;
+    fs::write(source.join("link.txt"), b"new-link")?;
+    fs::write(destination.join("a.txt"), b"old-a")?;
+    fs::write(destination.join("b.txt"), b"old-b")?;
+    let sentinel = root.path().join("sentinel");
+    fs::write(&sentinel, b"preserve")?;
+    symlink(&sentinel, destination.join("link.txt"))?;
+    let config = r#"
+show_current = false
+show_dotdot = false
+
+[[actions]]
+name = "Copy"
+operation = "copy"
+recursive = true
+"#;
+    let mut session = TuiSession::spawn(root, &cwd, Some(config))?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("a_source"))?;
+    session.send(b"a")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("Actions"))?;
+    session.send(b"\x1b[F\r")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("destination"))?;
+    session.send(b"tab://1/z_dest\r\r")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("needs conflict"))?;
+    session.send(b"t")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("Tasks"))?;
+    session.send(b"\r")?;
+    let screen = session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("Transfer conflicts") && s.contains("/a_source/a.txt")
+    })?;
+    let row = screen
+        .lines()
+        .position(|line| line.contains("[ ]") && line.contains("/a_source/a.txt"))
+        .ok_or_else(|| anyhow::anyhow!("conflict row not visible:\n{screen}"))?
+        + 1;
+    session.send(b"S")?;
+    session.send(format!("\x1b[<0;4;{row}M\x1b[<0;4;{row}m").as_bytes())?;
+    session.send(b"o\r")?;
+
+    let start = Instant::now();
+    loop {
+        if fs::read(destination.join("a.txt")).ok().as_deref() == Some(b"new-a")
+            && fs::read(destination.join("b (copy).txt")).ok().as_deref() == Some(b"new-b")
+            && fs::read(destination.join("link (copy).txt"))
+                .ok()
+                .as_deref()
+                == Some(b"new-link")
+        {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            anyhow::bail!(
+                "conflict copy did not finish. Screen:\n{}",
+                session.screen_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(fs::read(destination.join("b.txt"))?, b"old-b");
+    assert!(fs::symlink_metadata(destination.join("link.txt"))?
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(sentinel)?, b"preserve");
+    Ok(())
+}
+
+#[test]
 fn e2e_syntax_highlighting_emits_colors() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("cwd");
@@ -438,11 +554,22 @@ fn e2e_mouse_selection_and_context_menu() -> Result<()> {
     fs::write(cwd.join("b_second.txt"), "BBB")?;
 
     let mut session = TuiSession::spawn(root, &cwd, None)?;
-    session.wait_for(Duration::from_secs(5), |s| s.contains("AAA"))?;
-    // Click b_second.txt: rows are border(0), header(1), ..(2), .(3), a(4), b(5).
-    session.send(b"\x1b[<0;4;6M\x1b[<0;4;6m")?;
+    let screen = session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("AAA") && s.contains("b_second.txt")
+    })?;
+    let row = screen
+        .lines()
+        .position(|line| {
+            line.chars()
+                .take(40)
+                .collect::<String>()
+                .contains("b_second.txt")
+        })
+        .ok_or_else(|| anyhow::anyhow!("second file not visible in list"))?
+        + 1;
+    session.send(format!("\x1b[<0;4;{row}M\x1b[<0;4;{row}m").as_bytes())?;
     session.wait_for(Duration::from_secs(5), |s| s.contains("BBB"))?;
-    session.send(b"\x1b[<2;4;6M\x1b[<2;4;6m")?;
+    session.send(format!("\x1b[<2;4;{row}M\x1b[<2;4;{row}m").as_bytes())?;
     session.wait_for(Duration::from_secs(5), |s| s.contains("Actions"))?;
     Ok(())
 }

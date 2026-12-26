@@ -1,14 +1,17 @@
 use crate::core::{
-    config::TaskConfig, BackendOperationKind, FileOperationArgs, ProgressUpdate, TaskData,
+    config::TaskConfig, ssh::SshConnectionSpec, BackendOperationKind, FileOperationArgs,
+    ProgressUpdate, StorageBackend, StorageLocation, TaskData,
 };
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 pub type TaskId = u64;
+pub type TabId = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskKind {
@@ -196,11 +199,25 @@ pub struct TaskEvent {
     pub update: TaskUpdate,
 }
 
+#[derive(Clone)]
+pub struct TaskOriginContext {
+    pub backend: Arc<dyn StorageBackend>,
+    pub backend_instance_id: u64,
+    pub current_dir: PathBuf,
+    pub start_dir: PathBuf,
+    pub ssh_connection: Option<SshConnectionSpec>,
+    pub ssh_home: Option<PathBuf>,
+    pub backend_label: String,
+}
+
 pub struct TaskRecord {
     pub id: TaskId,
     pub kind: TaskKind,
     pub description: String,
     pub cwd: PathBuf,
+    pub origin_tab: Option<TabId>,
+    pub origin_location: Option<StorageLocation>,
+    pub origin_context: Option<TaskOriginContext>,
     pub status: TaskStatus,
     pub progress: Option<TaskProgress>,
     pub result: Option<TaskData>,
@@ -215,7 +232,7 @@ pub struct PendingTerminal {
     pub id: TaskId,
     pub target_path: PathBuf,
     pub command: String,
-    pub cwd: PathBuf,
+    pub local_cwd: PathBuf,
     pub rows: u16,
     pub cols: u16,
 }
@@ -292,6 +309,9 @@ impl TaskManager {
             kind,
             description,
             cwd,
+            origin_tab: None,
+            origin_location: None,
+            origin_context: None,
             status: TaskStatus::Queued,
             progress: None,
             result: None,
@@ -504,9 +524,10 @@ pub fn spawn_core_task<F, Fut>(
                     TaskData::FileOperation {
                         operation,
                         completed,
+                        skipped,
                         errors,
                     } => {
-                        if errors.is_empty() {
+                        if errors.is_empty() && skipped.is_empty() {
                             format!(
                                 "{} completed ({} item(s))",
                                 operation.as_str(),
@@ -514,9 +535,10 @@ pub fn spawn_core_task<F, Fut>(
                             )
                         } else {
                             format!(
-                                "{} completed: {} ok, {} failed",
+                                "{} completed: {} ok, {} skipped, {} failed",
                                 operation.as_str(),
                                 completed.len(),
+                                skipped.len(),
                                 errors.len()
                             )
                         }
@@ -705,6 +727,42 @@ mod tests {
         assert_eq!(mgr.tasks().len(), 2);
         assert_eq!(mgr.tasks()[0].description, "task2");
         assert_eq!(mgr.tasks()[1].description, "task3");
+    }
+
+    #[test]
+    fn task_origin_backend_is_released_with_history() {
+        let config = TaskConfig {
+            history_limit: 0,
+            ..TaskConfig::default()
+        };
+        let mut mgr = TaskManager::new(&config);
+        let backend: Arc<dyn StorageBackend> = Arc::new(crate::core::local::LocalBackend);
+        let weak = Arc::downgrade(&backend);
+        let (id, _) = mgr.add_task(
+            TaskKind::DuplicateSearch { root: "/".into() },
+            "scan".into(),
+            "/".into(),
+        );
+        mgr.get_mut(id).unwrap().origin_context = Some(TaskOriginContext {
+            backend,
+            backend_instance_id: 1,
+            current_dir: "/".into(),
+            start_dir: "/".into(),
+            ssh_connection: None,
+            ssh_home: None,
+            backend_label: "local".into(),
+        });
+        assert!(weak.upgrade().is_some());
+        mgr.mark_running(id);
+        mgr.apply_event(TaskEvent {
+            task_id: id,
+            update: TaskUpdate::Finished {
+                message: "done".into(),
+                data: None,
+            },
+        });
+        assert!(mgr.get(id).is_none());
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

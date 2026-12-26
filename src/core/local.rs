@@ -1,18 +1,206 @@
 use super::{
     BackendCapabilities, BackendKind, CopyOptions, FileInfo, FileKind, FileMetadata, MoveOptions,
-    OperationContext, StorageBackend,
+    OperationContext, StorageBackend, TransferOverwriteTarget, TransferWriteSession,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use tokio::fs;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 pub struct LocalBackend;
 
+struct LocalTransferWriter {
+    file: fs::File,
+    /// Set only for exclusively created destinations. On abort these partial
+    /// files are removed; overwrite sessions keep the partial result because
+    /// the original destination contents are already gone.
+    created_path: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+fn transfer_parent(path: &std::path::Path) -> Result<(std::fs::File, std::ffi::CString)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing parent"))?;
+    let name = std::ffi::CString::new(
+        path.file_name()
+            .ok_or_else(|| anyhow::anyhow!("Missing filename"))?
+            .as_bytes(),
+    )?;
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(if parent.is_absolute() { "/" } else { "." })?;
+    for component in parent.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                let name = std::ffi::CString::new(name.as_bytes())?;
+                // Parent directories may be symlinks (for example /home or
+                // /tmp on some systems). The final path component is still
+                // opened with O_NOFOLLOW by each operation; overwrite also
+                // verifies the resolved parent identity.
+                let fd = unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                dir = unsafe { std::fs::File::from_raw_fd(fd) };
+            }
+            _ => anyhow::bail!("Unsupported transfer path"),
+        }
+    }
+    Ok((dir, name))
+}
+
+#[cfg(unix)]
+struct LocalOverwrite {
+    path: PathBuf,
+    parent_identity: (u64, u64),
+    snapshot: LocalFileSnapshot,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct LocalFileSnapshot {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+    nlink: u64,
+}
+
+#[cfg(unix)]
+impl LocalFileSnapshot {
+    fn new(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            mode: metadata.mode(),
+            nlink: metadata.nlink(),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl TransferOverwriteTarget for LocalOverwrite {
+    async fn begin(self: Box<Self>) -> Result<Box<dyn TransferWriteSession>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        let (current_parent, name) = transfer_parent(&self.path)?;
+        let actual_parent = current_parent.metadata()?;
+        anyhow::ensure!(
+            self.parent_identity == (actual_parent.dev(), actual_parent.ino()),
+            "Destination parent changed before overwrite"
+        );
+        let fd = unsafe {
+            libc::openat(
+                current_parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file() && LocalFileSnapshot::new(&metadata) == self.snapshot,
+            "Destination changed before overwrite"
+        );
+        let mut current = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let rc = unsafe {
+            libc::fstatat(
+                current_parent.as_raw_fd(),
+                name.as_ptr(),
+                current.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let current = unsafe { current.assume_init() };
+        anyhow::ensure!(
+            current.st_mode & libc::S_IFMT == libc::S_IFREG
+                && current.st_dev as u64 == metadata.dev()
+                && current.st_ino as u64 == metadata.ino(),
+            "Destination changed before overwrite"
+        );
+        file.set_len(0)?;
+        Ok(Box::new(LocalTransferWriter {
+            file: fs::File::from_std(file),
+            created_path: None,
+        }))
+    }
+}
+
+#[async_trait]
+impl TransferWriteSession for LocalTransferWriter {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        self.file.write_all(data).await?;
+        // tokio::fs::File buffers writes in a blocking task; flush waits for
+        // completion so progress and errors reflect actual disk writes.
+        self.file.flush().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn set_mode(&mut self, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        self.file
+            .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+            .await?;
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        self.file.flush().await?;
+        self.created_path = None;
+        Ok(())
+    }
+
+    async fn abort(&mut self) {
+        let _ = self.file.flush().await;
+        if let Some(path) = self.created_path.take() {
+            let _ = fs::remove_file(path).await;
+        }
+    }
+}
+
 #[async_trait]
 impl StorageBackend for LocalBackend {
+    fn storage_uri(&self, path: &std::path::Path) -> Result<String> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        reqwest::Url::from_file_path(absolute)
+            .map(|url| url.to_string())
+            .map_err(|_| anyhow::anyhow!("Cannot represent local path as a URI"))
+    }
+
     fn supports_local_watch(&self) -> bool {
         true
     }
@@ -36,20 +224,21 @@ impl StorageBackend for LocalBackend {
             }
         } {
             log::debug!("Processing entry: {:?}", entry.path());
-            let metadata = match self.get_metadata(&entry.path()).await {
-                Ok(m) => m,
-                Err(e) => {
-                    log::warn!(
-                        "Skipping entry due to metadata error for {:?}: {}",
-                        entry.path(),
-                        e
-                    );
-                    continue; // Skip instead of failing the whole listing
-                }
-            };
-            entries.push(metadata);
+            match self.get_metadata(&entry.path()).await {
+                Ok(metadata) => entries.push(metadata),
+                Err(error) => log::warn!("Skipping entry {:?}: {}", entry.path(), error),
+            }
         }
 
+        Ok(entries)
+    }
+
+    async fn list_transfer_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
+        let mut entries = Vec::new();
+        let mut read_dir = fs::read_dir(path).await?;
+        while let Some(entry) = read_dir.next_entry().await? {
+            entries.push(self.get_metadata(&entry.path()).await?);
+        }
         Ok(entries)
     }
 
@@ -176,8 +365,169 @@ impl StorageBackend for LocalBackend {
         Ok(buffer)
     }
 
+    async fn transfer_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
+        let metadata = fs::symlink_metadata(path).await?;
+        anyhow::ensure!(
+            metadata.is_file() || metadata.is_dir() || metadata.file_type().is_symlink(),
+            "Unsupported local file type: {}",
+            path.display()
+        );
+        self.get_metadata(path).await
+    }
+
+    async fn read_transfer_range(
+        &self,
+        path: &PathBuf,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        use tokio::io::AsyncSeekExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut file = options.open(path).await?;
+        anyhow::ensure!(file.metadata().await?.is_file(), "Not a regular file");
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut buffer = vec![0; length as usize];
+        let n = file.read(&mut buffer).await?;
+        buffer.truncate(n);
+        Ok(buffer)
+    }
+
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
         fs::write(path, data).await?;
+        Ok(())
+    }
+
+    fn supports_transfer_write(&self) -> bool {
+        true
+    }
+
+    async fn begin_transfer_write(&self, path: &PathBuf) -> Result<Box<dyn TransferWriteSession>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let (parent, name) = transfer_parent(path)?;
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o666,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            return Ok(Box::new(LocalTransferWriter {
+                file: fs::File::from_std(unsafe { std::fs::File::from_raw_fd(fd) }),
+                created_path: Some(path.clone()),
+            }));
+        }
+        #[cfg(not(unix))]
+        {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .await?;
+            Ok(Box::new(LocalTransferWriter {
+                file,
+                created_path: Some(path.clone()),
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    async fn prepare_transfer_overwrite(
+        &self,
+        path: &PathBuf,
+    ) -> Result<Option<Box<dyn TransferOverwriteTarget>>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        let (parent, name) = transfer_parent(path)?;
+        let parent_metadata = parent.metadata()?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Ok(None);
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(LocalOverwrite {
+            path: path.clone(),
+            parent_identity: (parent_metadata.dev(), parent_metadata.ino()),
+            snapshot: LocalFileSnapshot::new(&metadata),
+        })))
+    }
+
+    #[cfg(unix)]
+    async fn create_transfer_directory(&self, path: &PathBuf) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let (parent, name) = transfer_parent(path)?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn transfer_mode(&self, path: &PathBuf) -> Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(fs::symlink_metadata(path).await?.permissions().mode() & 0o7777)
+    }
+
+    #[cfg(unix)]
+    async fn set_transfer_directory_mode(&self, path: &PathBuf, mode: u32) -> Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::PermissionsExt;
+        let (parent, name) = transfer_parent(path)?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let dir = unsafe { std::fs::File::from_raw_fd(fd) };
+        dir.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn read_transfer_symlink(&self, path: &PathBuf) -> Result<PathBuf> {
+        Ok(fs::read_link(path).await?)
+    }
+
+    #[cfg(unix)]
+    async fn create_transfer_symlink(&self, path: &PathBuf, target: &PathBuf) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let (parent, name) = transfer_parent(path)?;
+        let target = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
         Ok(())
     }
 
@@ -264,23 +614,18 @@ impl StorageBackend for LocalBackend {
         options: &CopyOptions,
         ctx: &OperationContext,
     ) -> Result<()> {
-        if path_is_same_or_descendant(dest, src) {
-            bail!(
-                "Cannot copy {} into itself or its descendant {}",
-                src.display(),
-                dest.display()
-            );
+        if !options.recursive && self.transfer_metadata(src).await?.is_dir {
+            bail!("Directory copy requires recursive mode: {}", src.display());
         }
-        let src = src.clone();
-        let dest = dest.clone();
-        let options = *options;
-        let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut current = 0u64;
-            copy_local_path(&src, &dest, &options, &ctx, &mut current)
-        })
-        .await??;
-        Ok(())
+        super::transfer::transfer_exact(
+            std::sync::Arc::new(LocalBackend),
+            src.clone(),
+            dest.clone(),
+            false,
+            options.overwrite,
+            ctx.clone(),
+        )
+        .await
     }
 
     async fn move_entry(
@@ -293,42 +638,81 @@ impl StorageBackend for LocalBackend {
         if src == dest {
             return Ok(());
         }
-        if path_is_same_or_descendant(dest, src) {
-            bail!(
-                "Cannot move {} into itself or its descendant {}",
-                src.display(),
-                dest.display()
-            );
-        }
-        if !options.overwrite && fs::symlink_metadata(dest).await.is_ok() {
-            bail!("Destination already exists: {}", dest.display());
-        }
-        if options.overwrite {
-            if let Ok(meta) = fs::symlink_metadata(dest).await {
-                if meta.is_dir() {
-                    fs::remove_dir_all(dest).await?;
-                } else {
-                    fs::remove_file(dest).await?;
-                }
-            }
-        }
-        match fs::rename(src, dest).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-                self.copy_entry(
-                    src,
-                    dest,
-                    &CopyOptions {
-                        overwrite: true,
-                        recursive: true,
-                    },
-                    ctx,
+        super::transfer::transfer_exact(
+            std::sync::Arc::new(LocalBackend),
+            src.clone(),
+            dest.clone(),
+            true,
+            options.overwrite,
+            ctx.clone(),
+        )
+        .await
+    }
+
+    async fn try_atomic_move_no_replace(
+        &self,
+        src: &PathBuf,
+        dest: &PathBuf,
+        ctx: &OperationContext,
+    ) -> Result<bool> {
+        ctx.check_cancel()?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            fn fallback(error: &std::io::Error) -> bool {
+                matches!(
+                    error.raw_os_error(),
+                    Some(
+                        libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ELOOP
+                    )
                 )
-                .await?;
-                self.delete_entry(src, true, ctx).await?;
-                Ok(())
             }
-            Err(error) => Err(error.into()),
+            let (src_parent, src) = match transfer_parent(src) {
+                Ok(value) => value,
+                Err(error) => {
+                    if error.downcast_ref::<std::io::Error>().is_some_and(fallback) {
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+            };
+            let (dest_parent, dest) = match transfer_parent(dest) {
+                Ok(value) => value,
+                Err(error) => {
+                    if error.downcast_ref::<std::io::Error>().is_some_and(fallback) {
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                // Both C strings remain alive until the syscall returns.
+                let result = unsafe {
+                    libc::renameat2(
+                        src_parent.as_raw_fd(),
+                        src.as_ptr(),
+                        dest_parent.as_raw_fd(),
+                        dest.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if result == 0 {
+                    return Ok(true);
+                }
+                let error = std::io::Error::last_os_error();
+                if fallback(&error) {
+                    return Ok(false);
+                }
+                Err(error)
+            })
+            .await??;
+            Ok(result)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (src, dest);
+            Ok(false)
         }
     }
 
@@ -539,85 +923,6 @@ fn remove_local_path(
     Ok(())
 }
 
-fn copy_local_path(
-    src: &std::path::Path,
-    dest: &std::path::Path,
-    options: &CopyOptions,
-    ctx: &OperationContext,
-    current: &mut u64,
-) -> Result<()> {
-    ctx.check_cancel()?;
-    let meta = std::fs::symlink_metadata(src)?;
-    let file_type = meta.file_type();
-    if file_type.is_dir() {
-        if !options.recursive {
-            bail!("Directory copy requires recursive mode: {}", src.display());
-        }
-        if let Ok(dest_meta) = std::fs::symlink_metadata(dest) {
-            if !options.overwrite {
-                bail!("Destination already exists: {}", dest.display());
-            }
-            if !dest_meta.is_dir() {
-                if dest_meta.file_type().is_dir() {
-                    std::fs::remove_dir_all(dest)?;
-                } else {
-                    std::fs::remove_file(dest)?;
-                }
-                std::fs::create_dir_all(dest)?;
-            }
-        } else {
-            std::fs::create_dir_all(dest)?;
-        }
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            copy_local_path(
-                &entry.path(),
-                &dest.join(entry.file_name()),
-                options,
-                ctx,
-                current,
-            )?;
-        }
-        let _ = std::fs::set_permissions(dest, meta.permissions());
-    } else if file_type.is_symlink() {
-        if std::fs::symlink_metadata(dest).is_ok() {
-            if !options.overwrite {
-                bail!("Destination already exists: {}", dest.display());
-            }
-            let dest_meta = std::fs::symlink_metadata(dest)?;
-            if dest_meta.is_dir() {
-                std::fs::remove_dir_all(dest)?;
-            } else {
-                std::fs::remove_file(dest)?;
-            }
-        }
-        #[cfg(unix)]
-        {
-            let target = std::fs::read_link(src)?;
-            std::os::unix::fs::symlink(target, dest)?;
-        }
-        #[cfg(not(unix))]
-        bail!("Symlink copy is not supported on this platform");
-    } else if file_type.is_file() {
-        if let Ok(dest_meta) = std::fs::symlink_metadata(dest) {
-            if !options.overwrite {
-                bail!("Destination already exists: {}", dest.display());
-            }
-            if dest_meta.is_dir() {
-                std::fs::remove_dir_all(dest)?;
-            } else {
-                std::fs::remove_file(dest)?;
-            }
-        }
-        std::fs::copy(src, dest)?;
-    } else {
-        bail!("Unsupported file type: {}", src.display());
-    }
-    *current = current.saturating_add(1);
-    ctx.report(*current, 0, format!("Copying {}", src.display()));
-    Ok(())
-}
-
 #[cfg(unix)]
 fn set_local_mode(
     path: &std::path::Path,
@@ -742,6 +1047,177 @@ fn set_local_owner(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transfer_operations_follow_symlinked_parent_directories() -> Result<()> {
+        use super::{LocalBackend, StorageBackend};
+        let dir = tempdir()?;
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real)?;
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let backend = LocalBackend;
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+
+        let file = link.join("created.txt");
+        let mut writer = backend.begin_transfer_write(&file).await?;
+        writer.write_chunk(b"payload").await?;
+        writer.finish().await?;
+        assert_eq!(std::fs::read(real.join("created.txt"))?, b"payload");
+        assert!(backend.begin_transfer_write(&file).await.is_err());
+
+        backend.create_transfer_directory(&link.join("sub")).await?;
+        assert!(real.join("sub").is_dir());
+
+        let src = dir.path().join("move-src.txt");
+        std::fs::write(&src, b"move")?;
+        let dest = link.join("moved.txt");
+        assert!(
+            backend
+                .try_atomic_move_no_replace(&src, &dest, &ctx)
+                .await?
+                || {
+                    backend
+                        .move_entry(&src, &dest, &MoveOptions { overwrite: false }, &ctx)
+                        .await?;
+                    true
+                }
+        );
+        assert_eq!(std::fs::read(real.join("moved.txt"))?, b"move");
+        assert!(!src.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transfer_writer_abort_removes_only_exclusive_partial_files() -> Result<()> {
+        use super::{LocalBackend, StorageBackend};
+        let dir = tempdir()?;
+        let backend = LocalBackend;
+
+        let created = dir.path().join("created.txt");
+        let mut writer = backend.begin_transfer_write(&created).await?;
+        writer.write_chunk(b"partial").await?;
+        writer.abort().await;
+        assert!(!created.exists());
+
+        let overwritten = dir.path().join("overwritten.txt");
+        std::fs::write(&overwritten, b"original")?;
+        let target = backend
+            .prepare_transfer_overwrite(&overwritten)
+            .await?
+            .expect("overwrite target");
+        let mut writer = target.begin().await?;
+        writer.write_chunk(b"partial").await?;
+        writer.abort().await;
+        assert_eq!(std::fs::read(&overwritten)?, b"partial");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overwrite_rechecks_parent_and_destination_identity() -> Result<()> {
+        use super::{LocalBackend, StorageBackend};
+        let dir = tempdir()?;
+        let backend = LocalBackend;
+        let real_a = dir.path().join("a");
+        let real_b = dir.path().join("b");
+        std::fs::create_dir(&real_a)?;
+        std::fs::create_dir(&real_b)?;
+        std::fs::write(real_a.join("file"), b"a")?;
+        std::fs::write(real_b.join("file"), b"b")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_a, &link)?;
+
+        let target = backend
+            .prepare_transfer_overwrite(&link.join("file"))
+            .await?
+            .expect("overwrite target");
+        std::fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&real_b, &link)?;
+        let error = target.begin().await.err().unwrap().to_string();
+        assert!(error.contains("parent changed"), "{error}");
+        assert_eq!(std::fs::read(real_a.join("file"))?, b"a");
+        assert_eq!(std::fs::read(real_b.join("file"))?, b"b");
+
+        let target = backend
+            .prepare_transfer_overwrite(&link.join("file"))
+            .await?
+            .expect("overwrite target");
+        std::fs::remove_file(real_b.join("file"))?;
+        std::os::unix::fs::symlink(real_a.join("file"), real_b.join("file"))?;
+        let error = target.begin().await.err().unwrap().to_string();
+        assert!(
+            error.contains("Destination changed") || error.contains("Too many"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(real_a.join("file"))?, b"a");
+        std::fs::remove_file(real_b.join("file"))?;
+        std::fs::write(real_b.join("file"), b"b")?;
+
+        let target = backend
+            .prepare_transfer_overwrite(&link.join("file"))
+            .await?
+            .expect("overwrite target");
+        std::fs::write(real_b.join("file"), b"changed")?;
+        let error = target.begin().await.err().unwrap().to_string();
+        assert!(error.contains("Destination changed"), "{error}");
+        assert_eq!(std::fs::read(real_b.join("file"))?, b"changed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn atomic_move_rejects_existing_destination_and_falls_back_on_loop() -> Result<()> {
+        use super::{LocalBackend, StorageBackend};
+        let dir = tempdir()?;
+        let backend = LocalBackend;
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real)?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let src = dir.path().join("src");
+        std::fs::write(&src, b"one")?;
+        let dest = link.join("dest");
+        assert!(
+            backend
+                .try_atomic_move_no_replace(&src, &dest, &ctx)
+                .await?
+        );
+        assert_eq!(std::fs::read(real.join("dest"))?, b"one");
+
+        let src2 = dir.path().join("src2");
+        std::fs::write(&src2, b"two")?;
+        assert!(backend
+            .try_atomic_move_no_replace(&src2, &dest, &ctx)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&src2)?, b"two");
+        assert_eq!(std::fs::read(real.join("dest"))?, b"one");
+
+        let loop_link = dir.path().join("loop");
+        std::os::unix::fs::symlink(&loop_link, &loop_link)?;
+        let loop_dest = loop_link.join("dest");
+        assert!(
+            !backend
+                .try_atomic_move_no_replace(&src2, &loop_dest, &ctx)
+                .await?
+        );
+        assert_eq!(std::fs::read(&src2)?, b"two");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transfer_rejects_special_files() {
+        use super::{LocalBackend, StorageBackend};
+        assert!(LocalBackend
+            .transfer_metadata(&"/dev/null".into())
+            .await
+            .is_err());
+    }
+
     use super::*;
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;

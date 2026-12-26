@@ -6,13 +6,15 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::core::file_info::{sanitize_display, FileInfo};
 use crate::tui::app::App;
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{
     centered_rect_in, popup_bounds, popup_title_budget, rect_contains, render_popup_close_button,
-    render_scroll_indicator, truncate_end_width, wrapped_line_count, ScrollWindow,
+    render_scroll_indicator, truncate_end_width, truncate_middle_width, wrapped_line_count,
+    ScrollWindow,
 };
 
 #[derive(Clone, Debug)]
@@ -156,6 +158,27 @@ impl Component for FileInfoComponent {
             FileInfoLoadState::Loaded(info) => {
                 lines = info.display_lines(&app.terminal_info.backend);
             }
+        }
+        let path_prefix = "   Path        : ";
+        let mut full_path = None;
+        if let Some(line) = lines.iter_mut().find(|line| line.starts_with(path_prefix)) {
+            if line.width() > content.width as usize {
+                let path = line[path_prefix.len()..].to_string();
+                *line = format!(
+                    "{}{}",
+                    path_prefix,
+                    truncate_middle_width(
+                        &path,
+                        (content.width as usize).saturating_sub(path_prefix.len())
+                    )
+                );
+                full_path = Some(path);
+            }
+        }
+        if let Some(path) = full_path {
+            lines.push(String::new());
+            lines.push(" Full path".to_string());
+            lines.push(format!("   {}", path));
         }
         let text = lines.join("\n");
         let max_scroll =

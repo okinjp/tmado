@@ -5,10 +5,14 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen},
 };
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
     Terminal,
 };
 use std::{io, path::PathBuf};
+use unicode_width::UnicodeWidthStr;
 
 mod app;
 mod components;
@@ -357,7 +361,9 @@ async fn run_app(
             }
             terminal.draw(|f| {
                 app.ui_layout.reset_frame(f.area());
-                let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
+                let workspace_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Min(0)]).split(f.area());
+                draw_tab_bar(f, workspace_chunks[0], &mut app);
+                let main_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(1)]).split(workspace_chunks[1]);
                 let chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(main_chunks[0]);
 
                 app.explorer_area = chunks[0];
@@ -373,7 +379,9 @@ async fn run_app(
 
                 status_bar.draw(f, main_chunks[1], &mut app);
 
-                match app.view_mode {
+                if let Some(pending) = app.active_transfer_conflicts.and_then(|id| app.transfer_conflicts.get_mut(&id)) {
+                    pending.prompt.draw(f, main_chunks[0]);
+                } else { match app.view_mode {
                     ViewMode::Explorer => {
                         explorer.draw(f, chunks[0], &mut app);
                         preview.draw(f, chunks[1], &mut app);
@@ -387,6 +395,7 @@ async fn run_app(
                     ViewMode::Tasks => {
                         task.draw(f, main_chunks[0], &mut app);
                     }
+                }
                 }
 
                 action_menu.draw(f, f.area(), &mut app);
@@ -551,7 +560,7 @@ async fn run_app(
                         }
                         continue;
                     }
-                    if app.focus != Focus::Terminal
+                    if app.focus != Focus::Terminal && app.active_transfer_conflicts.is_none()
                         && clear_error_on_escape(&mut app, &event)
                     {
                         should_redraw = true;
@@ -568,6 +577,35 @@ async fn run_app(
                             break;
                         }
                         continue;
+                    }
+
+                    if app.active_transfer_conflicts.is_some() {
+                        handle_transfer_conflict_event(&mut app, &event).await?;
+                        continue;
+                    }
+
+                    if let Event::Key(key) = &event {
+                        if key.modifiers == KeyModifiers::ALT {
+                            let result = match key.code {
+                                KeyCode::Char('n') => Some(app.new_tab().await),
+                                KeyCode::Char('w') => Some(app.close_tab().await),
+                                KeyCode::Left => {
+                                    let index = (app.active_tab + app.tabs.len() - 1) % app.tabs.len();
+                                    Some(app.switch_tab(index).await)
+                                }
+                                KeyCode::Right => {
+                                    let index = (app.active_tab + 1) % app.tabs.len();
+                                    Some(app.switch_tab(index).await)
+                                }
+                                _ => None,
+                            };
+                            if let Some(result) = result {
+                                if let Err(error) = result {
+                                    app.notify(notifications::NotificationLevel::Error, format!("{:#}", error));
+                                }
+                                continue;
+                            }
+                        }
                     }
 
                     // Global Path Jump shortcut (not forwarded in Terminal/Edit).
@@ -611,6 +649,17 @@ async fn run_app(
 
                     // Mouse routing is pointer/view based, not focus based.
                     if let Event::Mouse(mouse) = &event {
+                        if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) {
+                            if let Some(index) = app.tab_bar_hits.iter()
+                                .find(|(rect, _)| rect_contains(*rect, mouse.column, mouse.row))
+                                .map(|(_, index)| *index)
+                            {
+                                if let Err(error) = app.switch_tab(index).await {
+                                    app.notify(notifications::NotificationLevel::Error, format!("{:#}", error));
+                                }
+                                continue;
+                            }
+                        }
                         match StatusBarComponent::handle_mouse(&app, mouse) {
                             StatusBarAction::OpenGuide => {
                                 app.show_guide_overlay = true;
@@ -628,6 +677,10 @@ async fn run_app(
                             StatusBarAction::OpenPathInput => {
                                 app.start_path_input();
                                 should_redraw = true;
+                                continue;
+                            }
+                            StatusBarAction::OpenConflicts => {
+                                app.open_transfer_conflicts_prompt().await;
                                 continue;
                             }
                             StatusBarAction::Consume => continue,
@@ -704,6 +757,9 @@ async fn run_app(
                 TuiEvent::Backend(backend_event) => {
                     should_redraw = true;
                     match backend_event {
+                        BackendEvent::TransferConflicts { task_id, prompt, reply } => {
+                            app.receive_transfer_conflicts(task_id, prompt, reply);
+                        }
                         BackendEvent::SshWatcherStopped { generation } => {
                             if ssh_watch::should_report_stop(
                                 generation,
@@ -873,6 +929,7 @@ async fn run_app(
         if app.tick_tasks().await {
             should_redraw = true;
         }
+        app.reap_transfer_conflicts();
     }
         Ok(())
     }
@@ -888,6 +945,42 @@ const DOUBLE_ESC_WINDOW: std::time::Duration = std::time::Duration::from_millis(
 enum TerminalKeyAction {
     Forward,
     Detach,
+}
+
+fn draw_tab_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    app.tab_bar_hits.clear();
+    let mut spans = Vec::new();
+    let mut x = area.x;
+    let start = app.active_tab.saturating_sub(1);
+    for index in start..app.tabs.len() {
+        let tab = &app.tabs[index];
+        let dir = if index == app.active_tab {
+            &app.current_dir
+        } else {
+            &tab.current_dir
+        };
+        let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+        let title = format!(" {}:{} ", tab.id, name);
+        let available = area.right().saturating_sub(x) as usize;
+        if available == 0 {
+            break;
+        }
+        let title = crate::tui::ui::truncate_end_width(&title, available);
+        let width = title.width() as u16;
+        app.tab_bar_hits
+            .push((Rect::new(x, area.y, width, area.height), index));
+        x = x.saturating_add(width);
+        let style = if index == app.active_tab {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        spans.push(Span::styled(title, style));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn is_global_escape(key: &event::KeyEvent) -> bool {
@@ -917,6 +1010,62 @@ fn terminal_key_action(
 
 fn detach_terminal(app: &mut App) {
     app.detach_terminal_with_notice();
+}
+
+async fn handle_transfer_conflict_event(app: &mut App, event: &Event) -> Result<()> {
+    let Some(id) = app.active_transfer_conflicts else {
+        return Ok(());
+    };
+    if let Event::Mouse(mouse) = event {
+        if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) {
+            if let Some(index) = app
+                .tab_bar_hits
+                .iter()
+                .find(|(rect, _)| rect_contains(*rect, mouse.column, mouse.row))
+                .map(|(_, index)| *index)
+            {
+                if let Err(error) = app.switch_tab(index).await {
+                    app.notify(
+                        notifications::NotificationLevel::Error,
+                        format!("{error:#}"),
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+    if let Event::Key(key) = event {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            app.cancel_task_by_id(id);
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('t')
+            && key.modifiers.is_empty()
+            && app
+                .transfer_conflicts
+                .get(&id)
+                .is_some_and(|pending| pending.prompt.editing_name().is_none())
+        {
+            app.active_transfer_conflicts = None;
+            return Ok(());
+        }
+    }
+    let action = app
+        .transfer_conflicts
+        .get_mut(&id)
+        .map(|pending| pending.prompt.handle_event(event));
+    match action {
+        Some(components::transfer_conflicts::ConflictAction::Submit) => {
+            if let Err(error) = app.submit_transfer_conflicts(id) {
+                app.notify(notifications::NotificationLevel::Warning, error.to_string());
+            }
+        }
+        Some(components::transfer_conflicts::ConflictAction::Cancel) => {
+            app.active_transfer_conflicts = None;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn active_input_layer(app: &App) -> InputLayer {
@@ -980,6 +1129,9 @@ fn clear_error_on_escape(app: &mut App, event: &Event) -> bool {
 }
 
 fn handle_global_escape(app: &mut App) {
+    if app.active_transfer_conflicts.take().is_some() {
+        return;
+    }
     if app.loading_popup_visible() {
         app.cancel_activity();
         return;
@@ -1257,6 +1409,246 @@ mod tests {
     use ratatui::layout::Rect;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn workspace_tabs_restore_browsing_state_and_close_safely() -> Result<()> {
+        let mut app = App::new_with_options(
+            std::env::current_dir()?,
+            None,
+            None,
+            true,
+            SshCliOptions::default(),
+        )
+        .await?;
+        let original_dir = app.current_dir.clone();
+        app.sort_by = app::SortBy::Size;
+        app.sort_direction = app::SortDirection::Descending;
+        app.table_state.select(Some(1));
+        *app.table_state.offset_mut() = 1;
+        app.new_tab().await?;
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.current_dir, original_dir);
+        app.current_dir = original_dir.join("other");
+        app.sort_by = app::SortBy::Date;
+        app.table_state.select(Some(0));
+        app.switch_tab(0).await?;
+        assert_eq!(app.current_dir, original_dir);
+        assert_eq!(app.sort_by, app::SortBy::Size);
+        assert_eq!(app.sort_direction, app::SortDirection::Descending);
+        assert_eq!(app.table_state.selected(), Some(1));
+        assert_eq!(app.table_state.offset(), 1);
+        app.focus = Focus::Terminal;
+        assert!(app.switch_tab(1).await.is_err());
+        assert!(app.new_tab().await.is_err());
+        app.focus = Focus::Explorer;
+        app.close_tab().await?;
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.close_tab().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn action_tab_destination_pins_queued_backends() -> Result<()> {
+        use crate::tui::tasks::{TaskKind, TaskManager};
+        let temp = tempfile::tempdir()?;
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        std::fs::create_dir(&src)?;
+        std::fs::create_dir(&dst)?;
+        std::fs::write(src.join("file"), b"hello")?;
+        let mut app =
+            App::new_with_options(src.clone(), None, None, true, SshCliOptions::default()).await?;
+        app.selected_paths.insert(src.join("file"));
+        app.new_tab().await?;
+        app.current_dir = dst.clone();
+        app.refresh().await?;
+        app.switch_tab(0).await?;
+        let mut config = crate::core::config::TaskConfig::default();
+        config.max_concurrent = 1;
+        app.task_manager = TaskManager::new(&config);
+        let (blocker, _) = app.task_manager.add_task(
+            TaskKind::DuplicateSearch { root: "/".into() },
+            "blocker".into(),
+            "/".into(),
+        );
+        app.task_manager.mark_running(blocker);
+        let action = app
+            .config
+            .actions
+            .iter()
+            .find(|action| {
+                action.operation_kind().ok().flatten()
+                    == Some(crate::core::BackendOperationKind::Copy)
+            })
+            .unwrap()
+            .clone();
+        app.execute_action_task(&action, &[format!("tab://{}/", app.tabs[1].id)])?;
+        let id = app.task_manager.tasks().last().unwrap().id;
+        assert_eq!(app.task_manager.get(id).unwrap().status, TaskStatus::Queued);
+        app.close_tab().await?;
+        app.task_manager.mark_cancelled(blocker);
+        app.pump_tasks();
+        for _ in 0..100 {
+            app.process_task_events();
+            if app.task_manager.get(id).unwrap().status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            app.task_manager.get(id).unwrap().status,
+            TaskStatus::Finished
+        );
+        assert_eq!(std::fs::read(dst.join("file"))?, b"hello");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn action_destination_selection_and_stale_results() -> Result<()> {
+        use crate::tui::components::{action_form::ActionFormComponent, Component};
+        use crate::tui::path_input::PathSuggestion;
+        let dir = tempdir()?;
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            true,
+            SshCliOptions::default(),
+        )
+        .await?;
+        let action = app
+            .config
+            .actions
+            .iter()
+            .find(|action| {
+                action.operation_kind().ok().flatten()
+                    == Some(crate::core::BackendOperationKind::Copy)
+            })
+            .unwrap()
+            .clone();
+        app.action_placeholders = action.placeholders();
+        app.action_inputs = vec![String::new(); app.action_placeholders.len()];
+        app.pending_action = Some(action);
+        app.input_mode = app::InputMode::Action;
+        app.action_focus_idx = 0;
+        app.action_destination_changed();
+        let stale = app.path_suggestion_request_id;
+        app.action_destination_changed();
+        let expected = app.path_suggestions.clone();
+        app.apply_path_suggestions_event(
+            stale,
+            Ok(vec![PathSuggestion {
+                value: "stale".into(),
+                is_dir: true,
+            }]),
+        );
+        assert_eq!(app.path_suggestions, expected);
+
+        let mut form = ActionFormComponent::new();
+        form.handle_event(&Event::Key(KeyEvent::from(KeyCode::Down)), &mut app)
+            .await?;
+        form.handle_event(&Event::Key(KeyEvent::from(KeyCode::Enter)), &mut app)
+            .await?;
+        assert!(app.action_inputs[0].starts_with("tab://1["));
+        app.action_inputs[0].clear();
+        app.action_destination_changed();
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| form.draw(frame, frame.area(), &mut app))?;
+        let row = form.suggestion_rect(0).expect("tab candidate visible");
+        form.handle_event(&Event::Mouse(mouse_left_down(row.x, row.y)), &mut app)
+            .await?;
+        assert!(app.action_inputs[0].starts_with("tab://1["));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uri_completion_parses_remote_paths_without_connecting() -> Result<()> {
+        let dir = tempdir()?;
+        let app = App::new_with_options(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            true,
+            SshCliOptions::default(),
+        )
+        .await?;
+        let (_, ssh, encoded) = app
+            .uri_completion_target("ssh://user@example.com:2222/foo/fi%25")
+            .unwrap();
+        assert!(encoded);
+        assert_eq!(ssh.actual_dir, PathBuf::from("/foo/"));
+        assert_eq!(ssh.partial, "fi%");
+        assert_eq!(ssh.display_prefix, "ssh://user@example.com:2222/foo/");
+        let (_, rc, encoded) = app.uri_completion_target("rc://archive/foo/ba").unwrap();
+        assert!(!encoded);
+        assert_eq!(rc.actual_dir, PathBuf::from("foo/"));
+        assert_eq!(rc.partial, "ba");
+        assert!(app.uri_completion_target("rc://-bad/foo").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn go_to_tab_uri_switches_to_selected_tab_and_path() -> Result<()> {
+        let dir = tempdir()?;
+        let other = dir.path().join("other");
+        let child = other.join("child");
+        std::fs::create_dir_all(&child)?;
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            true,
+            SshCliOptions::default(),
+        )
+        .await?;
+        app.new_tab().await?;
+        app.current_dir = other;
+        app.refresh().await?;
+        let id = app.tabs[1].id;
+        app.switch_tab(0).await?;
+        app.navigate_to(&format!("tab://{id}[renamed]/child"))
+            .await?;
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.current_dir, child);
+        assert!(app
+            .navigate_to(&format!("tab://{id}/../outside"))
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_result_from_another_backend_does_not_change_active_view() -> Result<()> {
+        use crate::core::StorageLocation;
+        use crate::tui::tasks::TaskKind;
+        let mut app = App::new_with_options(
+            std::env::current_dir()?,
+            None,
+            None,
+            true,
+            SshCliOptions::default(),
+        )
+        .await?;
+        let original_dir = app.current_dir.clone();
+        let (id, _) = app.task_manager.add_task(
+            TaskKind::Terminal {
+                path: "/remote/file".into(),
+                command: "true".into(),
+            },
+            "remote".into(),
+            "/remote".into(),
+        );
+        app.task_manager.get_mut(id).unwrap().origin_location = Some(StorageLocation {
+            backend_instance_id: u64::MAX,
+            path: "/remote".into(),
+            uri: "ssh://example/remote".into(),
+        });
+        app.open_task_at(0).await;
+        assert_eq!(app.current_dir, original_dir);
+        assert_ne!(app.focus, Focus::Terminal);
+        Ok(())
+    }
 
     #[test]
     fn test_terminal_esc_forward_and_double_esc_detach_logic() {
@@ -2056,6 +2448,13 @@ mod tests {
 
     async fn dispatch_preview_event(app: &mut App, event: BackendEvent) {
         match event {
+            BackendEvent::TransferConflicts {
+                task_id,
+                prompt,
+                reply,
+            } => {
+                app.receive_transfer_conflicts(task_id, prompt, reply);
+            }
             BackendEvent::PreviewLoaded {
                 request_id,
                 path,
@@ -4911,16 +5310,26 @@ mod tests {
             .contains("SSH alice@example.com:2222"));
         app.ssh_connection = Some(spec);
         app.ssh_home = Some(PathBuf::from("/home/alice"));
-        let err = app
-            .navigate_to("ssh://other.example.com/tmp")
-            .await
-            .expect_err("switching SSH hosts must be rejected");
-        assert!(err.to_string().contains("cannot switch hosts"));
-        let err = app
-            .navigate_to("od://")
-            .await
-            .expect_err("switching backend in SSH mode must be rejected");
-        assert!(err.to_string().contains("cannot switch"));
+        let original_dir = app.current_dir.clone();
+        let original_instance = app.backend_instance_id;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        app.attach_preview_service(tx);
+        app.navigate_to("ssh://other.example.com/tmp").await?;
+        assert_eq!(
+            app.pending_directory_load.as_ref().unwrap().target_path,
+            PathBuf::from("ssh://other.example.com/tmp")
+        );
+        assert_eq!(app.backend_instance_id, original_instance);
+        assert_eq!(app.current_dir, original_dir);
+        assert!(app.cancel_activity());
+        app.navigate_to("od://").await?;
+        assert_eq!(
+            app.pending_directory_load.as_ref().unwrap().target_path,
+            PathBuf::from("od://")
+        );
+        assert_eq!(app.backend_instance_id, original_instance);
+        assert_eq!(app.current_dir, original_dir);
+        assert!(app.cancel_activity());
         Ok(())
     }
 
@@ -5462,15 +5871,43 @@ mod tests {
             Some(TaskData::FileOperation {
                 operation,
                 completed,
+                skipped,
                 errors,
             }) => {
                 assert_eq!(*operation, BackendOperationKind::Copy);
                 assert_eq!(completed.len(), 1);
+                assert!(skipped.is_empty());
                 assert!(errors.is_empty());
             }
             other => panic!("unexpected result: {:?}", other),
         }
         assert!(app.task_details_text().contains("copy: 1 completed"));
+
+        // Plain-path copies keep legacy backend semantics, including overwrite.
+        std::fs::write(&copied, b"old")?;
+        let overwrite_action = ActionConfig {
+            overwrite: true,
+            ..copy_action.clone()
+        };
+        app.execute_action_task(&overwrite_action, &[copied.to_string_lossy().to_string()])?;
+        let overwrite_id = app.task_manager.tasks().last().unwrap().id;
+        for _ in 0..300 {
+            app.tick_tasks().await;
+            if app
+                .task_manager
+                .get(overwrite_id)
+                .is_some_and(|task| task.status.is_terminal())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            app.task_manager.get(overwrite_id).unwrap().status,
+            TaskStatus::Finished
+        );
+        assert_eq!(std::fs::read(&copied)?, b"payload");
+        assert!(app.transfer_conflicts.is_empty());
 
         // Delete the copied file through a backend operation task and ensure
         // marks/results are cleaned up and the view refreshes.
@@ -5519,6 +5956,83 @@ mod tests {
             .iter()
             .all(|(_, paths)| !paths.contains(&copied)));
         assert!(app.entries.iter().all(|e| e.path != copied));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_elevated_uri_transfer_is_rejected_while_plain_path_stays_legacy() -> Result<()> {
+        use crate::core::config::{ActionConfig, ElevationMode};
+        use crate::core::BackendOperationKind;
+        use crate::tui::tasks::TaskKind;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, "payload")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        select_path(&mut app, &source);
+        app.selected_paths.insert(source.clone());
+        let action = ActionConfig {
+            name: "Copy (sudo)".to_string(),
+            command: String::new(),
+            shortcut: None,
+            confirm: false,
+            bulk: false,
+            separator: " ".to_string(),
+            elevation: ElevationMode::Sudo,
+            interactive: false,
+            operation: Some("copy".to_string()),
+            overwrite: false,
+            recursive: true,
+            backends: Vec::new(),
+        };
+
+        let before = app.task_manager.tasks().len();
+        let error = app
+            .execute_action_task(&action, &["tab://1/dest.txt".to_string()])
+            .expect_err("URIs must reject elevated transfers");
+        assert!(
+            error
+                .to_string()
+                .contains("Elevation is not supported for safe tab transfers"),
+            "unexpected error: {:#}",
+            error
+        );
+        assert_eq!(app.task_manager.tasks().len(), before);
+
+        // Occupy all terminal slots so the legacy sudo task is queued without
+        // spawning a real sudo/PTY process in the test environment.
+        for index in 0..app.task_manager.max_terminals() {
+            let (id, _) = app.task_manager.add_task(
+                TaskKind::Terminal {
+                    path: dir.path().join(format!("dummy-{index}")),
+                    command: "true".to_string(),
+                },
+                "dummy".to_string(),
+                dir.path().to_path_buf(),
+            );
+            app.task_manager.mark_running(id);
+        }
+        let destination = dir.path().join("dest.txt");
+        app.execute_action_task(&action, &[destination.to_string_lossy().to_string()])?;
+        let task = app.task_manager.tasks().last().unwrap();
+        assert_eq!(task.status, TaskStatus::Queued);
+        match &task.kind {
+            TaskKind::FileOperation {
+                operation: BackendOperationKind::Copy,
+                privileged: true,
+                pty_path: Some(_),
+                ..
+            } => {}
+            other => panic!("unexpected legacy elevated task: {:?}", other),
+        }
         Ok(())
     }
 
@@ -7235,6 +7749,453 @@ auto_load = "none"
         terminal.draw(|f| menu.draw(f, f.area(), &mut app))?;
         let text = rendered_text(&terminal);
         assert!(text.contains("Actions & Shortcuts"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_result_restores_origin_tab_and_closed_backend() -> Result<()> {
+        use crate::core::{local::LocalBackend, BackendOperationKind, TaskData};
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskUpdate};
+
+        let dir = tempdir()?;
+        let db = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db.path().join("cache.db"),
+            None,
+            false,
+        )
+        .await?;
+        let original = Arc::clone(&app.backend);
+        app.input_value = "needle".into();
+        app.run_keyword_search().await?;
+        let search = app.task_manager.tasks().last().unwrap().id;
+        app.task_manager.apply_event(TaskEvent {
+            task_id: search,
+            update: TaskUpdate::Finished {
+                message: "done".into(),
+                data: Some(TaskData::Search(vec![dir.path().join("needle")])),
+            },
+        });
+        app.new_tab().await?;
+        app.backend = Arc::new(LocalBackend);
+        app.backend_instance_id += 1;
+        app.enter_tasks_view().await;
+        app.open_task_at(0).await;
+        assert!(Arc::ptr_eq(&app.backend, &original));
+        assert_eq!(app.view_mode, ViewMode::Search);
+        assert_eq!(app.search_results, vec![dir.path().join("needle")]);
+        app.navigate_to_tasks().await;
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+
+        app.close_tab().await?;
+        assert!(!Arc::ptr_eq(&app.backend, &original));
+        app.jump_to_last_result().await;
+        assert!(Arc::ptr_eq(&app.backend, &original));
+        assert_eq!(app.view_mode, ViewMode::Search);
+        assert_eq!(app.current_dir, dir.path());
+        assert!(matches!(
+            app.task_manager.get(search).unwrap().kind,
+            TaskKind::KeywordSearch { .. }
+        ));
+        app.run_duplicate_search().await?;
+        let duplicate = app.task_manager.tasks().last().unwrap().id;
+        app.task_manager.apply_event(TaskEvent {
+            task_id: duplicate,
+            update: TaskUpdate::Finished {
+                message: "done".into(),
+                data: Some(TaskData::Duplicates(vec![(
+                    "hash".into(),
+                    vec![dir.path().join("needle")],
+                )])),
+            },
+        });
+        let (operation, _) = app.task_manager.add_task(
+            TaskKind::DeleteFiles { paths: vec![] },
+            "delete".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(operation);
+        app.task_manager.apply_event(TaskEvent {
+            task_id: operation,
+            update: TaskUpdate::Finished {
+                message: "done".into(),
+                data: Some(TaskData::FileOperation {
+                    operation: BackendOperationKind::Delete,
+                    completed: vec![],
+                    skipped: vec![],
+                    errors: vec![],
+                }),
+            },
+        });
+        app.switch_tab(0).await?;
+        app.jump_to_last_result().await;
+        assert!(Arc::ptr_eq(&app.backend, &original));
+        assert_eq!(app.view_mode, ViewMode::Duplicates);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_task_reattaches_after_origin_tab_closed() -> Result<()> {
+        use crate::core::local::LocalBackend;
+
+        let dir = tempdir()?;
+        let db = tempdir()?;
+        std::fs::write(dir.path().join("file"), "data")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db.path().join("cache.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".into());
+        let file = std::fs::canonicalize(dir.path().join("file"))?;
+        let row = app
+            .entries
+            .iter()
+            .position(|entry| entry.path == file)
+            .unwrap();
+        app.table_state.select(Some(row));
+        app.open_in_editor()?;
+        let id = app.task_manager.tasks().last().unwrap().id;
+        app.detach_terminal_with_notice();
+        let original = Arc::clone(&app.backend);
+        app.new_tab().await?;
+        app.backend = Arc::new(LocalBackend);
+        app.backend_instance_id += 1;
+        assert!(app.open_in_editor().is_err());
+        app.switch_tab(0).await?;
+        app.close_tab().await?;
+        app.enter_tasks_view().await;
+        app.open_task_at(0).await;
+        assert!(Arc::ptr_eq(&app.backend, &original));
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.active_terminal.as_ref(), Some(&file));
+        app.cancel_task_by_id(id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_conflicts_remain_per_task_and_cancel_safely() -> Result<()> {
+        use crate::core::transfer::{ConflictDecision, TransferConflict, TransferConflictPrompt};
+        use crate::core::{BackendKind, BackendOperationKind, FileOperationArgs};
+        use crate::tui::components::transfer_conflicts::ConflictChoice;
+        use crate::tui::tasks::TaskKind;
+
+        let mut app = App::new(".".into(), ":memory:".into(), None, false).await?;
+        let kind = TaskKind::FileOperation {
+            operation: BackendOperationKind::Copy,
+            sources: vec!["/src/a".into()],
+            destination: Some("/dst".into()),
+            args: FileOperationArgs::default(),
+            privileged: false,
+            pty_path: None,
+        };
+        let (first, _) = app
+            .task_manager
+            .add_task(kind.clone(), "first".into(), ".".into());
+        app.task_manager.mark_running(first);
+        let (second, _) = app.task_manager.add_task(kind, "second".into(), ".".into());
+        app.task_manager.mark_running(second);
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let conflict = || TransferConflict {
+            source: "/src/a".into(),
+            destination: "/dst/a".into(),
+            destination_kind: BackendKind::Local,
+            can_overwrite: false,
+            source_is_directory: false,
+            destination_is_symlink: true,
+            destination_is_directory: false,
+        };
+        let make_prompt = || TransferConflictPrompt {
+            conflicts: vec![conflict()],
+            previous: None,
+            message: None,
+        };
+        app.receive_transfer_conflicts(first, make_prompt(), first_tx);
+        app.receive_transfer_conflicts(second, make_prompt(), second_tx);
+        let mut bar = StatusBarComponent::new();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 1))?;
+        terminal.draw(|f| bar.draw(f, f.area(), &mut app))?;
+        let status_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            status_text.contains("needs conflict"),
+            "status: {status_text}"
+        );
+        let conflict_rect = app
+            .ui_layout
+            .status_conflict_rect
+            .expect("conflict status rect");
+        assert_eq!(
+            StatusBarComponent::handle_mouse(
+                &app,
+                &mouse_left_down(conflict_rect.x + 1, conflict_rect.y)
+            ),
+            StatusBarAction::OpenConflicts
+        );
+        // The newest notification identifies its conflict task; opening from
+        // the status bar selects that task and shows its modal.
+        app.open_transfer_conflicts_prompt().await;
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.active_transfer_conflicts, Some(second));
+        assert_eq!(app.selected_task_id, Some(second));
+        // Without a matching notification, fall back to the oldest conflict.
+        app.active_transfer_conflicts = None;
+        app.notifications.dismiss_all();
+        app.open_transfer_conflicts_prompt().await;
+        assert_eq!(app.active_transfer_conflicts, Some(first));
+        assert_eq!(app.selected_task_id, Some(first));
+        // Without a notification, the status bar shows the conflict count.
+        terminal.draw(|f| bar.draw(f, f.area(), &mut app))?;
+        let status_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            status_text.contains("Conflicts: 2"),
+            "status: {status_text}"
+        );
+        // Narrow status bars keep the conflict hint visible.
+        let mut narrow_bar = StatusBarComponent::new();
+        let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 1))?;
+        narrow.draw(|f| narrow_bar.draw(f, f.area(), &mut app))?;
+        let narrow_text: String = narrow
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            narrow_text.contains("Conflicts: 2"),
+            "status: {narrow_text}"
+        );
+        let prompt = &mut app.transfer_conflicts.get_mut(&first).unwrap().prompt;
+        assert!(prompt.set_choice(0, ConflictChoice::Overwrite).is_err());
+        prompt
+            .set_choice(0, ConflictChoice::SaveAs("renamed".into()))
+            .unwrap();
+        app.active_transfer_conflicts = None;
+        app.open_task_at(1).await;
+        app.submit_transfer_conflicts(first)?;
+        assert!(
+            matches!(first_rx.await?.as_slice(), [ConflictDecision::SaveAs(path)] if path == std::path::Path::new("/dst/renamed"))
+        );
+        assert!(app.transfer_conflicts.contains_key(&second));
+        // Ctrl+C while the conflict modal is active cancels the task and drops
+        // the pending reply immediately.
+        app.enter_tasks_view().await;
+        app.select_task_row(0);
+        app.open_task_at(0).await;
+        assert_eq!(app.active_transfer_conflicts, Some(second));
+        handle_transfer_conflict_event(
+            &mut app,
+            &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        )
+        .await?;
+        assert_eq!(app.active_transfer_conflicts, None);
+        assert!(!app.transfer_conflicts.contains_key(&second));
+        assert!(second_rx.await.is_err());
+        let (stale_tx, stale_rx) = tokio::sync::oneshot::channel();
+        app.receive_transfer_conflicts(second, make_prompt(), stale_tx);
+        assert!(stale_rx.await.is_err());
+        assert!(!app.transfer_conflicts.contains_key(&second));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_conflict_modal_consumes_shortcuts_and_restores_reprompt_state() -> Result<()>
+    {
+        use crate::core::transfer::{ConflictDecision, TransferConflict, TransferConflictPrompt};
+        use crate::core::{BackendKind, BackendOperationKind, FileOperationArgs};
+        use crate::tui::components::transfer_conflicts::ConflictChoice;
+        use crate::tui::tasks::TaskKind;
+
+        let mut app = App::new(".".into(), ":memory:".into(), None, false).await?;
+        app.new_tab().await?;
+        app.active_tab = 1;
+        app.tab_bar_hits = vec![(Rect::new(0, 0, 10, 1), 0), (Rect::new(10, 0, 10, 1), 1)];
+        let kind = TaskKind::FileOperation {
+            operation: BackendOperationKind::Copy,
+            sources: vec!["/src/a".into()],
+            destination: Some("/dst".into()),
+            args: FileOperationArgs::default(),
+            privileged: false,
+            pty_path: None,
+        };
+        let (task, _) = app.task_manager.add_task(kind, "copy".into(), ".".into());
+        app.task_manager.mark_running(task);
+        let conflict = || TransferConflict {
+            source: "/src/a".into(),
+            destination: "/dst/a".into(),
+            destination_kind: BackendKind::Local,
+            can_overwrite: false,
+            source_is_directory: false,
+            destination_is_symlink: true,
+            destination_is_directory: false,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.receive_transfer_conflicts(
+            task,
+            TransferConflictPrompt {
+                conflicts: vec![conflict()],
+                previous: None,
+                message: None,
+            },
+            tx,
+        );
+        assert!(app
+            .notifications
+            .current()
+            .is_some_and(|notification| notification
+                .message
+                .starts_with(&format!("Task #{task} needs conflict decisions"))));
+
+        app.open_task_at(0).await;
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        // Alt+arrow is a global tab shortcut but must be consumed by the modal.
+        handle_transfer_conflict_event(
+            &mut app,
+            &Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)),
+        )
+        .await?;
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+
+        // While editing a save-as name, "t" is text and must not close the modal.
+        for code in [KeyCode::Char('s'), KeyCode::Char('t')] {
+            handle_transfer_conflict_event(
+                &mut app,
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            )
+            .await?;
+        }
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        assert!(app
+            .transfer_conflicts
+            .get(&task)
+            .and_then(|pending| pending.prompt.editing_name())
+            .is_some_and(|name| name.ends_with('t')));
+        handle_transfer_conflict_event(
+            &mut app,
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        )
+        .await?;
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        handle_transfer_conflict_event(
+            &mut app,
+            &Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
+        )
+        .await?;
+        assert_eq!(app.active_transfer_conflicts, None);
+
+        // Clicking a tab while the modal is open switches tabs and closes the
+        // modal, while keeping the pending conflict available in the task.
+        app.open_task_at(0).await;
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        handle_transfer_conflict_event(
+            &mut app,
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        )
+        .await?;
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_transfer_conflicts, None);
+        assert!(app.transfer_conflicts.contains_key(&task));
+
+        // Prompt choices survive a tab switch; reopening the task restores them.
+        app.transfer_conflicts
+            .get_mut(&task)
+            .unwrap()
+            .prompt
+            .set_choice(0, ConflictChoice::Skip)
+            .unwrap();
+        app.switch_tab(1).await?;
+        app.open_task_at(0).await;
+        assert_eq!(
+            app.transfer_conflicts
+                .get(&task)
+                .unwrap()
+                .prompt
+                .conflicts()[0]
+                .choice(),
+            &ConflictChoice::Skip
+        );
+
+        // Submitting sends the first decision set; when core rejects it and
+        // re-prompts, the modal reopens with previous decisions and message.
+        app.transfer_conflicts
+            .get_mut(&task)
+            .unwrap()
+            .prompt
+            .set_choice(0, ConflictChoice::SaveAs("renamed.txt".into()))
+            .unwrap();
+        app.submit_transfer_conflicts(task)?;
+        assert!(
+            matches!(rx.await?.as_slice(), [ConflictDecision::SaveAs(path)] if path == std::path::Path::new("/dst/renamed.txt"))
+        );
+        assert_eq!(app.reopen_transfer_conflicts, Some(task));
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        app.receive_transfer_conflicts(
+            task,
+            TransferConflictPrompt {
+                conflicts: vec![conflict()],
+                previous: Some(vec![ConflictDecision::SaveAs("/dst/renamed.txt".into())]),
+                message: Some("Save-as destination already exists".into()),
+            },
+            tx2,
+        );
+        assert_eq!(app.active_transfer_conflicts, Some(task));
+        assert_eq!(app.reopen_transfer_conflicts, None);
+        {
+            let pending = app.transfer_conflicts.get(&task).unwrap();
+            assert_eq!(
+                pending.prompt.conflicts()[0].choice(),
+                &ConflictChoice::SaveAs("renamed.txt".into())
+            );
+            assert_eq!(
+                pending.prompt.message(),
+                Some("Save-as destination already exists")
+            );
+        }
+        app.transfer_conflicts
+            .get_mut(&task)
+            .unwrap()
+            .prompt
+            .set_choice(0, ConflictChoice::Skip)
+            .unwrap();
+        app.submit_transfer_conflicts(task)?;
+        assert!(matches!(rx2.await?.as_slice(), [ConflictDecision::Skip]));
+        assert_eq!(app.reopen_transfer_conflicts, Some(task));
+
+        // Once the task finishes, any expectation of a new prompt is cleared.
+        let tx = app.task_manager.sender();
+        let _ = tx.send(crate::tui::tasks::TaskEvent {
+            task_id: task,
+            update: crate::tui::tasks::TaskUpdate::Finished {
+                message: "done".into(),
+                data: None,
+            },
+        });
+        assert!(app.process_task_events());
+        assert_eq!(app.active_transfer_conflicts, None);
+        assert_eq!(app.reopen_transfer_conflicts, None);
+        assert!(!app.transfer_conflicts.contains_key(&task));
         Ok(())
     }
 }

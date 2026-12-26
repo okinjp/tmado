@@ -9,22 +9,23 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 ### モジュール構成
 
 - `src/main.rs`: CLI (`clap`) 引数解析（`--ssh`, `--ssh-option`, `--ssh-arg`, `--ssh-config`, `--ssh-identity`, `--ssh-jump` を含む）、OneDrive 認証 (`--onedrive-auth`)、デバッグロガー初期化、TUI 起動。
-- `src/core/mod.rs`: `StorageBackend` trait（`BackendCapabilities` / `BackendKind` / `BackendOperationKind`、高レベル操作 `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`、`OperationContext` / `CopyOptions` / `MoveOptions`）、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開、バックエンド間コピー。
-- `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（ネイティブの再帰コピー/移動/削除、chmod/chown、自己・子孫コピー拒否）。
+- `src/core/mod.rs`: `StorageBackend` trait（`BackendCapabilities` / `BackendKind` / `BackendOperationKind`、高レベル操作 `create_dir` / `rename_entry` / `delete_entry` / `copy_entry` / `move_entry` / `set_mode` / `set_owner`、`OperationContext` / `CopyOptions` / `MoveOptions`、`StorageLocation`、`TransferSession` / `TransferWriteSession` / `TransferOverwriteTarget`）、`TaskData` / `ProgressUpdate`、`FileMetadata`、パス展開。
+- `src/core/transfer.rs`: URI/tab 宛て転送コーディネーター（事前走査、ディレクトリマージ、衝突プロンプト、バックエンド別ファイル名検証、排他作成 / no-follow 上書き、bounded chunk 読み書き、Move のコピー後削除、skip された移動元の保持）。
+- `src/core/local.rs`: ローカルファイルシステム用 `StorageBackend`（`openat` ベースの転送書き込み、symlink 親を辿る `transfer_parent` と上書き時の親 dev/ino・ファイル snapshot 再検証、`renameat2(RENAME_NOREPLACE)` による単一項目 Move、chmod/chown、自己・子孫コピー拒否）。
 - `src/core/cache.rs`: SQLite によるメタデータ・ハッシュキャッシュ（単一 `cache.db`、起動時・定期の TTL/LRU 整理、障害時の無効化フォールバック）。
 - `src/core/paths.rs`: XDG キャッシュ/状態ディレクトリの解決（`cache.db`、OneDrive トークン）。
-- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（`od://` 仮想ルート、OneDrive for Business、`od://sites/<slug>/<library>` の複数 SharePoint サイト、`od://shared` 共有アイテム、ページング、drive 単位 scope、drive 間 copy / copy+delete move、OAuth2 デバイスフロー、トークン保存/読み込み）。
-- `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。
-- `src/core/ssh.rs` / `src/core/ssh_pty.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と再帰コピー/削除、SSHオプション解決・認証 PTY・リモートコマンド組み立て・監視ヘルパー生成。
+- `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（`od://` 仮想ルート、OneDrive for Business、`od://sites/<slug>/<library>` の複数 SharePoint サイト、`od://shared` 共有アイテム、ページング、drive 単位 scope、drive 間 copy / copy+delete move のキャンセル対応と range 応答の長さ検証、OAuth2 デバイスフロー、トークン保存/読み込み）。
+- `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。子プロセスは `ChildGuard` + `kill_on_drop` で失敗・ドロップ・キャンセル時に終了し、キャンセル可能な一覧取得・プレビュー入力転送に対応。
+- `src/core/ssh.rs` / `src/core/ssh_pty.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と転送 session、タスク単位で閉じる持続 read handle / writer 接続、排他作成と trusted-directory 制約付き上書き、中止時の partial 削除 / 接続 kill、SSHオプション解決・認証 PTY・リモートコマンド組み立て・監視ヘルパー生成。
 - `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
 - `src/core/search.rs`: `SearchEngine`（キーワード検索）。
-- `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、一括/個別コマンド生成）。
+- `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、`{source.uri}` / `{source.path}` / `{destination.uri}` / `{destination.path}` の location 展開、一括/個別コマンド生成）。
 - `src/core/archive.rs`: zip / tar / tar.gz / tar.zst / tar.xz / tar.bz2 の内容一覧（`StorageBackend::read_range` を使用）。
 - `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、`CacheConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
 - `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
 - `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
-- `src/tui/app.rs`: `App` 状態、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
-- `src/tui/components/`: Explorer / Preview / StatusBar / Duplicate / Search / ActionMenu / ActionForm / InputBox / GuideOverlay。
+- `src/tui/app.rs`: `App` 状態、`WorkspaceTab`（バックエンド Arc・場所・一覧・選択・ソート）、タブ切替/複製/終了、宛先補完、転送衝突の待機状態と SaveAs 再入力復元、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
+- `src/tui/components/`: Explorer / Preview / StatusBar / Duplicate / Search / ActionMenu / ActionForm / InputBox / GuideOverlay / TransferConflicts（衝突の選択・別名編集・一括操作、バックエンド別 basename 検証）。
 - `src/tui/tasks.rs`: 並列タスク管理 (`TaskManager`、`TaskKind` (`FileOperation` を含む)、`TaskStatus`、`TaskEvent`、`spawn_core_task`)。
 - `src/tui/marquee.rs`: `MarqueeState` / `visible_marquee_slice`（表示幅対応の自動スクロール、開始待ち・周回上限）。
 - `src/tui/task_display.rs`: ステータスバー/タスク一覧向けの短縮タイトル・進捗・コマンドサマリ。
@@ -145,13 +146,15 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 - 既定 Action: Copy (`operation="copy"`, recursive=true) / Move / Delete / Chmod / Chown (chmod/chown は `elevation="optional"`) + Shell Action 例 `Archive (tar.gz)` / `Create symlink`。旧 `command` 設定は互換のため Shell Action として読み込む。
 - `ActionConfig` は `operation` / `overwrite` / `recursive` / `backends` / `elevation` / `interactive` / `bulk` / `separator` を持つ。`[[actions]]` は従来どおり一覧を置換し、`[[extra_actions]]` は既定一覧へ追記する。
 - ActionMenu は `backend.kind()` / `capabilities()` / `backends` / 選択件数から `action_disabled_reason` を算出し、無効 Action を理由付きで表示する。`elevation="optional"` は `capabilities.elevation=true` のバックエンドのみトグル表示。
-- ActionForm は Backend Operation 用に `destination` / `new name` / `directory name` / `mode` / `owner+group` の固定フィールドを表示し、操作サマリーをプレビューする。入力はシェルへ渡さずバックエンド API / 引数へ渡す。
-- Backend Operation は `TaskKind::FileOperation` として実行し、進捗・キャンセル・`TaskData::FileOperation { operation, completed, errors }` を返す。完了後は選択/マーク/重複結果を整理し、`tick_tasks` で非同期 Refresh する。
-- `elevation="sudo"` または `optional` ON の Backend Operation は Local/SSH の `capabilities.elevation=true` の場合のみ、固定 POSIX コマンド（`cp -a [-n]` / `mv` / `mkdir -p` / `rm [-rf]` / `chmod [-R]` / `chown [-R]`）を `shell_quote` した引数で組み立て、既存の `sudo -- sh -c ...` PTY 経路で実行する。OneDrive/rclone は `elevation=false` で Sudo 無効、Optional は通常経路のみ。
+- ActionForm は Backend Operation 用に `destination` / `new name` / `directory name` / `mode` / `owner+group` の固定フィールドを表示し、操作サマリーをプレビューする。入力はシェルへ渡さずバックエンド API / 引数へ渡す。宛先欄は `tab://ID[表示名]` / URIs の補完に対応し、リモート補完は全体3秒 timeout・SSH 非対話・OneDrive read-only。
+- Backend Operation は `TaskKind::FileOperation` として実行し、進捗・キャンセル・`TaskData::FileOperation { operation, completed, skipped, errors }` を返す。`skipped` は Move でスキップした移動元（元に残した項目）を示し、完了メッセージ・Task Details に表示する。完了後は selected のうち `completed` のみ選択/マーク/重複結果から整理し、`tick_tasks` で非同期 Refresh する。
+- 宛先が URI (`tab://` / `ssh://` / `od://` / `rc://`) の通常選択 Copy/Move は `execute_backend_operation` が共通コーディネーターへ投入し、宛先 backend/path を Task 登録時に固定する。通常パス宛ては従来の backend `copy_entry` / `move_entry` と `overwrite` / `recursive` を維持し、elevated 時は従来の PTY sudo 経路を使う。URI 宛ての sudo は拒否し、`overwrite` 設定は自動上書きに使わず衝突画面（項目ごと / マーク / 一括の Overwrite / SaveAs / Skip）で解決する。SaveAs は UI と coordinator で同じ backend 別 basename 規則（NUL / `/` / `.` / `..` 禁止、OneDrive はさらに制御文字・`\ / : * ? " < > |`・末尾空白/ピリオド禁止と UTF-8 必須）を検証し、存在・重複衝突時は前回の決定とメッセージを復元して再入力させる。衝突待ちタスクは `[CONFLICT]`、Tasks の Enter/ダブルクリック、ステータスバー競合表示クリックでモーダルを開き直せる。`Ctrl+C` は待機タスクをキャンセル、`t` は編集中以外でモーダルを閉じる。
+- `elevation="sudo"` または `optional` ON の Backend Operation は Local/SSH の `capabilities.elevation=true` の場合のみ、固定 POSIX コマンド（`cp -a [-n]` / `mv` / `mkdir -p` / `rm [-rf]` / `chmod [-R]` / `chown [-R]`）を `shell_quote` した引数で組み立て、既存の `sudo -- sh -c ...` PTY 経路で実行する。OneDrive/rclone は `elevation=false` で Sudo 無効、Optional は通常経路のみ。--ssh のリモート sudo も同じ PTY 経路を維持する。
 - 初回起動時は `run_tui` が `config_path` 未指定のとき `ensure_user_config_sample()` を呼び、ユーザー設定が無ければコメント化サンプルを原子的に作成する（既存ファイル不変）。
 
 ## 並列タスク
 
+- WorkspaceTab はバックエンド Arc と location・一覧・選択・ソートを保持し、タスクは TabId/location と起動時のバックエンドを保持する。タブは `Alt+n` 複製 / `Alt+Left`・`Alt+Right` 切替 / `Alt+w` 終了（最後のタブは不可、Terminal 中はデタッチ要求）。既存 Copy/Move Action の宛先と Go to Path は `tab://ID[表示名]` を補完でき、リモート補完には3秒の timeout がある。URI/tab 宛て転送は `core::transfer` の bounded range 読み取りと排他作成 session を使用し、転送先は Local/SSH のみ（SSH はタスク単位 `SshTransferSession` が read handle と writer 接続を所有し、`abort` は close/remove をそれぞれ最大1秒で試してから接続を kill）。OneDrive/rclone は転送元のみで、失敗・キャンセル時の未完了排他ファイルは session の `abort` で削除する（上書き部分ファイルと完了済み項目は残る）。タスク結果を開くと元のバックエンドのタブを選択または復元する。詳細と制限は `docs/v0.2.0-tabs-cross-backend-design.md` §9 を参照。
 - `TaskManager` (`src/tui/tasks.rs`) が単調増加の `TaskId`、タスク記録、イベント受信、キューを管理する。
 - タスク状態: `Queued` → `Running` → (`Cancelling` →) `Finished` / `Cancelled` / `Failed(String)`。
 - ワーカーは `spawn_core_task` で起動し、`ProgressUpdate` を `TaskEvent` に変換して単一の unbounded channel へ送る。一括アクションは `TaskKind::BulkAction` として非同期コマンド実行し、進捗・結果を同じイベント系へ流す。

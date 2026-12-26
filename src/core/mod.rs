@@ -14,6 +14,7 @@ pub mod ssh;
 #[cfg(unix)]
 pub(crate) mod ssh_pty;
 pub mod terminal;
+pub mod transfer;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -126,6 +127,30 @@ pub struct BackendCapabilities {
 
 pub type ProgressCallback = Arc<dyn Fn(u64, u64, String) + Send + Sync>;
 
+pub type BackendInstanceId = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageLocation {
+    pub backend_instance_id: BackendInstanceId,
+    pub path: PathBuf,
+    pub uri: String,
+}
+
+impl StorageLocation {
+    pub fn new(
+        backend_instance_id: BackendInstanceId,
+        backend: &dyn StorageBackend,
+        path: PathBuf,
+    ) -> Result<Self> {
+        let uri = backend.storage_uri(&path)?;
+        Ok(Self {
+            backend_instance_id,
+            path,
+            uri,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct OperationContext {
     pub cancel: CancellationToken,
@@ -188,6 +213,7 @@ pub enum TaskData {
     FileOperation {
         operation: BackendOperationKind,
         completed: Vec<PathBuf>,
+        skipped: Vec<PathBuf>,
         errors: Vec<(PathBuf, String)>,
     },
     Deleted {
@@ -262,7 +288,46 @@ pub(crate) fn update_search_tail(tail: &mut Vec<u8>, chunk: &[u8], overlap: usiz
 }
 
 #[async_trait]
+pub trait TransferWriteSession: Send {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()>;
+    async fn set_mode(&mut self, _mode: u32) -> Result<()> {
+        anyhow::bail!("Transfer mode preservation is not supported")
+    }
+    async fn finish(&mut self) -> Result<()>;
+    async fn abort(&mut self);
+}
+
+/// Task-scoped transfer resources. A coordinator transfer creates one source
+/// and one destination session and drops or closes them when the task ends,
+/// so persistent handles and connections cannot outlive the operation.
+#[async_trait]
+pub trait TransferSession: Send {
+    async fn read_range(
+        &mut self,
+        path: &PathBuf,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>>;
+    async fn begin_write(
+        &mut self,
+        path: &PathBuf,
+        size: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn TransferWriteSession>>;
+    async fn close(&mut self);
+}
+
+#[async_trait]
+pub trait TransferOverwriteTarget: Send + Sync {
+    async fn begin(self: Box<Self>) -> Result<Box<dyn TransferWriteSession>>;
+}
+
+#[async_trait]
 pub trait StorageBackend: Send + Sync {
+    fn storage_uri(&self, _path: &std::path::Path) -> Result<String> {
+        anyhow::bail!("This backend does not provide a canonical location URI")
+    }
     fn preview_policy(&self) -> PreviewPolicy {
         PreviewPolicy::Local
     }
@@ -285,6 +350,10 @@ pub trait StorageBackend: Send + Sync {
         None
     }
     async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>>;
+    /// Enumerate transfer sources without silently omitting unreadable entries.
+    async fn list_transfer_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
+        self.list_directory(path).await
+    }
     /// Cancellable directory listing used by the UI loading popup. Backends
     /// that own protocol sessions or child processes should override this to
     /// clean up safely when `cancel` fires. The default simply drops the
@@ -355,7 +424,68 @@ pub trait StorageBackend: Send + Sync {
     async fn calculate_hash(&self, path: &PathBuf) -> Result<String>;
     async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>>;
     async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>>;
+    async fn read_transfer_range(
+        &self,
+        path: &PathBuf,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        let data = self.read_range(path, offset, length).await?;
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        Ok(data)
+    }
+    /// Optional task-scoped transfer session. Backends that keep persistent
+    /// transfer connections or handles override this so resources are bounded
+    /// to one transfer task instead of the shared backend pool.
+    fn begin_transfer_session(&self) -> Option<Box<dyn TransferSession>> {
+        None
+    }
+    async fn transfer_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
+        self.get_metadata(path).await
+    }
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()>;
+    /// Begin an exclusive, bounded-memory transfer write.
+    fn supports_transfer_write(&self) -> bool {
+        false
+    }
+    async fn begin_transfer_write(&self, _path: &PathBuf) -> Result<Box<dyn TransferWriteSession>> {
+        anyhow::bail!("Streaming exclusive creation is not supported by this backend")
+    }
+    async fn begin_transfer_write_sized(
+        &self,
+        path: &PathBuf,
+        _size: u64,
+    ) -> Result<Box<dyn TransferWriteSession>> {
+        self.begin_transfer_write(path).await
+    }
+    /// Prepare a pinned, no-follow overwrite, or return None if unsupported.
+    async fn prepare_transfer_overwrite(
+        &self,
+        _path: &PathBuf,
+    ) -> Result<Option<Box<dyn TransferOverwriteTarget>>> {
+        Ok(None)
+    }
+    async fn create_transfer_directory(&self, path: &PathBuf) -> Result<()> {
+        self.create_dir(path, false).await
+    }
+    async fn transfer_mode(&self, _path: &PathBuf) -> Result<u32> {
+        anyhow::bail!("Transfer mode preservation is not supported")
+    }
+    async fn set_transfer_directory_mode(&self, _path: &PathBuf, _mode: u32) -> Result<()> {
+        anyhow::bail!("Transfer mode preservation is not supported")
+    }
+    async fn read_transfer_symlink(&self, _path: &PathBuf) -> Result<PathBuf> {
+        anyhow::bail!("Transfer symlink preservation is not supported")
+    }
+    async fn create_transfer_symlink(&self, _path: &PathBuf, _target: &PathBuf) -> Result<()> {
+        anyhow::bail!("Transfer symlink preservation is not supported")
+    }
     async fn delete_file(&self, path: &PathBuf) -> Result<()>;
 
     /// Stream a backend file into a local destination with a byte limit.
@@ -452,6 +582,17 @@ pub trait StorageBackend: Send + Sync {
         _ctx: &OperationContext,
     ) -> Result<()> {
         anyhow::bail!("move is not supported by this backend")
+    }
+
+    /// Attempt an atomic move that cannot replace the destination.
+    /// Returns false without modifying either path if unavailable.
+    async fn try_atomic_move_no_replace(
+        &self,
+        _src: &PathBuf,
+        _dest: &PathBuf,
+        _ctx: &OperationContext,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     async fn set_mode(
