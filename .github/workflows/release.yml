@@ -14,8 +14,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test-release:
+    name: test-release
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-release
+      - name: Run release tests
+        run: cargo test --release --locked
+
   build:
     name: build (${{ matrix.arch }})
+    needs: test-release
     strategy:
       fail-fast: false
       matrix:
