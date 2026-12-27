@@ -221,9 +221,7 @@ impl Cache {
         size: u64,
         modified: Option<DateTime<Utc>>,
     ) -> Option<String> {
-        if modified.is_none() {
-            return None;
-        }
+        modified?;
         let modified_str = modified.map(|m| m.to_rfc3339());
         let key = Self::cache_key(scope, path);
         let now = Utc::now().timestamp();

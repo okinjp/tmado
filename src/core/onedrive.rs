@@ -1851,6 +1851,7 @@ impl OneDriveBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn copy_or_move_committed(
         &self,
         token: &str,
