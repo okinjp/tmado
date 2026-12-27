@@ -18,13 +18,15 @@ impl SshPtyProcess {
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         let mut master = -1;
         let mut slave = -1;
+        // BSD/macOS declares termp/winp as *mut; null_mut() also coerces to
+        // *const on platforms such as Linux.
         if unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         } == -1
         {
