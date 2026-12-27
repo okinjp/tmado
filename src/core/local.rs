@@ -709,7 +709,58 @@ impl StorageBackend for LocalBackend {
             .await??;
             Ok(result)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+
+            fn fallback(error: &std::io::Error) -> bool {
+                matches!(
+                    error.raw_os_error(),
+                    Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::ENOTSUP | libc::ELOOP)
+                )
+            }
+            let (src_parent, src) = match transfer_parent(src) {
+                Ok(value) => value,
+                Err(error) => {
+                    if error.downcast_ref::<std::io::Error>().is_some_and(fallback) {
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+            };
+            let (dest_parent, dest) = match transfer_parent(dest) {
+                Ok(value) => value,
+                Err(error) => {
+                    if error.downcast_ref::<std::io::Error>().is_some_and(fallback) {
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                // Both C strings remain alive until the syscall returns.
+                let result = unsafe {
+                    libc::renameatx_np(
+                        src_parent.as_raw_fd(),
+                        src.as_ptr(),
+                        dest_parent.as_raw_fd(),
+                        dest.as_ptr(),
+                        libc::RENAME_EXCL,
+                    )
+                };
+                if result == 0 {
+                    return Ok(true);
+                }
+                let error = std::io::Error::last_os_error();
+                if fallback(&error) {
+                    return Ok(false);
+                }
+                Err(error)
+            })
+            .await??;
+            Ok(result)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (src, dest);
             Ok(false)

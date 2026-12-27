@@ -237,5 +237,6 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - v0.1.4 は単一ワークスペース固定で、タブ UI と `tab://` は無効（将来設計は `docs/tabs-design.md`）。URI（`ssh://` / `od://` / `rc://`）宛ての Copy/Move は共通コーディネーターを使用し、転送先は Local / SSH / rclone / OneDrive に対応。rclone は一時ファイル + `moveto` の best-effort で原子的 no-clobber 保証なし、OneDrive は upload session の `conflictBehavior=fail` / `If-Match` / `deferCommit` + 明示コミット / 中止時 `DELETE` を使うが、session 作成後の同時変更や最終応答喪失に対する完全な原子性は Graph が保証しない。URI 宛ての sudo は拒否し、Action の `overwrite` 設定は自動適用せず衝突画面で解決する。通常パス Action は従来のバックエンド操作と PTY sudo を維持し、SSH/SFTP v3 の上書きは親ディレクトリ置換を原子的に防げない
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
 - Windows は未対応。macOS と Android (Termux) は CI でビルド・テストを検証します
+- `ratatui-image` は Android で利用できない `rustix::shm` を 12.x が参照するため 11.1 系に固定しています
 - 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）
 - 一部の設計ドキュメントに実装状況とズレた記述が残っている（リリース前に更新する）

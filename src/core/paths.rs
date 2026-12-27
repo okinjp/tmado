@@ -169,12 +169,12 @@ mod tests {
             token_path_from(Some("/tmp/xdg-state"), Some("/home/user")),
             Some(PathBuf::from("/tmp/xdg-state/tmado/onedrive_token.json"))
         );
-        assert_eq!(
-            token_path_from(None, Some("/home/user")),
-            Some(PathBuf::from(
-                "/home/user/.local/state/tmado/onedrive_token.json"
-            ))
-        );
+        let expected = if cfg!(target_os = "macos") {
+            PathBuf::from("/home/user/Library/Application Support/tmado/onedrive_token.json")
+        } else {
+            PathBuf::from("/home/user/.local/state/tmado/onedrive_token.json")
+        };
+        assert_eq!(token_path_from(None, Some("/home/user")), Some(expected));
         assert_eq!(token_path_from(Some(""), None), None);
     }
 

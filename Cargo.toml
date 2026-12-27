@@ -34,7 +34,8 @@ oauth2 = "5.0"
 # Previews & Utils
 syntect = { version = "5.2", default-features = false, features = ["parsing", "plist-load", "regex-onig", "default-syntaxes", "default-themes"] }
 image = { version = "0.25" }
-ratatui-image = { version = "12.0", default-features = false, features = ["crossterm", "image-defaults", "tokio"] }
+# 12.x relies on rustix::shm, which is not available on Android.
+ratatui-image = { version = "11.1", default-features = false, features = ["crossterm", "image-defaults", "tokio"] }
 notify = "9.0"
 
 tar = "0.4"

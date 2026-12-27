@@ -1435,7 +1435,26 @@ mod tests {
     };
     use ratatui::layout::Rect;
     use std::sync::Arc;
-    use tempfile::tempdir;
+
+    struct CanonicalTempDir {
+        _inner: tempfile::TempDir,
+        path: std::path::PathBuf,
+    }
+
+    impl CanonicalTempDir {
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    fn tempdir() -> std::io::Result<CanonicalTempDir> {
+        let inner = tempfile::tempdir()?;
+        let path = std::fs::canonicalize(inner.path())?;
+        Ok(CanonicalTempDir {
+            _inner: inner,
+            path,
+        })
+    }
 
     fn test_terminal_key(app: &App, path: impl Into<std::path::PathBuf>) -> TerminalKey {
         TerminalKey::new(app.backend_instance_id, path)
@@ -4295,7 +4314,6 @@ mod tests {
             image.clone(),
             image_rect.into(),
             7,
-            false,
             false,
             false,
         )?);
