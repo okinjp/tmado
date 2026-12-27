@@ -57,7 +57,7 @@ portable-pty = "0.8"
 vt100 = "0.15"
 
 [dev-dependencies]
-mockall = "0.12"
+mockall = "0.15"
 tempfile = "3.10"
 wiremock = "0.6"
 zip = "9"
