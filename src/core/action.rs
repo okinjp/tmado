@@ -425,7 +425,9 @@ impl ActionRunner {
         let mut placeholders = Vec::new();
         let re = regex::Regex::new(r"\{(\d+)(?::([^}]+))?\}").unwrap();
         for cap in re.captures_iter(template) {
-            let idx = cap[1].parse::<usize>().unwrap();
+            let Ok(idx) = cap[1].parse::<usize>() else {
+                continue;
+            };
             if idx > 0 {
                 let hint = cap
                     .get(2)
@@ -799,5 +801,14 @@ mod tests {
         assert!(ActionRunner::validate_template("tar -czf {0}.tar.gz -- {0}", true).is_err());
         assert!(ActionRunner::validate_template("tar -czf out.tgz -- {0}", true).is_ok());
         assert!(ActionRunner::validate_template("echo \"{0}\"", false).is_err());
+    }
+
+    #[test]
+    fn test_get_placeholders_ignores_oversized_indices() {
+        assert!(ActionRunner::get_placeholders("{999999999999999999999999999999}").is_empty());
+        assert_eq!(
+            ActionRunner::get_placeholders("echo {2:second} {1}").len(),
+            2
+        );
     }
 }
