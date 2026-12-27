@@ -54,8 +54,9 @@ jobs:
           skipped=""
           manual=""
 
-          # Merge open Dependabot PRs in the same repository. Do not run code
-          # from these branches in this job; CI will validate the resulting PR.
+          # Merge open minor/patch Dependabot PRs in the same repository.
+          # Major and other ungrouped PRs stay open for manual review.
+          # Do not run code from these branches in this job; CI validates the PR.
           gh pr list --state open --limit 100 \
             --json number,title,author,isCrossRepository,headRefName,url \
             --jq '.[] | select((.author.login // "") | ascii_downcase | contains("dependabot")) | select(.isCrossRepository == false) | [.number, .headRefName, .title, .url] | @tsv' \
@@ -63,12 +64,16 @@ jobs:
 
           while IFS=$'\t' read -r number head title url; do
             [[ -n "${number:-}" ]] || continue
-            if git fetch --no-tags origin "pull/${number}/head:refs/remotes/origin/pr-${number}" \
-              && git merge --no-ff --no-edit -m "Merge Dependabot PR #${number}" "refs/remotes/origin/pr-${number}"; then
-              merged+="- #${number}: ${title} (${url})"$'\n'
+            if [[ "${head}" =~ ^dependabot/(cargo/cargo-minor-patch-|github_actions/github-actions-minor-patch-) ]]; then
+              if git fetch --no-tags origin "pull/${number}/head:refs/remotes/origin/pr-${number}" \
+                && git merge --no-ff --no-edit -m "Merge Dependabot PR #${number}" "refs/remotes/origin/pr-${number}"; then
+                merged+="- #${number}: ${title} (${url})"$'\n'
+              else
+                git merge --abort 2>/dev/null || true
+                skipped+="- #${number}: ${title} — merge conflict or fetch failure (${url})"$'\n'
+              fi
             else
-              git merge --abort 2>/dev/null || true
-              skipped+="- #${number}: ${title} — merge conflict or fetch failure (${url})"$'\n'
+              skipped+="- #${number}: ${title} — manual review required (${url})"$'\n'
             fi
           done < /tmp/dependabot-prs.tsv
 
@@ -106,6 +111,12 @@ jobs:
           fi
 
           if [[ "$(git rev-parse HEAD)" == "${base_sha}" ]] && git diff --quiet; then
+            if [[ -n "${skipped}" ]]; then
+              {
+                echo "## Skipped Dependabot PRs"
+                echo "${skipped}"
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
             echo "No dependency updates to integrate."
             exit 0
           fi
