@@ -135,6 +135,7 @@ impl SshWatcher {
         let handle = tokio::spawn(async move {
             let _child: Child = child;
             let mut pending: HashSet<PathBuf> = HashSet::new();
+            let mut pending_since: Option<std::time::Instant> = None;
             let mut deadline: Option<tokio::time::Instant> = None;
             let debounce = Duration::from_millis(debounce_ms.max(1));
             loop {
@@ -144,6 +145,16 @@ impl SshWatcher {
                             match item {
                                 Some(path) => {
                                     pending.insert(path);
+                                    let now = std::time::Instant::now();
+                                    let first = *pending_since.get_or_insert(now);
+                                    deadline = Some(tokio::time::Instant::from_std(
+                                        crate::tui::handler::bounded_debounce_deadline(
+                                            first,
+                                            now,
+                                            debounce,
+                                            crate::tui::handler::MAX_WATCH_DEBOUNCE_WAIT,
+                                        ),
+                                    ));
                                 }
                                 None => break,
                             }
@@ -154,6 +165,7 @@ impl SshWatcher {
                                     return;
                                 }
                             }
+                            pending_since = None;
                             deadline = None;
                         }
                     }
@@ -161,7 +173,16 @@ impl SshWatcher {
                     match line_rx.recv().await {
                         Some(path) => {
                             pending.insert(path);
-                            deadline = Some(tokio::time::Instant::now() + debounce);
+                            let now = std::time::Instant::now();
+                            pending_since = Some(now);
+                            deadline = Some(tokio::time::Instant::from_std(
+                                crate::tui::handler::bounded_debounce_deadline(
+                                    now,
+                                    now,
+                                    debounce,
+                                    crate::tui::handler::MAX_WATCH_DEBOUNCE_WAIT,
+                                ),
+                            ));
                         }
                         None => break,
                     }
