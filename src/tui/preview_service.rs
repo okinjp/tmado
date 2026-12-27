@@ -38,18 +38,46 @@ pub struct PreviewRenderKey {
 pub struct PreviewImage {
     base: Arc<DynamicImage>,
     levels: Mutex<Vec<(u32, Arc<DynamicImage>)>>,
+    bytes: AtomicU64,
+}
+
+fn image_buffer_bytes(image: &DynamicImage) -> u64 {
+    (image.width() as u64)
+        .saturating_mul(image.height() as u64)
+        .saturating_mul(4)
 }
 
 impl PreviewImage {
     pub fn new(image: DynamicImage) -> Arc<Self> {
+        let bytes = image_buffer_bytes(&image);
         Arc::new(Self {
             base: Arc::new(image),
             levels: Mutex::new(Vec::new()),
+            bytes: AtomicU64::new(bytes),
         })
     }
 
     pub fn base(&self) -> &DynamicImage {
         self.base.as_ref()
+    }
+
+    /// Approximate memory held by the base image and all cached downscale levels.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn has_levels(&self) -> bool {
+        !self.levels.lock().unwrap().is_empty()
+    }
+
+    fn clear_levels(&self) {
+        let mut levels = self.levels.lock().unwrap();
+        if levels.is_empty() {
+            return;
+        }
+        levels.clear();
+        self.bytes
+            .store(image_buffer_bytes(&self.base), Ordering::Relaxed);
     }
 
     fn level(&self, factor: u32) -> Arc<DynamicImage> {
@@ -70,9 +98,10 @@ impl PreviewImage {
         let scale = 1.0 / factor as f64;
         let target_w = ((base_w as f64 * scale).round().max(1.0)) as u32;
         let target_h = ((base_h as f64 * scale).round().max(1.0)) as u32;
-        let level = if target_w >= base_w || target_h >= base_h {
-            self.base.clone()
-        } else if target_w.saturating_mul(2) < base_w || target_h.saturating_mul(2) < base_h {
+        if target_w >= base_w || target_h >= base_h {
+            return self.base.clone();
+        }
+        let level = if target_w.saturating_mul(2) < base_w || target_h.saturating_mul(2) < base_h {
             // Very large reductions are dominated by per-source-pixel filtering in
             // debug builds; pre-decimate cheaply, then box-average a small buffer.
             let pre_w = target_w.saturating_mul(2).min(base_w);
@@ -91,7 +120,9 @@ impl PreviewImage {
         {
             return cached.clone();
         }
+        let level_bytes = image_buffer_bytes(&level);
         levels.push((factor, level.clone()));
+        self.bytes.fetch_add(level_bytes, Ordering::Relaxed);
         level
     }
 }
@@ -189,19 +220,18 @@ pub struct HighlightRequest {
 struct CacheEntry {
     key: ImageCacheKey,
     image: Arc<PreviewImage>,
-    bytes: u64,
 }
 
 struct ImageCache {
     entries: VecDeque<CacheEntry>,
-    total_bytes: u64,
+    limit: u64,
 }
 
 impl ImageCache {
     fn new() -> Self {
         Self {
             entries: VecDeque::new(),
-            total_bytes: 0,
+            limit: 0,
         }
     }
 
@@ -213,42 +243,47 @@ impl ImageCache {
         Some(image)
     }
 
+    fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.image.bytes()).sum()
+    }
+
     fn insert(&mut self, key: ImageCacheKey, image: Arc<PreviewImage>, limit: u64) {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            if let Some(old) = self.entries.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-            }
+            self.entries.remove(pos);
         }
-        let bytes = (image.base().width() as u64)
-            .saturating_mul(image.base().height() as u64)
-            .saturating_mul(4);
-        if limit == 0 || bytes > limit {
+        self.limit = limit;
+        if limit == 0 || image.bytes() > limit {
             return;
         }
-        while self.total_bytes.saturating_add(bytes) > limit {
-            if let Some(old) = self.entries.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-            } else {
+        self.entries.push_back(CacheEntry { key, image });
+        self.prune();
+    }
+
+    /// Enforce the configured byte limit. Drop cached downscale levels from
+    /// existing images before evicting whole entries.
+    fn prune(&mut self) {
+        if self.limit == 0 {
+            self.entries.clear();
+            return;
+        }
+        while self.total_bytes() > self.limit {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.image.has_levels()) {
+                entry.image.clear_levels();
+                continue;
+            }
+            if self.entries.pop_front().is_none() {
                 break;
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.push_back(CacheEntry { key, image, bytes });
     }
 
     fn invalidate_path(&mut self, path: &Path) {
         self.entries.retain(|e| e.key.path != path);
-        self.total_bytes = self.entries.iter().map(|e| e.bytes).sum();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    #[cfg(test)]
-    fn total_bytes(&self) -> u64 {
-        self.total_bytes
     }
 }
 
@@ -361,9 +396,7 @@ impl PreviewService {
     }
 
     pub fn clear_cache(&self) {
-        let mut cache = self.inner.cache.lock().unwrap();
-        cache.entries.clear();
-        cache.total_bytes = 0;
+        self.inner.cache.lock().unwrap().entries.clear();
     }
 
     #[cfg(test)]
@@ -566,6 +599,7 @@ async fn run_encode_worker(inner: Arc<Inner>) {
             Ok(result) => result,
             Err(error) => Err(format!("Encode worker failed: {}", error)),
         };
+        inner.cache.lock().unwrap().prune();
         let superseded = {
             let state = inner.encode_state.lock().unwrap();
             state
@@ -998,6 +1032,55 @@ mod tests {
         assert!(cache.lookup(&key1).is_none());
         cache.insert(key1.clone(), img.clone(), 100);
         assert!(cache.lookup(&key1).is_none());
+    }
+
+    #[test]
+    fn test_image_cache_accounts_for_downscale_levels() {
+        let mut cache = ImageCache::new();
+        let img = PreviewImage::new(DynamicImage::new_rgba8(10, 10)); // 400 bytes
+        let level = img.level(2);
+        assert_eq!((level.width(), level.height()), (5, 5));
+        assert_eq!(img.bytes(), 500);
+
+        let key1 = ImageCacheKey::new(PathBuf::from("a.png"), 1, None);
+        let key2 = ImageCacheKey::new(PathBuf::from("b.png"), 1, None);
+        cache.insert(key1.clone(), img, 600);
+        let other = PreviewImage::new(DynamicImage::new_rgba8(10, 10));
+        cache.insert(key2.clone(), other, 600);
+        // key1 (500 bytes with its level) pushes the cache over the limit;
+        // dropping levels first still leaves 800 bytes, so key1 is evicted.
+        assert!(cache.lookup(&key1).is_none());
+        assert!(cache.lookup(&key2).is_some());
+        assert_eq!(cache.total_bytes(), 400);
+    }
+
+    #[test]
+    fn test_image_cache_prunes_levels_added_after_insert() {
+        let mut cache = ImageCache::new();
+        let first = PreviewImage::new(DynamicImage::new_rgba8(10, 10));
+        let key1 = ImageCacheKey::new(PathBuf::from("a.png"), 1, None);
+        let key2 = ImageCacheKey::new(PathBuf::from("b.png"), 1, None);
+        let key3 = ImageCacheKey::new(PathBuf::from("c.png"), 1, None);
+        cache.insert(key1.clone(), first.clone(), 1000);
+        cache.insert(
+            key2.clone(),
+            PreviewImage::new(DynamicImage::new_rgba8(10, 10)),
+            1000,
+        );
+        assert_eq!(cache.total_bytes(), 800);
+
+        let cached = cache.lookup(&key1).unwrap();
+        cached.level(2);
+        assert_eq!(cache.total_bytes(), 900);
+        cache.insert(
+            key3.clone(),
+            PreviewImage::new(DynamicImage::new_rgba8(10, 10)),
+            1000,
+        );
+        assert!(cache.lookup(&key2).is_none());
+        assert!(cache.lookup(&key1).is_some());
+        assert!(cache.lookup(&key3).is_some());
+        assert_eq!(cache.total_bytes(), 800);
     }
 
     #[test]
