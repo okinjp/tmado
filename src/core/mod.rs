@@ -620,6 +620,25 @@ pub trait StorageBackend: Send + Sync {
     }
 }
 
+pub(crate) fn backup_sibling_path(path: &std::path::Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(
+        ".tmado-backup-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        BACKUP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 pub async fn copy_between_backends(
     src_backend: &dyn StorageBackend,
     src_path: &PathBuf,

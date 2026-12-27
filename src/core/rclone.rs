@@ -2,7 +2,7 @@ use super::{
     BackendCapabilities, BackendKind, CopyOptions, FileMetadata, MoveOptions, OperationContext,
     StorageBackend, TransferOverwriteTarget, TransferSession, TransferWriteSession,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -623,6 +623,57 @@ impl RcloneBackend {
             ),
         }
     }
+
+    async fn run_with_destination_backup(
+        &self,
+        destination: &Path,
+        existing: bool,
+        args: &[String],
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        if !existing {
+            self.run_rclone_cancellable(args, ctx).await?;
+            return Ok(());
+        }
+        let backup = crate::core::backup_sibling_path(destination);
+        let full_destination = self.full_path(destination);
+        let full_backup = self.full_path(&backup);
+        self.run_rclone(&["moveto", &full_destination, &full_backup])
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to move existing destination {} aside before overwrite",
+                    destination.display()
+                )
+            })?;
+        match self.run_rclone_cancellable(args, ctx).await {
+            Ok(_) => {
+                let cleanup_ctx = OperationContext::new(CancellationToken::new());
+                if let Err(error) = self
+                    .delete_entry(&backup.to_path_buf(), true, &cleanup_ctx)
+                    .await
+                {
+                    log::warn!(
+                        "Failed to remove overwrite backup {}; manual cleanup may be required: {:#}",
+                        backup.display(),
+                        error
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => match self
+                .run_rclone(&["moveto", &full_backup, &full_destination])
+                .await
+            {
+                Ok(_) => Err(error),
+                Err(restore_error) => Err(error.context(format!(
+                    "Failed to restore previous destination; backup remains at {}: {:#}",
+                    backup.display(),
+                    restore_error
+                ))),
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -917,25 +968,18 @@ impl StorageBackend for RcloneBackend {
         if from == to {
             return Ok(());
         }
-        if self.destination_exists(to).await? == Existence::Exists {
-            if !overwrite {
-                anyhow::bail!("Destination already exists: {}", to.display());
-            }
-            let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
-            let meta = self.get_metadata(to).await.ok();
-            let op = if meta.map(|m| m.is_dir).unwrap_or(false) {
-                "purge"
-            } else {
-                "deletefile"
-            };
-            let args = vec![op.to_string(), self.full_path(to)];
-            self.run_rclone_cancellable(&args, &ctx).await?;
+        let existing = self.destination_exists(to).await? == Existence::Exists;
+        if existing && !overwrite {
+            anyhow::bail!("Destination already exists: {}", to.display());
         }
-        let full_from = self.full_path(from);
-        let full_to = self.full_path(to);
-        self.run_rclone(&["moveto", &full_from, &full_to])
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+        let args = vec![
+            "moveto".to_string(),
+            self.full_path(from),
+            self.full_path(to),
+        ];
+        self.run_with_destination_backup(to, existing, &args, &ctx)
             .await
-            .map(|_| ())
     }
 
     async fn delete_entry(
@@ -973,7 +1017,8 @@ impl StorageBackend for RcloneBackend {
         if meta.is_dir && !options.recursive {
             anyhow::bail!("Directory copy requires recursive mode: {}", src.display());
         }
-        if self.destination_exists(dest).await? == Existence::Exists && !options.overwrite {
+        let existing = self.destination_exists(dest).await? == Existence::Exists;
+        if existing && !options.overwrite {
             anyhow::bail!("Destination already exists: {}", dest.display());
         }
         let args = vec![
@@ -981,7 +1026,8 @@ impl StorageBackend for RcloneBackend {
             self.full_path(src),
             self.full_path(dest),
         ];
-        self.run_rclone_cancellable(&args, ctx).await?;
+        self.run_with_destination_backup(dest, existing, &args, ctx)
+            .await?;
         ctx.report(1, 1, format!("Copying {}", src.display()));
         Ok(())
     }
@@ -997,7 +1043,8 @@ impl StorageBackend for RcloneBackend {
         if src == dest {
             return Ok(());
         }
-        if self.destination_exists(dest).await? == Existence::Exists && !options.overwrite {
+        let existing = self.destination_exists(dest).await? == Existence::Exists;
+        if existing && !options.overwrite {
             anyhow::bail!("Destination already exists: {}", dest.display());
         }
         let args = vec![
@@ -1005,7 +1052,8 @@ impl StorageBackend for RcloneBackend {
             self.full_path(src),
             self.full_path(dest),
         ];
-        self.run_rclone_cancellable(&args, ctx).await?;
+        self.run_with_destination_backup(dest, existing, &args, ctx)
+            .await?;
         ctx.report(1, 1, format!("Moving {}", src.display()));
         Ok(())
     }
@@ -1234,7 +1282,7 @@ mod tests {
         let script = dir.join("fake-rclone-fs.py");
         let body = format!(
             r#"#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, shutil, sys
 ROOT = pathlib.Path({root:?})
 LOG = pathlib.Path({log:?})
 
@@ -1289,11 +1337,37 @@ elif cmd == 'deletefile':
         raise SystemExit(3)
 elif cmd == 'mkdir':
     map_path(args[1]).mkdir(parents=True, exist_ok=True)
+elif cmd == 'purge':
+    p = map_path(args[1])
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p)
+    elif p.exists() or p.is_symlink():
+        p.unlink()
+    else:
+        raise SystemExit(3)
+elif cmd == 'rmdir':
+    p = map_path(args[1])
+    try:
+        p.rmdir()
+    except FileNotFoundError:
+        raise SystemExit(3)
 elif cmd == 'moveto':
     src = map_path(args[1])
     dst = map_path(args[2])
+    if 'inject-fail-src' in src.name:
+        raise SystemExit(1)
     dst.parent.mkdir(parents=True, exist_ok=True)
     os.replace(src, dst)
+elif cmd == 'copyto':
+    src = map_path(args[1])
+    dst = map_path(args[2])
+    if 'inject-fail-src' in src.name:
+        raise SystemExit(1)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    else:
+        shutil.copyfile(src, dst)
 elif cmd == 'lsjson':
     stat = False
     path = None
@@ -1312,8 +1386,11 @@ elif cmd == 'lsjson':
         print(json.dumps({{'Name': path.name, 'Size': path.stat().st_size if path.is_file() else -1, 'IsDir': path.is_dir(), 'ModTime': '2024-01-01T00:00:00Z', 'Hashes': {{}}}}))
     else:
         items = []
-        for child in sorted(path.iterdir(), key=lambda x: x.name):
-            items.append({{'Name': child.name, 'Size': child.stat().st_size if child.is_file() else -1, 'IsDir': child.is_dir(), 'ModTime': '2024-01-01T00:00:00Z', 'Hashes': {{}}}})
+        if path.is_file():
+            items.append({{'Name': path.name, 'Size': path.stat().st_size, 'IsDir': False, 'ModTime': '2024-01-01T00:00:00Z', 'Hashes': {{}}}})
+        else:
+            for child in sorted(path.iterdir(), key=lambda x: x.name):
+                items.append({{'Name': child.name, 'Size': child.stat().st_size if child.is_file() else -1, 'IsDir': child.is_dir(), 'ModTime': '2024-01-01T00:00:00Z', 'Hashes': {{}}}})
         print(json.dumps(items))
 else:
     raise SystemExit(2)
@@ -1370,6 +1447,63 @@ else:
             )
             .await
             .is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rclone_overwrite_failure_restores_existing_destination() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, root, _log) = fake_backend(dir.path());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("src/inject-fail-src.txt"), b"new").unwrap();
+        std::fs::write(root.join("out/old.txt"), b"old").unwrap();
+        let result = backend
+            .rename_entry(
+                &PathBuf::from("/src/inject-fail-src.txt"),
+                &PathBuf::from("/out/old.txt"),
+                true,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(root.join("out/old.txt"))?, b"old");
+        assert_eq!(std::fs::read(root.join("src/inject-fail-src.txt"))?, b"new");
+        let entries: Vec<_> = std::fs::read_dir(root.join("out"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("old.txt")]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rclone_copy_overwrite_replaces_destination_and_removes_backup() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, root, _log) = fake_backend(dir.path());
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("src.txt"), b"new").unwrap();
+        std::fs::write(root.join("out/old.txt"), b"old").unwrap();
+        let ctx = OperationContext::new(CancellationToken::new());
+        backend
+            .copy_entry(
+                &PathBuf::from("/src.txt"),
+                &PathBuf::from("/out/old.txt"),
+                &CopyOptions {
+                    overwrite: true,
+                    recursive: false,
+                },
+                &ctx,
+            )
+            .await?;
+        assert_eq!(std::fs::read(root.join("out/old.txt"))?, b"new");
+        assert_eq!(std::fs::read(root.join("src.txt"))?, b"new");
+        let entries: Vec<_> = std::fs::read_dir(root.join("out"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("old.txt")]);
         Ok(())
     }
 
