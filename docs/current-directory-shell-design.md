@@ -22,7 +22,7 @@
   - Preview の `e`
   - Preview ペインのダブルクリック
 - 既存の `open_editor_target()` の `is_current` シェル分岐を再利用し、Terminal タスクとして起動する
-- 既に同じ `current_dir` の Terminal が開いている場合は既存の `terminals.contains_key` による再アタッチを維持する
+- 既に同じ `current_dir` の Terminal が開いている場合は既存の `terminals.contains_key`（`TerminalKey { backend_instance_id, path }`）による再アタッチを維持する
 
 ### 2.2 ガードの変更
 
@@ -80,7 +80,7 @@
 
 ### 4.5 Terminal のパスキーと再アタッチ
 
-- `terminals` は `target_path` をキーにしている。現在ディレクトリのシェルは `current_dir` をキーにし、同じディレクトリで再度シェルを開くと既存セッションへ再アタッチされる
+- `terminals` は `TerminalKey { backend_instance_id, path }` をキーにしている。現在ディレクトリのシェルは現在の backend instance の `current_dir` をキーにし、同じディレクトリで再度シェルを開くと既存セッションへ再アタッチされる
 - ファイル編集のターゲットはファイルパスなので衝突しないが、ユーザー定義 Action の PTY ターゲット（`__action_...`）や他のタスクと同一ディレクトリを共有した場合の扱いをテストする
 - シェル終了後は既存の `poll_terminal_tasks` が Refresh するため、Terminal で作成したファイルは終了後に一覧へ反映される。デタッチ後はバックグラウンド継続し、再度 `.` の Edit で再アタッチできる
 

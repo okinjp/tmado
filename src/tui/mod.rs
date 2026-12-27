@@ -1222,8 +1222,8 @@ async fn handle_terminal_event(app: &mut App, event: &Event) -> Result<Message> 
             }
             TerminalKeyAction::Forward => {
                 if let Some(input) = key_to_bytes(*key) {
-                    if let Some(path) = app.active_terminal.as_ref() {
-                        if let Some(session) = app.terminals.get_mut(path) {
+                    if let Some(key) = app.active_terminal.as_ref() {
+                        if let Some(session) = app.terminals.get_mut(key) {
                             let _ = session.send_input(&input);
                         }
                     }
@@ -1390,10 +1390,10 @@ fn encode_mouse_event(
 }
 
 fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Result<Message> {
-    let Some(path) = app.active_terminal.clone() else {
+    let Some(key) = app.active_terminal.clone() else {
         return Ok(Message::Consume);
     };
-    let Some(session) = app.terminals.get(&path) else {
+    let Some(session) = app.terminals.get(&key) else {
         return Ok(Message::Consume);
     };
     let (mode, encoding) = {
@@ -1418,7 +1418,7 @@ fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Resu
         })
         .unwrap_or_default();
     if let Some(bytes) = encode_mouse_event(mouse, inner, mode, encoding) {
-        if let Some(session) = app.terminals.get_mut(&path) {
+        if let Some(session) = app.terminals.get_mut(&key) {
             let _ = session.send_input(&bytes);
         }
     }
@@ -1428,7 +1428,7 @@ fn handle_terminal_mouse_event(app: &mut App, mouse: &event::MouseEvent) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::app::{App, Focus};
+    use crate::tui::app::{App, Focus, TerminalKey};
     use crate::tui::tasks::TaskStatus;
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -1436,6 +1436,10 @@ mod tests {
     use ratatui::layout::Rect;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    fn test_terminal_key(app: &App, path: impl Into<std::path::PathBuf>) -> TerminalKey {
+        TerminalKey::new(app.backend_instance_id, path)
+    }
 
     #[tokio::test]
     async fn workspace_tabs_restore_browsing_state_and_close_safely() -> Result<()> {
@@ -1752,8 +1756,9 @@ mod tests {
         let session = TerminalSession::new(&cmd, dir.path(), 5, 20)?;
         let target = dir.path().join("target.txt");
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
-        app.terminals.insert(target.clone(), session);
-        app.active_terminal = Some(target.clone());
+        let target_key = test_terminal_key(&app, target.clone());
+        app.terminals.insert(target_key.clone(), session);
+        app.active_terminal = Some(target_key.clone());
         app.focus = Focus::Terminal;
 
         // Let the child shell put the PTY into raw mode before sending input.
@@ -1772,7 +1777,7 @@ mod tests {
         }
         assert_eq!(std::fs::read(&output)?, vec![27]);
         assert_eq!(app.focus, Focus::Terminal);
-        assert_eq!(app.active_terminal, Some(target));
+        assert_eq!(app.active_terminal, Some(target_key));
         Ok(())
     }
 
@@ -1787,8 +1792,9 @@ mod tests {
         let target = dir.path().join("sleep_target.txt");
         let session = TerminalSession::new("exec sleep 5", dir.path(), 5, 20)?;
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
-        app.terminals.insert(target.clone(), session);
-        app.active_terminal = Some(target.clone());
+        let target_key = test_terminal_key(&app, target.clone());
+        app.terminals.insert(target_key.clone(), session);
+        app.active_terminal = Some(target_key.clone());
         app.focus = Focus::Terminal;
 
         let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
@@ -1797,17 +1803,17 @@ mod tests {
         handle_terminal_event(&mut app, &esc).await?;
         assert_eq!(app.focus, Focus::Explorer);
         assert_eq!(app.active_terminal, None);
-        assert!(app.terminals.contains_key(&target));
+        assert!(app.terminals.contains_key(&target_key));
 
         // Reattach and verify the global Ctrl+] recovery key also detaches.
-        app.active_terminal = Some(target.clone());
+        app.active_terminal = Some(target_key.clone());
         app.focus = Focus::Terminal;
         let ctrl_bracket = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL);
         assert!(is_global_escape(&ctrl_bracket));
         handle_global_escape(&mut app);
         assert_eq!(app.focus, Focus::Explorer);
         assert_eq!(app.active_terminal, None);
-        assert!(app.terminals.contains_key(&target));
+        assert!(app.terminals.contains_key(&target_key));
         Ok(())
     }
 
@@ -1995,7 +2001,9 @@ mod tests {
             app.task_manager.get(id).unwrap().status,
             TaskStatus::Finished
         );
-        assert!(!app.terminals.contains_key(&target));
+        assert!(!app
+            .terminals
+            .contains_key(&test_terminal_key(&app, target.clone())));
 
         // Cancel a long-running terminal task.
         let target2 = dir.path().join("b.txt");
@@ -2419,7 +2427,10 @@ mod tests {
         app.open_task_at(0).await;
         assert_eq!(app.view_mode, ViewMode::Explorer);
         assert_eq!(app.focus, Focus::Terminal);
-        assert_eq!(app.active_terminal, Some(path));
+        assert_eq!(
+            app.active_terminal,
+            Some(test_terminal_key(&app, path.clone()))
+        );
         app.cancel_task_by_id(task_id);
         Ok(())
     }
@@ -3447,7 +3458,7 @@ mod tests {
         assert!(narrow_image.contains('…'));
 
         // Edit title includes the filename and drops image zoom.
-        app.active_terminal = Some(image_path.clone());
+        app.active_terminal = Some(test_terminal_key(&app, image_path.clone()));
         let edit_title = app.preview_title();
         assert!(edit_title.starts_with(" Edit: "));
         assert!(edit_title.contains(image_name));
@@ -4937,14 +4948,15 @@ mod tests {
 
         // `e` on the Search list enters Edit using a shared terminal render path.
         let session = TerminalSession::new("exec sleep 5", dir.path(), 5, 20)?;
-        app.terminals.insert(text_path.clone(), session);
+        let text_key = test_terminal_key(&app, text_path.clone());
+        app.terminals.insert(text_key.clone(), session);
         app.list_state.select(Some(0));
         app.focus = Focus::Explorer;
         search
             .handle_event(&key(KeyCode::Char('e')), &mut app)
             .await?;
         assert_eq!(app.focus, Focus::Terminal);
-        assert_eq!(app.active_terminal, Some(text_path.clone()));
+        assert_eq!(app.active_terminal, Some(text_key));
         assert_eq!(app.view_mode, ViewMode::Search);
         terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
         assert!(app.ui_layout.terminal_inner.is_some());
@@ -6881,7 +6893,9 @@ mod tests {
         )));
         assert!(app.is_image_preview_active());
         app.open_in_editor()?;
-        assert!(app.terminals.contains_key(dir.path()));
+        assert!(app
+            .terminals
+            .contains_key(&test_terminal_key(&app, dir.path())));
         let task = app.task_manager.tasks().last().expect("terminal task");
         assert!(matches!(&task.kind, TaskKind::Terminal { path, .. } if path == dir.path()));
         assert!(
@@ -6893,7 +6907,10 @@ mod tests {
         let count = app.task_manager.tasks().len();
         app.open_in_editor()?;
         assert_eq!(app.task_manager.tasks().len(), count);
-        assert_eq!(app.active_terminal.as_deref(), Some(dir.path()));
+        assert_eq!(
+            app.active_terminal.as_ref().map(|key| key.path.as_path()),
+            Some(dir.path())
+        );
         app.cancel_task_by_id(first_id);
         app.original_image = None;
 
@@ -6901,7 +6918,9 @@ mod tests {
         app.focus = Focus::Preview;
         app.open_in_editor_for_path(dir.path())?;
         let task_id = app.task_manager.tasks().last().unwrap().id;
-        assert!(app.terminals.contains_key(dir.path()));
+        assert!(app
+            .terminals
+            .contains_key(&test_terminal_key(&app, dir.path())));
         assert!(app
             .task_manager
             .tasks()
@@ -7907,14 +7926,16 @@ auto_load = "none"
         app.new_tab().await?;
         app.backend = Arc::new(LocalBackend);
         app.backend_instance_id += 1;
-        assert!(app.open_in_editor().is_err());
         app.switch_tab(0).await?;
         app.close_tab().await?;
         app.enter_tasks_view().await;
         app.open_task_at(0).await;
         assert!(Arc::ptr_eq(&app.backend, &original));
         assert_eq!(app.focus, Focus::Terminal);
-        assert_eq!(app.active_terminal.as_ref(), Some(&file));
+        assert_eq!(
+            app.active_terminal.as_ref(),
+            Some(&test_terminal_key(&app, file.clone()))
+        );
         app.cancel_task_by_id(id);
         Ok(())
     }
@@ -8257,6 +8278,82 @@ auto_load = "none"
         assert!(crate::tui::app::ssh_remote_backend_warning("/tmp", &cli).is_none());
         cli.destination = None;
         assert!(crate::tui::app::ssh_remote_backend_warning("od://", &cli).is_none());
+    }
+
+    #[tokio::test]
+    async fn single_tab_release_reattaches_local_and_remote_terminals_with_same_path() -> Result<()>
+    {
+        use crate::core::local::LocalBackend;
+
+        if app::WORKSPACE_TABS_ENABLED {
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("shared.txt");
+        std::fs::write(&file, "data")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("cache.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".into());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.open_in_editor()?;
+        let local_task = app.task_manager.tasks().last().unwrap().id;
+        let local_key = test_terminal_key(&app, file.clone());
+        assert_eq!(app.active_terminal.as_ref(), Some(&local_key));
+        app.detach_terminal_with_notice();
+        assert!(app.active_terminal.is_none());
+
+        // Simulate a second backend instance (e.g. SSH) editing the same path
+        // string. The path-only guard must not reject it anymore.
+        app.backend = Arc::new(LocalBackend);
+        app.backend_instance_id += 1;
+        app.open_in_editor_for_path(&file)?;
+        let remote_task = app.task_manager.tasks().last().unwrap().id;
+        let remote_key = test_terminal_key(&app, file.clone());
+        assert_ne!(remote_key, local_key);
+        assert!(app.terminals.contains_key(&local_key));
+        assert!(app.terminals.contains_key(&remote_key));
+        assert_eq!(app.active_terminal.as_ref(), Some(&remote_key));
+        app.detach_terminal_with_notice();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        app.event_tx = Some(tx);
+        app.enter_tasks_view().await;
+        app.select_task_row(1);
+        app.open_task_at(1).await;
+        assert_eq!(app.backend_instance_id, 1);
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.active_terminal.as_ref(), Some(&local_key));
+
+        // The async directory refresh triggered by Tasks reattach must not
+        // clear the active terminal.
+        let (request_id, path, mode, result, opened, select_path) =
+            recv_directory_loaded(&mut rx).await?;
+        app.apply_directory_loaded_event(request_id, path, mode, result, opened, select_path)
+            .await;
+        assert_eq!(app.active_terminal.as_ref(), Some(&local_key));
+        assert_eq!(app.focus, Focus::Terminal);
+
+        // Detaching returns to the Tasks snapshot captured before origin restore.
+        app.detach_terminal_with_notice();
+        assert_eq!(app.view_mode, ViewMode::Tasks);
+        assert_eq!(app.selected_task_id, Some(local_task));
+
+        // Reattaching the other backend's task uses its own key and restores it.
+        app.open_task_at(0).await;
+        assert_eq!(app.backend_instance_id, 2);
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.active_terminal.as_ref(), Some(&remote_key));
+        app.detach_terminal_with_notice();
+        app.cancel_task_by_id(local_task);
+        app.cancel_task_by_id(remote_task);
+        Ok(())
     }
 
     #[tokio::test]

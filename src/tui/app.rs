@@ -53,7 +53,7 @@ use crate::tui::preview_service::{
 };
 use crate::tui::tasks::{
     spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskFailure, TaskId, TaskKind,
-    TaskManager, TaskProgress, TaskStatus, TaskUpdate,
+    TaskManager, TaskProgress, TaskRecord, TaskStatus, TaskUpdate,
 };
 use crate::tui::ui::{rect_contains, truncate_end_width, KeySpec, UiLayout};
 
@@ -61,6 +61,40 @@ use crate::tui::ui::{rect_contains, truncate_end_width, KeySpec, UiLayout};
 /// implementation remains compiled so v0.2.0 can enable it without a merge of
 /// unrelated UI rewrites.
 pub const WORKSPACE_TABS_ENABLED: bool = false;
+
+/// Terminal sessions are identified by their originating backend instance as
+/// well as their path so Local/SSH (or other backends) can use the same path
+/// string concurrently without colliding.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TerminalKey {
+    pub backend_instance_id: u64,
+    pub path: PathBuf,
+}
+
+impl TerminalKey {
+    pub fn new(backend_instance_id: u64, path: impl Into<PathBuf>) -> Self {
+        Self {
+            backend_instance_id,
+            path: path.into(),
+        }
+    }
+}
+
+fn task_backend_instance_id(task: &TaskRecord, fallback: u64) -> u64 {
+    task.origin_context
+        .as_ref()
+        .map(|origin| origin.backend_instance_id)
+        .or_else(|| {
+            task.origin_location
+                .as_ref()
+                .map(|location| location.backend_instance_id)
+        })
+        .unwrap_or(fallback)
+}
+
+fn task_terminal_key(task: &TaskRecord, path: &Path, fallback: u64) -> TerminalKey {
+    TerminalKey::new(task_backend_instance_id(task, fallback), path.to_path_buf())
+}
 
 #[derive(Clone, Debug)]
 pub enum ExternalPreviewPaneState {
@@ -285,8 +319,8 @@ pub struct App {
     pub path_error: Option<String>,
     pub recent_paths: Vec<String>,
     pub action_menu_open: bool,
-    pub active_terminal: Option<PathBuf>,
-    pub terminals: HashMap<PathBuf, TerminalSession>,
+    pub active_terminal: Option<TerminalKey>,
+    pub terminals: HashMap<TerminalKey, TerminalSession>,
     pub original_image: Option<Arc<PreviewImage>>,
     pub preview_image: Option<Arc<ratatui_image::protocol::Protocol>>,
     pub image_preview_hidden: bool,
@@ -344,7 +378,7 @@ pub struct App {
     pub preview_service: Option<PreviewService>,
     pub preview_token: Option<CancellationToken>,
     pub preview_prefetch_token: Option<CancellationToken>,
-    pub last_terminal_version: Option<(PathBuf, u64)>,
+    pub last_terminal_version: Option<(TerminalKey, u64)>,
     pub slideshow_active: bool,
     pub slideshow_interval: Duration,
     pub last_slideshow_tick: Instant,
@@ -2182,7 +2216,7 @@ impl App {
 
     fn preview_target_path(&self) -> Option<PathBuf> {
         if let Some(terminal) = &self.active_terminal {
-            Some(terminal.clone())
+            Some(terminal.path.clone())
         } else {
             self.current_preview_path()
         }
@@ -2198,22 +2232,26 @@ impl App {
             .unwrap_or_default();
         if raw.is_empty() || raw.starts_with("__action_") {
             let target_path = &path;
-            if let Some(task) = self
-                .task_manager
-                .tasks()
-                .iter()
-                .rev()
-                .find(|t| match &t.kind {
-                    TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
-                        path == target_path
+            let active_backend = self
+                .active_terminal
+                .as_ref()
+                .map(|key| key.backend_instance_id);
+            if let Some(task) = self.task_manager.tasks().iter().rev().find(|t| {
+                let same_backend = active_backend.is_none_or(|backend| {
+                    task_backend_instance_id(t, self.backend_instance_id) == backend
+                });
+                same_backend
+                    && match &t.kind {
+                        TaskKind::Terminal { path, .. } | TaskKind::Action { path, .. } => {
+                            path == target_path
+                        }
+                        TaskKind::FileOperation {
+                            pty_path: Some(path),
+                            ..
+                        } => path == target_path,
+                        _ => false,
                     }
-                    TaskKind::FileOperation {
-                        pty_path: Some(path),
-                        ..
-                    } => path == target_path,
-                    _ => false,
-                })
-            {
+            }) {
                 if let TaskKind::Action { name, .. } = &task.kind {
                     return name.clone();
                 }
@@ -2737,10 +2775,10 @@ impl App {
         if self.focus != Focus::Terminal {
             return false;
         }
-        let Some(path) = &self.active_terminal else {
+        let Some(key) = &self.active_terminal else {
             return false;
         };
-        let Some(session) = self.terminals.get(path) else {
+        let Some(session) = self.terminals.get(key) else {
             return false;
         };
         let parser = session.parser.lock().unwrap();
@@ -2748,10 +2786,10 @@ impl App {
     }
 
     pub fn active_terminal_changed(&self) -> bool {
-        if let Some(path) = &self.active_terminal {
-            if let Some(session) = self.terminals.get(path) {
+        if let Some(key) = &self.active_terminal {
+            if let Some(session) = self.terminals.get(key) {
                 return self.last_terminal_version.as_ref()
-                    != Some(&(path.clone(), session.version()));
+                    != Some(&(key.clone(), session.version()));
             }
         }
         false
@@ -3363,6 +3401,7 @@ impl App {
         self.ssh_connection = opened.ssh_connection;
         self.ssh_home = opened.ssh_home;
         self.terminal_info.backend = opened.label;
+        self.active_terminal = None;
         self.recent_paths.clear();
         self.cancel_path_suggestions();
         if let Some(service) = &self.preview_service {
@@ -4777,6 +4816,11 @@ impl App {
     }
 
     async fn update_preview_inner(&mut self, skip_external: bool) -> Result<()> {
+        // Directory refreshes can complete while the user has re-attached to a
+        // terminal from Tasks; do not detach or replace that active terminal.
+        if self.active_terminal.is_some() && self.focus == Focus::Terminal {
+            return Ok(());
+        }
         // Cancel existing preview and prefetch work.
         if let Some(token) = self.preview_token.take() {
             token.cancel();
@@ -4824,8 +4868,9 @@ impl App {
             }
         };
 
-        if self.terminals.contains_key(&path) {
-            self.active_terminal = Some(path.clone());
+        let terminal_key = TerminalKey::new(self.backend_instance_id, path.clone());
+        if self.terminals.contains_key(&terminal_key) {
+            self.active_terminal = Some(terminal_key);
             self.preview_content = format!("Terminal active for: {}", path.display());
             return Ok(());
         }
@@ -5576,8 +5621,9 @@ impl App {
             (ViewMode::Explorer, Focus::Explorer) => {
                 let selected = self.table_state.selected().unwrap_or(0);
                 if let Some(entry) = self.entries.get(selected) {
-                    if self.terminals.contains_key(&entry.path) {
-                        self.active_terminal = Some(entry.path.clone());
+                    let key = TerminalKey::new(self.backend_instance_id, entry.path.clone());
+                    if self.terminals.contains_key(&key) {
+                        self.active_terminal = Some(key);
                         Focus::Terminal
                     } else {
                         Focus::Preview
@@ -6155,6 +6201,10 @@ impl App {
         let status = task.status.clone();
         let kind = task.kind.clone();
         let description = task.description.clone();
+        let terminal_key = task
+            .kind
+            .terminal_path()
+            .map(|path| task_terminal_key(task, path, self.backend_instance_id));
         match status {
             TaskStatus::Queued => {
                 self.task_manager.scan_queue.retain(|qid| *qid != id);
@@ -6185,20 +6235,22 @@ impl App {
                         format!("Cancelling task '{}'", description),
                     );
                 }
-                TaskKind::Terminal { path, .. }
-                | TaskKind::Action { path, .. }
+                TaskKind::Terminal { .. }
+                | TaskKind::Action { .. }
                 | TaskKind::FileOperation {
                     privileged: true,
-                    pty_path: Some(path),
+                    pty_path: Some(_),
                     ..
                 } => {
-                    if let Some(mut session) = self.terminals.remove(&path) {
-                        let _ = session.kill();
-                    }
-                    if self.active_terminal.as_ref() == Some(&path) {
-                        self.active_terminal = None;
-                        if self.focus == Focus::Terminal {
-                            self.focus = Focus::Explorer;
+                    if let Some(key) = terminal_key.as_ref() {
+                        if let Some(mut session) = self.terminals.remove(key) {
+                            let _ = session.kill();
+                        }
+                        if self.active_terminal.as_ref() == Some(key) {
+                            self.active_terminal = None;
+                            if self.focus == Focus::Terminal {
+                                self.focus = Focus::Explorer;
+                            }
                         }
                     }
                     self.task_manager.mark_cancelled(id);
@@ -7076,6 +7128,9 @@ impl App {
         }
         let cwd = task.cwd.clone();
         let result = task.result.clone();
+        let terminal_key = kind
+            .terminal_path()
+            .map(|path| task_terminal_key(task, path, self.backend_instance_id));
         let opens_result = matches!(
             (&kind, &status, &result),
             (
@@ -7090,9 +7145,14 @@ impl App {
         );
         let opens_terminal = kind.is_interactive_terminal()
             && matches!(status, TaskStatus::Running | TaskStatus::Cancelling)
-            && kind
-                .terminal_path()
-                .is_some_and(|path| self.terminals.contains_key(path));
+            && terminal_key
+                .as_ref()
+                .is_some_and(|key| self.terminals.contains_key(key));
+        let terminal_origin = if opens_terminal && self.view_mode == ViewMode::Tasks {
+            Some(self.make_view_snapshot())
+        } else {
+            None
+        };
         if opens_result || opens_terminal {
             if let Err(error) = self.activate_task_origin(id).await {
                 self.notify(
@@ -7100,6 +7160,9 @@ impl App {
                     format!("Cannot open task: {error:#}"),
                 );
                 return;
+            }
+            if let Some(snapshot) = terminal_origin {
+                self.terminal_origin = Some(snapshot);
             }
         }
         match kind {
@@ -7125,22 +7188,20 @@ impl App {
                     self.notify(NotificationLevel::Info, "Task is still running or queued");
                 }
             }
-            TaskKind::Terminal { path, .. }
-            | TaskKind::Action { path, .. }
+            TaskKind::Terminal { .. }
+            | TaskKind::Action { .. }
             | TaskKind::FileOperation {
                 privileged: true,
-                pty_path: Some(path),
+                pty_path: Some(_),
                 ..
             } => {
                 if opens_terminal {
-                    if self.view_mode == ViewMode::Tasks {
-                        self.terminal_origin = Some(self.make_view_snapshot());
-                    }
+                    let key = terminal_key.expect("terminal key exists");
                     let target_cwd = cwd.clone();
                     let previous_dir = self.current_dir.clone();
                     self.current_dir = target_cwd.clone();
                     self.view_mode = ViewMode::Explorer;
-                    self.active_terminal = Some(path);
+                    self.active_terminal = Some(key);
                     self.focus = Focus::Terminal;
                     self.menu_position = None;
                     self.preview_last_click = None;
@@ -7173,17 +7234,15 @@ impl App {
     }
 
     pub fn detach_terminal_with_notice(&mut self) {
-        let path = self.active_terminal.clone();
+        let key = self.active_terminal.clone();
         let mut task_id = None;
-        if let Some(path) = &path {
-            if let Some(version) = self.terminals.get(path).map(|session| session.version()) {
-                if let Some(task) = self
-                    .task_manager
-                    .tasks()
-                    .iter()
-                    .rev()
-                    .find(|task| task.kind.terminal_path() == Some(path))
-                {
+        if let Some(key) = &key {
+            if let Some(version) = self.terminals.get(key).map(|session| session.version()) {
+                if let Some(task) = self.task_manager.tasks().iter().rev().find(|task| {
+                    task.kind.terminal_path() == Some(&key.path)
+                        && task_backend_instance_id(task, self.backend_instance_id)
+                            == key.backend_instance_id
+                }) {
                     self.terminal_output_versions.insert(task.id, version);
                     self.interactive_attention.remove(&task.id);
                     task_id = Some(task.id);
@@ -7226,27 +7285,12 @@ impl App {
         cols: u16,
         focus_on_start: bool,
     ) -> Result<TaskId> {
-        anyhow::ensure!(
-            !self.task_manager.tasks().iter().any(|task| {
-                task.status.is_active()
-                    && task.kind.terminal_path() == Some(&target_path)
-                    && task
-                        .origin_context
-                        .as_ref()
-                        .map(|origin| origin.backend_instance_id)
-                        .or_else(|| {
-                            task.origin_location
-                                .as_ref()
-                                .map(|location| location.backend_instance_id)
-                        })
-                        .is_some_and(|id| id != self.backend_instance_id)
-            }),
-            "A terminal with this path is already active on another backend"
-        );
+        let backend_instance_id = self.backend_instance_id;
         let (id, _) = self.task_manager.add_task(kind, description, cwd.clone());
         self.remember_task_origin(id);
         let job = PendingTerminal {
             id,
+            backend_instance_id,
             target_path,
             command,
             local_cwd: if self.ssh_connection.is_some() {
@@ -7275,10 +7319,11 @@ impl App {
     fn launch_terminal_job(&mut self, job: PendingTerminal, focus_on_start: bool) {
         match TerminalSession::new(&job.command, &job.local_cwd, job.rows, job.cols) {
             Ok(session) => {
-                self.terminals.insert(job.target_path.clone(), session);
+                let key = TerminalKey::new(job.backend_instance_id, job.target_path);
+                self.terminals.insert(key.clone(), session);
                 self.task_manager.mark_running(job.id);
                 if focus_on_start {
-                    self.active_terminal = Some(job.target_path);
+                    self.active_terminal = Some(key);
                     self.focus = Focus::Terminal;
                 }
             }
@@ -7391,25 +7436,9 @@ impl App {
             return Ok(());
         }
         let (rows, cols) = self.terminal_dimensions();
-        anyhow::ensure!(
-            !self.task_manager.tasks().iter().any(|task| {
-                task.status.is_active()
-                    && task.kind.terminal_path() == Some(&target_path)
-                    && task
-                        .origin_context
-                        .as_ref()
-                        .map(|context| context.backend_instance_id)
-                        .or_else(|| {
-                            task.origin_location
-                                .as_ref()
-                                .map(|location| location.backend_instance_id)
-                        })
-                        .is_some_and(|id| id != self.backend_instance_id)
-            }),
-            "A terminal with this path is already active on another backend"
-        );
-        if self.terminals.contains_key(&target_path) {
-            self.active_terminal = Some(target_path);
+        let key = TerminalKey::new(self.backend_instance_id, target_path.clone());
+        if self.terminals.contains_key(&key) {
+            self.active_terminal = Some(key);
             self.focus = Focus::Terminal;
             return Ok(());
         }
@@ -9040,30 +9069,34 @@ impl App {
     }
 
     pub async fn poll_terminal_tasks(&mut self) -> bool {
-        let running: Vec<(TaskId, PathBuf)> = self
+        let running: Vec<(TaskId, TerminalKey)> = self
             .task_manager
             .tasks()
             .iter()
             .filter(|t| t.status == TaskStatus::Running)
-            .filter_map(|t| t.kind.terminal_path().map(|p| (t.id, p.clone())))
+            .filter_map(|t| {
+                t.kind
+                    .terminal_path()
+                    .map(|p| (t.id, task_terminal_key(t, p, self.backend_instance_id)))
+            })
             .collect();
 
         // Mark interactive terminal tasks that are detached and have produced
         // output (or started in the background) so the user can attach to prompts.
-        let interactive_snapshot: Vec<(TaskId, PathBuf, u64, bool)> = running
+        let interactive_snapshot: Vec<(TaskId, TerminalKey, u64, bool)> = running
             .iter()
-            .filter_map(|(id, path)| {
-                let session = self.terminals.get(path)?;
+            .filter_map(|(id, key)| {
+                let session = self.terminals.get(key)?;
                 let interactive = self
                     .task_manager
                     .get(*id)
                     .map(|task| task.kind.is_interactive_terminal())
                     .unwrap_or(false);
-                Some((*id, path.clone(), session.version(), interactive))
+                Some((*id, key.clone(), session.version(), interactive))
             })
             .collect();
-        for (id, path, version, interactive) in interactive_snapshot {
-            let is_active = self.active_terminal.as_ref() == Some(&path);
+        for (id, key, version, interactive) in interactive_snapshot {
+            let is_active = self.active_terminal.as_ref() == Some(&key);
             if is_active {
                 self.interactive_attention.remove(&id);
             } else if interactive {
@@ -9085,9 +9118,9 @@ impl App {
             }
         }
 
-        let mut exited: Vec<(TaskId, PathBuf, bool, u32)> = Vec::new();
-        for (id, path) in running {
-            let status = match self.terminals.get_mut(&path) {
+        let mut exited: Vec<(TaskId, TerminalKey, bool, u32)> = Vec::new();
+        for (id, key) in running {
+            let status = match self.terminals.get_mut(&key) {
                 Some(session) => match session.check_exit() {
                     Some((success, code)) => Some((success, code)),
                     None => continue,
@@ -9095,17 +9128,17 @@ impl App {
                 None => Some((false, 1)),
             };
             if let Some((success, code)) = status {
-                exited.push((id, path, success, code));
+                exited.push((id, key, success, code));
             }
         }
 
         // Give the terminal reader thread a brief chance to drain output
         // after child exit before capturing the failure tail.
-        for (_, path, _, _) in &exited {
+        for (_, key, _, _) in &exited {
             for _ in 0..25 {
                 let done = self
                     .terminals
-                    .get(path)
+                    .get(key)
                     .map(|session| session.output_finished())
                     .unwrap_or(true);
                 if done {
@@ -9115,17 +9148,17 @@ impl App {
             }
         }
         let mut changed = false;
-        for (id, path, success, code) in exited {
+        for (id, key, success, code) in exited {
             changed = true;
             self.interactive_attention.remove(&id);
             self.terminal_output_versions.remove(&id);
-            let was_active = self.active_terminal.as_ref() == Some(&path);
+            let was_active = self.active_terminal.as_ref() == Some(&key);
             let tail = self
                 .terminals
-                .get(&path)
+                .get(&key)
                 .map(|session| session.screen_tail(30, 8192))
                 .unwrap_or_default();
-            self.terminals.remove(&path);
+            self.terminals.remove(&key);
             if was_active {
                 self.active_terminal = None;
                 if let Some(snapshot) = self.terminal_origin.take() {

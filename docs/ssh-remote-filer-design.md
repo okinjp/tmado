@@ -32,7 +32,7 @@
 | アクション / BulkAction | `ActionRunner` のコマンドをローカル `sh` で実行 | リモートファイルに対してローカルコマンドが走る。cwd もローカル前提 |
 | 編集対象判定 | `open_in_editor_for_path` / `preview_target_is_regular_editable` が `std::fs::metadata` にフォールバック | リモートパスをローカル metadata で判定してしまう |
 | 重複検出キャッシュ | `Cache::get_hash(path, size, modified)` のキーが `PathBuf` のみ | ローカルとリモート、別ホストの同一 `/path` が衝突する |
-| `terminals` / `TaskKind` | 端末セッションとタスク対象がパスのみ | 同一プロセス内で複数ロケーションを扱う将来拡張時に衝突する。MVP は単一ロケーションで回避できるが、Task 詳細には接続先情報があるとよい |
+| `terminals` / `TaskKind` | 端末セッションとタスク対象がパスのみ（現在は `TerminalKey { backend_instance_id, path }` で識別） | 同一プロセス内で複数ロケーションを扱っても同一パス文字列を衝突させずに保持できる。Task 詳細には接続先情報があるとよい |
 | Guide / Information | `terminal_info.backend` は `Local` / `OneDrive` / `rclone` | SSH 接続先（user@host）を表示できていない |
 
 ## 2. 方式の検討
@@ -414,9 +414,8 @@ SSH モードでは、ファイル操作系のコマンドをローカルで実�
   そのまま利用する。端末の終了やデタッチ後の再アタッチも既存タスク画面から行える。
 - 端末終了時に active だった場合は既存の `poll_terminal_tasks` が `refresh()` を
   呼ぶため、リモート編集後の一覧・Preview も更新される。
-- MVP は単一ロケーションなので `terminals` のパスキー衝突は起きないが、
-  将来的に複数ロケーションを扱う場合は `TerminalKey { scope_id, path }` と
-  `TaskKind` の接続先保持へ拡張する（§14）。
+- `terminals` は `TerminalKey { backend_instance_id, path }` で識別し、
+  異なるバックエンドの同一パス文字列を同時に保持する。
 
 ## 8. ファイル監視 / Refresh
 

@@ -29,12 +29,12 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
     app.ui_layout.terminal_inner = None;
 
     // Priority 1: Active Terminal (for editing/shell)
-    if let Some(path) = app.active_terminal.clone() {
-        if let Some(version) = app.terminals.get(&path).map(|s| s.version()) {
-            app.last_terminal_version = Some((path.clone(), version));
+    if let Some(key) = app.active_terminal.clone() {
+        if let Some(version) = app.terminals.get(&key).map(|s| s.version()) {
+            app.last_terminal_version = Some((key.clone(), version));
         }
         app.ui_layout.terminal_inner = Some(inner_area);
-        if let Some(session) = app.terminals.get_mut(&path) {
+        if let Some(session) = app.terminals.get_mut(&key) {
             f.render_widget(block, area);
             let rows = inner_area.height.max(1);
             let cols = inner_area.width.max(1);

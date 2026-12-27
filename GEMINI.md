@@ -155,6 +155,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 ## 並列タスク
 
 - v0.1.4 は単一ワークスペース固定で、`WORKSPACE_TABS_ENABLED = false` によりタブバー・`Alt+n` / `Alt+w` / `Alt+Left` / `Alt+Right`・タブクリック・`tab://` の補完/解決/Action 宛先を無効化している。`WorkspaceTab` の状態構造やタスクの開始元情報は将来の複数タブ有効化に備えた内部スケルトンとしてのみ保持し、タスク結果を開くと現在の単一ワークスペース内で開始元の backend / 場所へ復元する。将来のタブ設計は `docs/tabs-design.md`。
+- Terminal/Edit は `TerminalKey { backend_instance_id, path }` で識別し、異なるバックエンドの同一パス文字列を同時に保持できる。Tasks からの Terminal 復帰は開始元 backend を復元して `active_terminal` を設定し、復帰前の Tasks スナップショットを `terminal_origin` に保存する。非同期ディレクトリ更新完了時も Terminal フォーカス中の `active_terminal` は保持する。
 - URI 宛て転送は `core::transfer` の bounded range 読み取りと排他作成 session を使用し、転送先は Local / SSH / rclone / OneDrive（SharePoint 含む）。SSH はタスク単位 `SshTransferSession` が read handle と writer 接続を所有し、`abort` は close/remove をそれぞれ最大1秒で試してから接続を kill。rclone は task 単位の持続 `cat` で読み、一時ファイルへの `rcat` + `moveto` で書き、abort は子プロセスを kill して一時ファイル削除を best-effort。OneDrive は upload session の `conflictBehavior=fail` / eTag `If-Match` / `deferCommit` 後に明示コミット（Business・SharePoint は POST、Personal は `@microsoft.graph.sourceUrl` 付き metadata PUT）し、中止時は upload URL を `DELETE`。rclone は原子的 no-clobber 保証なし、OneDrive は session 作成後の同時変更や最終応答喪失の原子性を Graph が保証しない。失敗・キャンセル時の未完了排他ファイルは session の `abort` で削除する（上書き部分ファイルと完了済み項目は残る）。詳細と制限は `docs/backend-transfer-design.md` を参照。
 - `TaskManager` (`src/tui/tasks.rs`) が単調増加の `TaskId`、タスク記録、イベント受信、キューを管理する。
 - タスク状態: `Queued` → `Running` → (`Cancelling` →) `Finished` / `Cancelled` / `Failed(String)`。

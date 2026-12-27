@@ -230,6 +230,7 @@ pub struct TaskRecord {
 
 pub struct PendingTerminal {
     pub id: TaskId,
+    pub backend_instance_id: u64,
     pub target_path: PathBuf,
     pub command: String,
     pub local_cwd: PathBuf,
