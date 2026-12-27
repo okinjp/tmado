@@ -60,7 +60,7 @@
 | rclone | 宛先ディレクトリ内に一時ファイル `.tmado-part-<pid>-<seq>.tmp` を `rclone rcat` で書き、完了時に `rclone moveto` で最終名へ移動する。中止時は子プロセスを kill し一時ファイル削除を best-effort で試みる。rclone には原子的な no-clobber 保証がなく、同時変更時は既存ファイルを置換し得る。cleanup 失敗時は一時ファイルが残ることがある |
 | 元の symlink | 転送走査で symlink を拒否し、リンク先を通常ファイルとしてコピーしない。リンク自体の再作成は行わない |
 | 宛先の symlink | 衝突として表示し、上書きを許可しない。Local 上書きは `O_NOFOLLOW`、SSH は lstat で symlink を除外する（検査後の置換は trusted-directory 制約） |
-| Move の元削除 | 全コピー成功後に size/modified/type を再確認し、コピー済み項目だけを子から非再帰削除する。skip した項目とその祖先は保持する。metadata 再確認以上の version / 条件付き削除は未実装 |
+| Move の元削除 | 全コピー成功後に size/modified/type を再確認し、コピー済み項目だけを子から非再帰削除する。Local はさらに device/inode identity を記録して削除直前に再確認し、変化時は削除せず部分失敗として報告する。skip した項目とその祖先は保持する。Local 以外の version / 条件付き削除は未実装 |
 
 通常パス宛ての `rename_entry` / `copy_entry` / `move_entry` で上書きする場合、既存宛先を先に削除しない。Local は `rename(2)` の置換動作を使い、ディレクトリを置換できない場合はエラーを返して既存内容を保持する。rclone / OneDrive は既存宛先を同一親の一意な `.tmado-backup-...` 名へ退避してから操作し、成功時は退避を削除、失敗時は元の名へ戻す。復元・退避削除に失敗した場合はバックアップ名をエラーまたは警告ログに残す。rclone の退避・復元はリモート種別ごとの rename 保証に従う。
 

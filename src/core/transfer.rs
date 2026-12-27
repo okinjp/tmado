@@ -1,5 +1,6 @@
 use super::{
-    BackendKind, OperationContext, StorageBackend, TransferOverwriteTarget, TransferWriteSession,
+    BackendKind, OperationContext, StorageBackend, TransferOverwriteTarget, TransferSourceIdentity,
+    TransferWriteSession,
 };
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -194,11 +195,27 @@ struct Item {
     directory: bool,
     size: u64,
     modified: Option<chrono::DateTime<chrono::Utc>>,
+    source_identity: Option<TransferSourceIdentity>,
     parent: Option<usize>,
     merge: bool,
     conflict: Option<usize>,
     overwrite: Option<Box<dyn TransferOverwriteTarget>>,
     skipped: bool,
+}
+
+async fn ensure_source_identity(
+    source: &dyn StorageBackend,
+    item: &Item,
+    context: &str,
+) -> Result<()> {
+    let current = source.transfer_source_identity(&item.source).await?;
+    anyhow::ensure!(
+        current == item.source_identity,
+        "{}: source identity changed: {}",
+        context,
+        item.source.display()
+    );
+    Ok(())
 }
 
 /// Copy a batch before deleting any source. Destinations require exclusive
@@ -412,6 +429,7 @@ async fn transfer_impl(
     while let Some((src, dst, parent_index, parent_is_new)) = stack.pop() {
         ctx.check_cancel()?;
         let meta = source.transfer_metadata(&src).await?;
+        let source_identity = source.transfer_source_identity(&src).await?;
         anyhow::ensure!(
             !meta.is_symlink,
             "Symlink is not supported: {}",
@@ -501,6 +519,7 @@ async fn transfer_impl(
             directory: meta.is_dir,
             size: meta.size,
             modified: meta.modified,
+            source_identity,
             parent: parent_index,
             merge,
             conflict,
@@ -658,6 +677,7 @@ async fn transfer_impl(
                 "Source changed before moving: {}",
                 item.source.display()
             );
+            ensure_source_identity(source.as_ref(), item, "Source changed before moving").await?;
         }
         let target = &items[0].destination;
         if source
@@ -696,6 +716,7 @@ async fn transfer_impl(
                 "Source changed: {}",
                 item.source.display()
             );
+            ensure_source_identity(source.as_ref(), item, "Source changed").await?;
             if item.directory {
                 if !item.merge {
                     destination
@@ -753,6 +774,8 @@ async fn transfer_impl(
                         "Source changed while copying: {}",
                         item.source.display()
                     );
+                    ensure_source_identity(source.as_ref(), item, "Source changed while copying")
+                        .await?;
                     Ok::<(), anyhow::Error>(())
                 }
                 .await;
@@ -799,9 +822,15 @@ async fn transfer_impl(
                     && after.is_dir == item.directory
                     && after.size == item.size
                     && after.modified == item.modified,
-                "Source changed before deletion: {}",
+                "Copies completed, but source deletion was skipped because the source changed before deletion: {}",
                 item.source.display()
             );
+            ensure_source_identity(
+                source.as_ref(),
+                item,
+                "Copies completed, but source deletion was skipped because the source changed before deletion",
+            )
+            .await?;
         }
         // Delete only the entries that were copied; a new child appearing
         // during the transfer must not be removed by a recursive delete.
@@ -810,6 +839,30 @@ async fn transfer_impl(
                 continue;
             }
             ctx.check_cancel()?;
+            let verify = async {
+                let after = source.transfer_metadata(&item.source).await?;
+                anyhow::ensure!(
+                    !after.is_symlink
+                        && after.is_dir == item.directory
+                        && after.size == item.size
+                        && after.modified == item.modified,
+                    "source changed before deletion: {}",
+                    item.source.display()
+                );
+                ensure_source_identity(
+                    source.as_ref(),
+                    item,
+                    "source identity changed before deletion",
+                )
+                .await
+            }
+            .await;
+            verify.with_context(|| {
+                format!(
+                    "Copies completed, but source deletion was skipped: {}",
+                    item.source.display()
+                )
+            })?;
             source
                 .delete_entry(&item.source, false, &ctx)
                 .await
@@ -858,6 +911,9 @@ pub(crate) mod tests {
         pub entries: Arc<Mutex<BTreeMap<PathBuf, Entry>>>,
         pub fail_write: Mutex<Option<PathBuf>>,
         inject_on_delete: Mutex<Option<PathBuf>>,
+        fail_delete: Mutex<Option<PathBuf>>,
+        identity_calls: AtomicU64,
+        swap_identity_on_call: AtomicU64,
         pub max_read: AtomicU64,
         kind: Option<BackendKind>,
         scope: String,
@@ -943,6 +999,17 @@ pub(crate) mod tests {
                 hash: None,
             })
         }
+        async fn transfer_source_identity(
+            &self,
+            _path: &PathBuf,
+        ) -> Result<Option<crate::core::TransferSourceIdentity>> {
+            let call = self.identity_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            let swap = self.swap_identity_on_call.load(Ordering::Relaxed);
+            let generation = if swap > 0 && call >= swap { 2 } else { 1 };
+            Ok(Some(crate::core::TransferSourceIdentity(format!(
+                "memory-{generation}"
+            ))))
+        }
         async fn calculate_hash(&self, _: &PathBuf) -> Result<String> {
             anyhow::bail!("unused")
         }
@@ -993,6 +1060,9 @@ pub(crate) mod tests {
             recursive: bool,
             _: &OperationContext,
         ) -> Result<()> {
+            if self.fail_delete.lock().unwrap().as_deref() == Some(path.as_path()) {
+                anyhow::bail!("injected delete failure");
+            }
             let mut entries = self.entries.lock().unwrap();
             if let Some(new_child) = self.inject_on_delete.lock().unwrap().take() {
                 entries.insert(new_child, Entry::File(b"new".to_vec()));
@@ -1640,6 +1710,71 @@ pub(crate) mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn transfer_move_preserves_source_when_identity_changes_before_delete() -> Result<()> {
+        let (src, dst) = setup();
+        src.insert("/src/a", Entry::File(b"data".to_vec()));
+        src.swap_identity_on_call.store(4, Ordering::Relaxed);
+        let error = transfer(
+            src.clone(),
+            dst.clone(),
+            vec!["/src/a".into()],
+            "/dst".into(),
+            true,
+            OperationContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect_err("identity change must keep the source");
+        let message = format!("{:#}", error);
+        assert!(message.contains("Copies completed"), "message: {message}");
+        assert!(
+            message.contains("source identity changed"),
+            "message: {message}"
+        );
+        assert!(src
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&PathBuf::from("/src/a")));
+        assert!(matches!(
+            dst.entries.lock().unwrap().get(&PathBuf::from("/dst/a")),
+            Some(Entry::File(data)) if data == b"data"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_reports_copy_completed_when_source_deletion_fails() -> Result<()> {
+        let (src, dst) = setup();
+        src.insert("/src/a", Entry::File(b"data".to_vec()));
+        *src.fail_delete.lock().unwrap() = Some("/src/a".into());
+        let error = transfer(
+            src.clone(),
+            dst.clone(),
+            vec!["/src/a".into()],
+            "/dst".into(),
+            true,
+            OperationContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect_err("delete failure must be reported");
+        let message = format!("{:#}", error);
+        assert!(
+            message.contains("Copies completed, but source deletion failed"),
+            "message: {message}"
+        );
+        assert!(src
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&PathBuf::from("/src/a")));
+        assert!(matches!(
+            dst.entries.lock().unwrap().get(&PathBuf::from("/dst/a")),
+            Some(Entry::File(data)) if data == b"data"
+        ));
+        Ok(())
     }
 
     #[tokio::test]
