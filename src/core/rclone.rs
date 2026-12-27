@@ -15,6 +15,12 @@ use tokio_util::sync::CancellationToken;
 
 static RCLONE_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existence {
+    Exists,
+    NotFound,
+}
+
 #[derive(Clone)]
 pub struct RcloneBackend {
     remote: String,
@@ -227,9 +233,9 @@ impl RcloneTransferSession {
             let exists = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("Operation cancelled"),
-                result = backend.destination_exists(path) => result,
+                result = backend.destination_exists(path) => result?,
             };
-            if exists {
+            if exists == Existence::Exists {
                 bail!("Destination already exists: {}", path.display());
             }
         }
@@ -598,21 +604,24 @@ impl RcloneBackend {
         }
     }
 
-    async fn destination_exists(&self, path: &std::path::Path) -> bool {
+    async fn destination_exists(&self, path: &std::path::Path) -> Result<Existence> {
         let full = self.full_path(path);
         let mut command = self.base_command(["lsjson", "--stat", &full]);
         command
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let Ok(child) = command.spawn() else {
-            return false;
-        };
+        let child = command.spawn()?;
         let mut guard = ChildGuard::new(child);
-        guard
-            .wait()
-            .await
-            .map(|status| status.success())
-            .unwrap_or(false)
+        let status = guard.wait().await?;
+        match status.code() {
+            Some(0) => Ok(Existence::Exists),
+            Some(2..=4) => Ok(Existence::NotFound),
+            _ => bail!(
+                "rclone destination check failed for {} with status {}",
+                path.display(),
+                status
+            ),
+        }
     }
 }
 
@@ -908,7 +917,7 @@ impl StorageBackend for RcloneBackend {
         if from == to {
             return Ok(());
         }
-        if self.destination_exists(to).await {
+        if self.destination_exists(to).await? == Existence::Exists {
             if !overwrite {
                 anyhow::bail!("Destination already exists: {}", to.display());
             }
@@ -964,7 +973,7 @@ impl StorageBackend for RcloneBackend {
         if meta.is_dir && !options.recursive {
             anyhow::bail!("Directory copy requires recursive mode: {}", src.display());
         }
-        if self.destination_exists(dest).await && !options.overwrite {
+        if self.destination_exists(dest).await? == Existence::Exists && !options.overwrite {
             anyhow::bail!("Destination already exists: {}", dest.display());
         }
         let args = vec![
@@ -988,7 +997,7 @@ impl StorageBackend for RcloneBackend {
         if src == dest {
             return Ok(());
         }
-        if self.destination_exists(dest).await && !options.overwrite {
+        if self.destination_exists(dest).await? == Existence::Exists && !options.overwrite {
             anyhow::bail!("Destination already exists: {}", dest.display());
         }
         let args = vec![
@@ -1298,7 +1307,7 @@ elif cmd == 'lsjson':
         else:
             path = map_path(a); i += 1
     if path is None or not path.exists():
-        raise SystemExit(1)
+        raise SystemExit(3)
     if stat:
         print(json.dumps({{'Name': path.name, 'Size': path.stat().st_size if path.is_file() else -1, 'IsDir': path.is_dir(), 'ModTime': '2024-01-01T00:00:00Z', 'Hashes': {{}}}}))
     else:
@@ -1328,6 +1337,40 @@ else:
             root,
             log,
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rclone_destination_check_distinguishes_not_found_and_errors() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, _root, _log) = fake_backend(dir.path());
+        assert_eq!(
+            backend
+                .destination_exists(std::path::Path::new("/missing"))
+                .await?,
+            Existence::NotFound
+        );
+
+        let script = dir.path().join("failing-rclone");
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failing = RcloneBackend::with_binary("remote".into(), script);
+        let error = failing
+            .destination_exists(std::path::Path::new("/out.txt"))
+            .await
+            .unwrap_err();
+        assert!(format!("{:#}", error).contains("destination check failed"));
+        assert!(failing
+            .rename_entry(
+                &PathBuf::from("/src.txt"),
+                &PathBuf::from("/out.txt"),
+                false,
+            )
+            .await
+            .is_err());
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1506,7 +1549,7 @@ else:
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-rclone-hang-rcat");
         let body = format!(
-            "#!/bin/sh\ncase \"$*\" in\n  *rcat*) echo $$ > '{}'; exec sleep 30 ;;\n  *lsjson*) exit 1 ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n  *rcat*) echo $$ > '{}'; exec sleep 30 ;;\n  *lsjson*) exit 3 ;;\n  *) exit 0 ;;\nesac\n",
             marker.display()
         );
         std::fs::write(&script, body).unwrap();
