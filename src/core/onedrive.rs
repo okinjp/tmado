@@ -1038,6 +1038,41 @@ impl OneDriveBackend {
         }
     }
 
+    fn resolve_next_link(base_url: &str, next: &str) -> Result<String> {
+        let base = reqwest::Url::parse(base_url)
+            .with_context(|| format!("Invalid OneDrive base URL: {base_url}"))?;
+        anyhow::ensure!(
+            matches!(base.scheme(), "https" | "http") && base.host_str().is_some(),
+            "Invalid OneDrive base URL: {base_url}"
+        );
+        let next = next.trim();
+        anyhow::ensure!(!next.is_empty(), "Empty @odata.nextLink");
+        let mut resolution_base = base.clone();
+        if !resolution_base.path().ends_with('/') {
+            let path = format!("{}/", resolution_base.path());
+            resolution_base.set_path(&path);
+        }
+        let resolved = resolution_base
+            .join(next)
+            .with_context(|| format!("Invalid @odata.nextLink: {next}"))?;
+        anyhow::ensure!(
+            resolved.username().is_empty() && resolved.password().is_none(),
+            "Rejected @odata.nextLink with embedded credentials"
+        );
+        anyhow::ensure!(
+            resolved.scheme() == base.scheme(),
+            "Rejected @odata.nextLink scheme: {}",
+            resolved.scheme()
+        );
+        anyhow::ensure!(
+            resolved.host_str() == base.host_str()
+                && resolved.port_or_known_default() == base.port_or_known_default(),
+            "Rejected @odata.nextLink for an untrusted origin: {}",
+            resolved.origin().ascii_serialization()
+        );
+        Ok(resolved.to_string())
+    }
+
     async fn fetch_pages<T: DeserializeOwned>(
         &self,
         token: &str,
@@ -1052,11 +1087,7 @@ impl OneDriveBackend {
             out.extend(page.value);
             match page.next_link {
                 Some(next) if !next.trim().is_empty() => {
-                    url = if next.starts_with("http://") || next.starts_with("https://") {
-                        next
-                    } else {
-                        format!("{}{}", self.base_url, next)
-                    };
+                    url = Self::resolve_next_link(&self.base_url, &next)?;
                 }
                 _ => break,
             }
@@ -3262,6 +3293,59 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, PathBuf::from("/onedrive/a b/first.txt"));
         assert_eq!(entries[1].path, PathBuf::from("/onedrive/a b/second.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_next_link_validation() {
+        let base = "https://graph.microsoft.com/v1.0";
+        assert_eq!(
+            OneDriveBackend::resolve_next_link(
+                base,
+                "https://graph.microsoft.com/v1.0/me/drive/root/children?$skiptoken=a"
+            )
+            .unwrap(),
+            "https://graph.microsoft.com/v1.0/me/drive/root/children?$skiptoken=a"
+        );
+        assert_eq!(
+            OneDriveBackend::resolve_next_link(base, "/v1.0/me/drive?$skiptoken=b").unwrap(),
+            "https://graph.microsoft.com/v1.0/me/drive?$skiptoken=b"
+        );
+        for invalid in [
+            "https://attacker.example/v1.0/me/drive",
+            "http://graph.microsoft.com/v1.0/me/drive",
+            "https://user@graph.microsoft.com/v1.0/me/drive",
+            "https://user:pass@graph.microsoft.com/v1.0/me/drive",
+            "//attacker.example/v1.0/me/drive",
+        ] {
+            assert!(
+                OneDriveBackend::resolve_next_link(base, invalid).is_err(),
+                "nextLink should be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_directory_rejects_untrusted_next_link() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root:/folder:/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [],
+                "@odata.nextLink": "https://attacker.example/steal"
+            })))
+            .mount(&server)
+            .await;
+        let error = backend
+            .list_directory(&PathBuf::from("/onedrive/folder"))
+            .await
+            .expect_err("untrusted nextLink must fail");
+        assert!(
+            format!("{:#}", error).contains("Rejected @odata.nextLink"),
+            "unexpected error: {:#}",
+            error
+        );
         Ok(())
     }
 
