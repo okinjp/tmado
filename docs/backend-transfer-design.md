@@ -53,6 +53,7 @@
 | 対象 | 保証・限界 |
 |---|---|
 | Local のファイル作成 | 親ディレクトリを fd 基準で辿り、最終要素を `openat(..., O_CREAT|O_EXCL|O_NOFOLLOW)` で作成する。親シンボリックリンクは辿るが、上書き時は一覧時の親 dev/ino と開いたファイルの snapshot（dev/ino/size/ctime/mode/nlink）を再検証し、`O_NOFOLLOW` で開いて truncate する。親の置換と open の間の完全な原子性は OS 制約に従う |
+| 通常パスの上書き操作 | `rename_entry` / `copy_entry` / `move_entry` は既存宛先を先に削除せず、退避または原子的置換を使って失敗時に旧宛先を残す |
 | SSH/SFTP v3 のファイル作成 | `OPEN` の `CREAT|EXCL` で最終要素の重複を拒否する。排他作成の中止時は close と remove をそれぞれ最大1秒で試し、その後接続を kill する。上書きは lstat で通常ファイルを確認して `WRITE|TRUNC` で開く trusted-directory 制約付きで、中止時は部分内容を残す。親・最終要素の置換と open の間の原子的保護はない |
 | ディレクトリ | 新規階層は各階層の原子的な mkdir を要求する。URI 宛てで既存通常ディレクトリと衝突する場合はマージし、配下の衝突を項目別に解決する |
 | OneDrive / SharePoint | 新規ファイルは upload session の `conflictBehavior=fail`。上書きは既存アイテムの eTag を使った `If-Match` で session を作成し、eTag が取得できない場合は上書きを許可しない。転送は 4×320 KiB の upload chunk を送信し、`deferCommit` 後に全チャンクと転送元の最終確認が成功してから明示コミットする。中止時は upload URL を `DELETE` する（best-effort）。空ファイルは完了時に `conflictBehavior=fail` で作成し、既存空ファイル上書きは `If-Match` 付き PUT を使う。session 作成後の同時変更や最終コミット応答喪失に対する完全な原子性・no-clobber は Graph が保証しない |
@@ -60,6 +61,8 @@
 | 元の symlink | 転送走査で symlink を拒否し、リンク先を通常ファイルとしてコピーしない。リンク自体の再作成は行わない |
 | 宛先の symlink | 衝突として表示し、上書きを許可しない。Local 上書きは `O_NOFOLLOW`、SSH は lstat で symlink を除外する（検査後の置換は trusted-directory 制約） |
 | Move の元削除 | 全コピー成功後に size/modified/type を再確認し、コピー済み項目だけを子から非再帰削除する。skip した項目とその祖先は保持する。metadata 再確認以上の version / 条件付き削除は未実装 |
+
+通常パス宛ての `rename_entry` / `copy_entry` / `move_entry` で上書きする場合、既存宛先を先に削除しない。Local は `rename(2)` の置換動作を使い、ディレクトリを置換できない場合はエラーを返して既存内容を保持する。rclone / OneDrive は既存宛先を同一親の一意な `.tmado-backup-...` 名へ退避してから操作し、成功時は退避を削除、失敗時は元の名へ戻す。復元・退避削除に失敗した場合はバックアップ名をエラーまたは警告ログに残す。rclone の退避・復元はリモート種別ごとの rename 保証に従う。
 
 通常パス宛ての旧来の操作（特に elevated の `cp` / `mv` 等）は固定 POSIX コマンドを PTY で実行する経路を維持しており、上記 coordinator の symlink / 上書き保証を適用しない。URI 宛ての安全な上書き・排他作成は coordinator の保証対象とする。
 
