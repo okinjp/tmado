@@ -1,0 +1,140 @@
+name: Monthly dependency PR
+
+on:
+  schedule:
+    # Monthly review day (UTC). Adjust if the review day changes.
+    - cron: "0 1 10 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monthly-dependency-pr
+  cancel-in-progress: false
+
+jobs:
+  create-integration-pr:
+    name: Create monthly dependency PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate sync token
+        env:
+          GH_TOKEN: ${{ secrets.MONTHLY_DEPS_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::MONTHLY_DEPS_TOKEN is required (fine-grained PAT with Contents and Pull requests write access)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.MONTHLY_DEPS_TOKEN }}
+          persist-credentials: false
+
+      - name: Create integration branch and PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MONTHLY_DEPS_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          month="$(date -u +%Y-%m)"
+          branch="chore/monthly-deps-${month}"
+          base_sha="$(git rev-parse HEAD)"
+          git checkout -B "${branch}"
+
+          merged=""
+          skipped=""
+          manual=""
+
+          # Merge open Dependabot PRs in the same repository. Do not run code
+          # from these branches in this job; CI will validate the resulting PR.
+          gh pr list --state open --limit 100 \
+            --json number,title,author,isCrossRepository,headRefName,url \
+            --jq '.[] | select((.author.login // "") | ascii_downcase | contains("dependabot")) | select(.isCrossRepository == false) | [.number, .headRefName, .title, .url] | @tsv' \
+            > /tmp/dependabot-prs.tsv || true
+
+          while IFS=$'\t' read -r number head title url; do
+            [[ -n "${number:-}" ]] || continue
+            if git fetch --no-tags origin "pull/${number}/head:refs/remotes/origin/pr-${number}" \
+              && git merge --no-ff --no-edit -m "Merge Dependabot PR #${number}" "refs/remotes/origin/pr-${number}"; then
+              merged+="- #${number}: ${title} (${url})"$'\n'
+            else
+              git merge --abort 2>/dev/null || true
+              skipped+="- #${number}: ${title} — merge conflict or fetch failure (${url})"$'\n'
+            fi
+          done < /tmp/dependabot-prs.tsv
+
+          # Dependabot does not reliably update branch-based Action refs such
+          # as dtolnay/rust-toolchain@stable after it is SHA-pinned.
+          toolchain_sha="$(gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha 2>/dev/null || true)"
+          if [[ "${toolchain_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            changed="$(TOOLCHAIN_SHA="${toolchain_sha}" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          sha = os.environ["TOOLCHAIN_SHA"]
+          changed = []
+          for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              text = path.read_text()
+              updated = re.sub(
+                  r"(dtolnay/rust-toolchain@)[0-9a-f]{40}",
+                  lambda match: match.group(1) + sha,
+                  text,
+              )
+              if updated != text:
+                  path.write_text(updated)
+                  changed.append(str(path))
+          print("\n".join(changed))
+          PY
+            )"
+            if [[ -n "${changed}" ]]; then
+              manual+="- Updated dtolnay/rust-toolchain stable commit to ${toolchain_sha} (${changed//$'\n'/, })"$'\n'
+            fi
+          fi
+
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            git add -A
+            git commit -m "chore: monthly dependency updates ${month}"
+          fi
+
+          if [[ "$(git rev-parse HEAD)" == "${base_sha}" ]] && git diff --quiet; then
+            echo "No dependency updates to integrate."
+            exit 0
+          fi
+
+          cat > /tmp/monthly-deps-pr-body.md <<EOF
+          Monthly dependency update integration (${month}).
+
+          ## Included Dependabot PRs
+          ${merged:-_None_}
+
+          ## Skipped Dependabot PRs
+          ${skipped:-_None_}
+
+          ## Manual updates
+          ${manual:-_None_}
+
+          ## Manual follow-up
+          - [ ] Review major dependency updates separately.
+          - [ ] Review external tools (OpenSSH, rclone) outside this repository.
+          EOF
+
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin "HEAD:refs/heads/${branch}"
+
+          existing_pr="$(gh pr view "${branch}" --json number --jq .number 2>/dev/null || true)"
+          title="chore: monthly dependency updates ${month}"
+          if [[ -n "${existing_pr}" ]]; then
+            gh pr edit "${existing_pr}" --title "${title}" --body-file /tmp/monthly-deps-pr-body.md
+            echo "Updated PR #${existing_pr}"
+          else
+            gh pr create --base master --head "${branch}" --title "${title}" --body-file /tmp/monthly-deps-pr-body.md
+          fi

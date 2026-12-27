@@ -195,6 +195,8 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - 仕様変更は設計ドキュメント、実装、テスト、設定サンプル、README/AGENTS を同じ変更単位で揃える。
 - `v*` タグを push すると `.github/workflows/release.yml` が先に `cargo test --release --locked`（`CARGO_BUILD_JOBS=1`）を実行し、成功後に Linux amd64 / arm64 のリリースアーカイブと `SHA256SUMS` を生成して GitHub Release に添付します。同じタグでは build 成功後に `cargo publish --locked` で crates.io へも自動 publish します（リポジトリ secret `CARGO_REGISTRY_TOKEN` が必要、公開済みバージョンはスキップ）。タグ名 `vX.Y.Z` と `Cargo.toml` の version が一致している必要があります。
 - 既存機能・設定・Action の後方互換を維持する。互換性を壊す変更が必要な場合は、理由と移行方針をドキュメント化する。
+- `.github/workflows/` の Action はフル SHA に固定し、更新は Dependabot（`.github/dependabot.yml`）または月次統合 workflow で行う。Action を追加する場合はリポジトリ設定の allowed actions にも追加する。
+- `.github/workflows/monthly-dependencies.yml` は月次レビュー日に未マージの Dependabot PR と `dtolnay/rust-toolchain@stable` の SHA 更新を1つの PR にまとめる（手動実行は `workflow_dispatch`）。実行には Contents と Pull requests の write 権限を持つ fine-grained PAT を `MONTHLY_DEPS_TOKEN` secret に設定する必要がある。マージコンフリクトや major 更新は自動解決せず、PR 本文に残す。
 - コミット前に `cargo test` と `cargo build` を実行し、可能なら `cargo build --release` も確認する。
 - ユーザー向けドキュメントと開発者向けドキュメントの責務を混在させない（ユーザー向けは `README.md`、開発者向けは本ファイルと `GEMINI.md`、設計詳細は `docs/`）。
 
