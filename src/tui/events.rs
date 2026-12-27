@@ -27,6 +27,9 @@ pub enum BackendEvent {
         reply: tokio::sync::oneshot::Sender<Vec<crate::core::transfer::ConflictDecision>>,
     },
     FileChanged(PathBuf),
+    WatcherError {
+        message: String,
+    },
     SshWatcherStopped {
         generation: u64,
     },

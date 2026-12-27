@@ -294,7 +294,12 @@ async fn run_app(
     let mut event_handler = EventHandler::new(Duration::from_millis(500));
     let mut app_signals = AppSignals::new()?;
     let mut last_watched_dir = if app.backend.supports_local_watch() {
-        let _ = event_handler.watch(&app.current_dir);
+        if let Err(error) = event_handler.watch(&app.current_dir) {
+            app.notify(
+                crate::tui::notifications::NotificationLevel::Warning,
+                format!("Directory watcher unavailable: {}", error),
+            );
+        }
         Some(app.current_dir.clone())
     } else {
         None
@@ -783,6 +788,12 @@ async fn run_app(
                                 }
                             }
                         }
+                        BackendEvent::WatcherError { message } => {
+                            app.notify(
+                                crate::tui::notifications::NotificationLevel::Warning,
+                                format!("Directory watcher error: {}", message),
+                            );
+                        }
                         BackendEvent::PreviewLoaded { request_id, path, data } => {
                             app.apply_preview_event(request_id, path, data);
                         }
@@ -902,14 +913,29 @@ async fn run_app(
         if app.backend.supports_local_watch() {
             if last_watched_dir.as_ref() != Some(&app.current_dir) {
                 if let Some(old) = last_watched_dir.take() {
-                    let _ = event_handler.unwatch(&old);
+                    if let Err(error) = event_handler.unwatch(&old) {
+                        app.notify(
+                            crate::tui::notifications::NotificationLevel::Warning,
+                            format!("Failed to stop watching {}: {}", old.display(), error),
+                        );
+                    }
                 }
-                let _ = event_handler.watch(&app.current_dir);
+                if let Err(error) = event_handler.watch(&app.current_dir) {
+                    app.notify(
+                        crate::tui::notifications::NotificationLevel::Warning,
+                        format!("Directory watcher unavailable: {}", error),
+                    );
+                }
                 last_watched_dir = Some(app.current_dir.clone());
                 should_redraw = true;
             }
         } else if let Some(old) = last_watched_dir.take() {
-            let _ = event_handler.unwatch(&old);
+            if let Err(error) = event_handler.unwatch(&old) {
+                app.notify(
+                    crate::tui::notifications::NotificationLevel::Warning,
+                    format!("Failed to stop watching {}: {}", old.display(), error),
+                );
+            }
             should_redraw = true;
         }
 
@@ -2546,7 +2572,9 @@ mod tests {
             } => {
                 app.apply_highlighted(request_id, path, lines);
             }
-            BackendEvent::FileChanged(_) | BackendEvent::SshWatcherStopped { .. } => {}
+            BackendEvent::FileChanged(_)
+            | BackendEvent::WatcherError { .. }
+            | BackendEvent::SshWatcherStopped { .. } => {}
             BackendEvent::FileInfoLoaded { .. } => {}
             BackendEvent::DirectoryLoaded {
                 request_id,
