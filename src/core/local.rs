@@ -375,6 +375,27 @@ impl StorageBackend for LocalBackend {
         self.get_metadata(path).await
     }
 
+    async fn transfer_source_identity(
+        &self,
+        path: &PathBuf,
+    ) -> Result<Option<super::TransferSourceIdentity>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::symlink_metadata(path).await?;
+            Ok(Some(super::TransferSourceIdentity(format!(
+                "{}:{}",
+                metadata.dev(),
+                metadata.ino()
+            ))))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(None)
+        }
+    }
+
     async fn read_transfer_range(
         &self,
         path: &PathBuf,
@@ -1500,6 +1521,34 @@ mod tests {
                 )
                 .await?;
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transfer_source_identity_changes_when_file_is_replaced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backend = LocalBackend;
+        let path = dir.path().join("source.txt");
+        std::fs::write(&path, b"old!")?;
+        let first = backend
+            .transfer_source_identity(&path)
+            .await?
+            .expect("local identity");
+        let same = backend
+            .transfer_source_identity(&path)
+            .await?
+            .expect("local identity");
+        assert_eq!(first, same);
+
+        let replacement = dir.path().join("replacement.txt");
+        std::fs::write(&replacement, b"new!")?;
+        std::fs::rename(&replacement, &path)?;
+        let after = backend
+            .transfer_source_identity(&path)
+            .await?
+            .expect("local identity");
+        assert_ne!(first, after);
         Ok(())
     }
 

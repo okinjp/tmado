@@ -28,6 +28,11 @@ pub use duplicate::DuplicateDetector;
 pub use file_info::{FileInfo, FileKind};
 pub use search::SearchEngine;
 
+/// Optional backend-specific identity used to detect source replacement before
+/// deleting a moved source. Backends without a stable identity return `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferSourceIdentity(pub String);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewPolicy {
     #[default]
@@ -451,6 +456,14 @@ pub trait StorageBackend: Send + Sync {
     }
     async fn transfer_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
         self.get_metadata(path).await
+    }
+    /// Optional identity snapshot used to ensure a moved source was not
+    /// replaced between copying and deletion.
+    async fn transfer_source_identity(
+        &self,
+        _path: &PathBuf,
+    ) -> Result<Option<TransferSourceIdentity>> {
+        Ok(None)
     }
     async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()>;
     /// Begin an exclusive, bounded-memory transfer write.
