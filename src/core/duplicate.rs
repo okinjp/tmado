@@ -75,24 +75,29 @@ impl DuplicateDetector {
                 });
             }
 
-            for path in paths {
+            'paths: for path in paths {
                 if cancel_token.is_cancelled() {
                     return Ok(HashMap::new());
                 }
                 let scope = backend.scope_id_for_path(path);
-                let meta = match backend.get_metadata(path).await {
-                    Ok(meta) => meta,
-                    Err(error) => {
-                        log::warn!("Duplicate scan skipped metadata for {:?}: {}", path, error);
-                        continue;
+                for attempt in 0..2 {
+                    let meta = match backend.get_metadata(path).await {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            log::warn!("Duplicate scan skipped metadata for {:?}: {}", path, error);
+                            continue 'paths;
+                        }
+                    };
+                    if let Some(cached_hash) =
+                        self.cache
+                            .get_hash_scoped(&scope, path, meta.size, meta.modified)
+                    {
+                        duplicates
+                            .entry(cached_hash)
+                            .or_default()
+                            .push(path.clone());
+                        continue 'paths;
                     }
-                };
-                let hash = if let Some(cached_hash) =
-                    self.cache
-                        .get_hash_scoped(&scope, path, meta.size, meta.modified)
-                {
-                    cached_hash
-                } else {
                     let new_hash = match backend
                         .hash_file_cancellable(path, cancel_token.clone())
                         .await
@@ -103,19 +108,40 @@ impl DuplicateDetector {
                                 return Ok(HashMap::new());
                             }
                             log::warn!("Duplicate scan skipped {:?}: {}", path, error);
+                            continue 'paths;
+                        }
+                    };
+                    let after = match backend.get_metadata(path).await {
+                        Ok(after) => after,
+                        Err(error) => {
+                            if attempt == 1 {
+                                log::warn!(
+                                    "Duplicate scan skipped metadata after hashing {:?}: {}",
+                                    path,
+                                    error
+                                );
+                            }
                             continue;
                         }
                     };
-                    self.cache.update_hash_scoped(
-                        &scope,
-                        path,
-                        meta.size,
-                        meta.modified,
-                        &new_hash,
-                    );
-                    new_hash
-                };
-                duplicates.entry(hash).or_default().push(path.clone());
+                    if meta.size == after.size && meta.modified == after.modified {
+                        self.cache.update_hash_scoped(
+                            &scope,
+                            path,
+                            meta.size,
+                            meta.modified,
+                            &new_hash,
+                        );
+                        duplicates.entry(new_hash).or_default().push(path.clone());
+                        continue 'paths;
+                    }
+                    if attempt == 1 {
+                        log::warn!(
+                            "Duplicate scan skipped {:?}: file changed while hashing",
+                            path
+                        );
+                    }
+                }
             }
         }
 
@@ -128,6 +154,8 @@ impl DuplicateDetector {
 mod tests {
     use super::*;
     use crate::core::local::LocalBackend;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::tempdir;
     use tokio::fs;
 
@@ -229,6 +257,83 @@ mod tests {
             .find_duplicates(&backend, &dir.path().to_path_buf(), None, cancel)
             .await?;
         assert!(duplicates.is_empty());
+        Ok(())
+    }
+
+    struct MutatingBackend {
+        target: PathBuf,
+        changed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageBackend for MutatingBackend {
+        async fn list_directory(&self, path: &PathBuf) -> Result<Vec<crate::core::FileMetadata>> {
+            LocalBackend.list_directory(path).await
+        }
+
+        async fn get_metadata(&self, path: &PathBuf) -> Result<crate::core::FileMetadata> {
+            LocalBackend.get_metadata(path).await
+        }
+
+        async fn calculate_hash(&self, path: &PathBuf) -> Result<String> {
+            LocalBackend.calculate_hash(path).await
+        }
+
+        async fn hash_file_cancellable(
+            &self,
+            path: &PathBuf,
+            cancel: CancellationToken,
+        ) -> Result<String> {
+            let hash = LocalBackend.hash_file_cancellable(path, cancel).await?;
+            if path == &self.target && !self.changed.swap(true, Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                fs::write(path, b"zzzz").await?;
+            }
+            Ok(hash)
+        }
+
+        async fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>> {
+            LocalBackend.read_file(path).await
+        }
+
+        async fn read_range(&self, path: &PathBuf, offset: u64, length: u64) -> Result<Vec<u8>> {
+            LocalBackend.read_range(path, offset, length).await
+        }
+
+        async fn write_file(&self, path: &PathBuf, data: &[u8]) -> Result<()> {
+            LocalBackend.write_file(path, data).await
+        }
+
+        async fn delete_file(&self, path: &PathBuf) -> Result<()> {
+            LocalBackend.delete_file(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_detector_discards_hash_when_file_changes() -> Result<()> {
+        let dir = tempdir()?;
+        let file1 = dir.path().join("a.txt");
+        let file2 = dir.path().join("b.txt");
+        fs::write(&file1, b"aaaa").await?;
+        fs::write(&file2, b"aaaa").await?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
+        let detector = DuplicateDetector::new(cache);
+        let backend = MutatingBackend {
+            target: file1,
+            changed: AtomicBool::new(false),
+        };
+        let duplicates = detector
+            .find_duplicates(
+                &backend,
+                &dir.path().to_path_buf(),
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(
+            duplicates.is_empty(),
+            "changed file must not be reported from the old hash: {duplicates:?}"
+        );
         Ok(())
     }
 }

@@ -221,6 +221,9 @@ impl Cache {
         size: u64,
         modified: Option<DateTime<Utc>>,
     ) -> Option<String> {
+        if modified.is_none() {
+            return None;
+        }
         let modified_str = modified.map(|m| m.to_rfc3339());
         let key = Self::cache_key(scope, path);
         let now = Utc::now().timestamp();
@@ -355,12 +358,12 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_handles_missing_modified_timestamp() -> Result<()> {
+    fn test_cache_does_not_reuse_hash_without_modified_timestamp() -> Result<()> {
         let dir = tempdir()?;
         let cache = Cache::new(&dir.path().join("cache.db"))?;
         let path = dir.path().join("a.txt");
         cache.update_hash(&path, 10, None, "abc");
-        assert_eq!(cache.get_hash(&path, 10, None).as_deref(), Some("abc"));
+        assert!(cache.get_hash(&path, 10, None).is_none());
         assert!(cache.get_hash(&path, 10, Some(Utc::now())).is_none());
         Ok(())
     }
