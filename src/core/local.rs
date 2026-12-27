@@ -578,15 +578,9 @@ impl StorageBackend for LocalBackend {
         if !overwrite && fs::symlink_metadata(to).await.is_ok() {
             bail!("Destination already exists: {}", to.display());
         }
-        if overwrite {
-            if let Ok(meta) = fs::symlink_metadata(to).await {
-                if meta.is_dir() {
-                    fs::remove_dir_all(to).await?;
-                } else {
-                    fs::remove_file(to).await?;
-                }
-            }
-        }
+        // rename(2) replaces a regular file or empty directory atomically on
+        // Unix. A non-empty directory target fails without removing the old
+        // destination; callers can surface that error instead of losing data.
         fs::rename(from, to).await?;
         Ok(())
     }
@@ -1506,6 +1500,25 @@ mod tests {
                 )
                 .await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_entry_overwrite_failure_preserves_existing_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backend = LocalBackend;
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination");
+        std::fs::write(&source, b"new")?;
+        std::fs::create_dir(&destination)?;
+        std::fs::write(destination.join("keep.txt"), b"old")?;
+
+        assert!(backend
+            .rename_entry(&source, &destination, true)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&source)?, b"new");
+        assert_eq!(std::fs::read(destination.join("keep.txt"))?, b"old");
         Ok(())
     }
 }
