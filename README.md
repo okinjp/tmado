@@ -13,23 +13,11 @@ tmado は Rust で実装されたターミナル向けファイルマネージ�
 - **重複ファイル検出**: ファイルサイズによるグルーピングと BLAKE3 ハッシュによる検索。SQLite キャッシュで再検索を高速化します。
 - **キーワード検索**: 現在のディレクトリ以下のファイル内容を検索します。
 - **並列タスク**: 検索・重複検出・ファイル操作・アクション・ターミナルをバックグラウンドで管理し、進捗表示・キャンセル・履歴に対応します。
-- **ワークスペース / バックエンド間転送**: Local / SSH / OneDrive / rclone 間で URI 宛ての Copy / Move と衝突解決を利用できます（v0.1.4 では単一ワークスペース固定）。
+- **バックエンド間転送**: Local / SSH / OneDrive / rclone 間で URI 宛ての Copy / Move と衝突解決を利用できます。
 - **ファイル情報表示**: サイズ、パーミッション、owner/group、時刻、symlink target などを表示します。
 - **設定可能なアクション**: バックエンド API を使う操作（Copy / Move / Delete / Chmod / Chown など）と、任意のシェルコマンドを実行する Shell Action を追加できます。
 - **マウス操作**: クリック選択、フォーカス切替、ダブルクリックで開く、右クリックメニュー、ホイールスクロールに対応します。
 - **OneDrive 認証**: CLI からデバイスフロー認証を実行できます。
-
-## ワークスペースとバックエンド間転送
-
-- v0.1.4 ではワークスペースは単一固定です。タブバー、`Alt+n` / `Alt+w` / `Alt+Left` / `Alt+Right`、タブクリック、`tab://` の補完・解決は無効です。複数タブは v0.2.0 で有効化予定です。
-- Files で項目を選択またはマークし、既存の Copy / Move Action の宛先欄に `ssh://` / `od://` / `rc://` URI を指定すると共通コーディネーターの安全な転送経路になります。既存ディレクトリか、単一項目の場合は存在しない新しい名前を宛先に指定でき、sudo は拒否されます。URI 宛てでは Action の `overwrite = true` による自動上書きは行いません。通常パス宛ての Copy / Move は従来どおりバックエンドのネイティブ操作（上書き・sudo を含む）を使います。
-- 転送先は Local / SSH / rclone / OneDrive（SharePoint のライブラリを含む）に対応します。rclone は宛先ディレクトリ内に一時ファイル `.tmado-part-<pid>-<seq>.tmp` を `rclone rcat` で書き、完了時に `rclone moveto` で最終名へ移動します。中止時は子プロセスを終了し一時ファイルの削除を best-effort で試みます。rclone には原子的な no-clobber 保証がなく、競合時に既存ファイルを置換する可能性があるため、同時変更のない宛先で使用してください。
-- OneDrive / SharePoint への新規ファイルは upload session の `conflictBehavior=fail`、上書きは既存アイテムの eTag を使った `If-Match` で開始します。転送は `deferCommit` で保留し、全チャンクと転送元の最終確認が成功した後に明示的にコミットします（Business / SharePoint は upload URL への零長 POST、OneDrive Personal は `@microsoft.graph.sourceUrl` 付き metadata PUT）。中止時は upload session を `DELETE` で破棄します（best-effort）。空ファイルは完了時に `conflictBehavior=fail` で作成し、既存空ファイルの上書きは `If-Match` 付き PUT を使います。Graph の仕様上、session 作成後の同時変更や最終コミット応答の喪失に対する完全な原子性・no-clobber は保証されません。
-- 宛先欄と Go to Path のリモート補完は `ssh://` / `od://` / `rc://` に対応し、最大3秒でタイムアウトします。補完時の SSH 認証は非対話です。OneDrive の access token は期限切れ/5分前以内なら補完時にも refresh token で更新し、失敗時は抑止して再試行を抑えます（詳細は OneDrive の節）。
-- 衝突する既存項目は転送衝突画面で項目ごと（またはマーク / 一括）に 上書き / 別名保存 / スキップ を選びます。上書きは安全に識別・検証できる通常ファイル同士に限り、既存 symlink や型の異なる置換は上書きできません。別名は宛先バックエンドのファイル名規則で検証され、存在や別項目との衝突が判明した場合は選択を保持したまま再入力へ戻ります。移動でスキップした項目は元に残り、Tasks の完了表示と Task Details に skipped として表示されます。
-- 衝突待ちのタスクは Tasks に `[CONFLICT]` と表示され、Tasks の Enter / ダブルクリック、ステータスバーの通知・競合表示クリックから衝突画面を開き直せます。Ctrl+C で待機中のタスクをキャンセルでき、モーダルを閉じて開き直しても決定中の選択は保持されます。
-- 転送元のシンボリックリンクは拒否し、Local / SSH の宛先 symlink も上書き・削除しません。OneDrive / rclone の宛先上書き・中止時は上記の制限に従います。失敗・キャンセル時は、排他作成中の不完全なファイルを削除できた場合は削除し、それ以前に完了した項目やディレクトリは残ります。上書き中の不完全ファイルは残ります。移動元は全コピー完了後に削除しますが、削除中の失敗やキャンセルでは一部が残ることがあります。転送中の同時変更は避けてください（特に SSH の SFTP v3 は親ディレクトリや最終要素の置換を原子的に防げません）。
-- Tasks から検索結果や Terminal を開くと、元のバックエンドと場所を現在のワークスペースに復元します。Terminal/Edit は backend instance とパスの組で管理するため、異なるバックエンドで同じパス文字列を同時に開けます。
 
 ## スクリーンショット
 
@@ -155,7 +143,7 @@ tmado --yes /path/to/dir
 
 #### SSH リモートファイラー
 
-OpenSSH の鍵、ssh-agent、`~/.ssh/config` を利用します。リモートサーバー側に tmado は不要ですが、SFTP サブシステムとシェルが必要です。ホスト鍵の確認やパスワード・keyboard-interactive 認証などの対話が必要な場合は、接続時に入力できます。パスワードは保存しません。
+OpenSSH の鍵、ssh-agent、`~/.ssh/config` を利用します。リモートサーバー側に tmado は不要ですが、SFTP サブシステムとシェルが必要です。パスワードは保存しません。
 
 ```bash
 # URI 形式（--path または -p で指定）
@@ -174,67 +162,53 @@ tmado --ssh server --ssh-arg -4
 tmado --ssh server --ssh-jump bastion --ssh-identity ~/.ssh/id_ed25519
 ```
 
-- `--ssh-option KEY=VALUE`（複数可）: `ssh -o KEY=VALUE`
-- `--ssh-arg ARG`（複数可）: `ssh` の追加 argv（`-` 始まりのみ。attached 形式推奨）
-- `--ssh-config PATH` / `--ssh-identity PATH` / `--ssh-jump DEST`: `-F` / `-i` / `-J`
-- オプションの優先順位は CLI → `[storage.ssh].options` → tmado 既定値（タイムアウト、keepalive）。明示した `BatchMode=yes` は尊重します
-- 認証画面は `Esc` または `[x]` でキャンセルでき、`PageUp` / `PageDown` で表示をスクロールできます。接続プールの追加接続や再接続時にも認証を求めることがあります
-- ControlMaster は必須ではなく、自動管理しません。`~/.ssh/config` や `--ssh-option` で設定したものはそのまま利用します
-- ファイル操作は永続 SFTP、編集・端末・対話 Action は `ssh -tt`、非対話一括 Action は `ssh -T` でリモート実行されます
-- リモート監視と非対話の一括 Action は認証画面を開きません。追加認証が必要な場合は ssh-agent やユーザー設定の ControlMaster を利用するか、Action を対話モードにしてください
-- リモート監視は既定で無効です。必要なら `[storage.ssh] watch_mode = "auto"` などで現在ディレクトリを監視できます（`inotify` / `python` / `poll`、既定 `off`）
-- 監視が予期せず停止した場合は警告します。自動再接続はせず、`R` で手動更新できます。ディレクトリ移動時には新しい監視を開始します
-- `--ssh` と `od://` / `rc://` を同時に指定した場合、`--ssh` を優先して SSH のリモートパスとして扱い、起動後のステータスバーに警告を表示します
-- SSH モード中の `Go to Path` は同じ接続先のリモートパスのみ指定できます。別ホスト・別バックエンドへは新しい tmado を起動してください
+- オプションの優先順位は CLI → `[storage.ssh].options` → tmado 既定値。明示した `BatchMode=yes` は尊重します
+- 認証画面は `Esc` / `[x]` でキャンセル、`PageUp` / `PageDown` でスクロールできます。ControlMaster は自動管理せず、`~/.ssh/config` の設定を利用します
+- ファイル操作は永続 SFTP、編集・端末・対話 Action は `ssh -tt`、非対話一括 Action は `ssh -T` で実行します
+- リモート監視は既定で無効です。`[storage.ssh] watch_mode` で有効化でき、追加認証は行いません。停止時は警告を表示し、`R` で手動更新します
+- `--ssh` と `od://` / `rc://` を同時に指定すると SSH のリモートパスとして扱い、起動後のステータスバーに警告を表示します
+- SSH モード中の `Go to Path` は同一接続先のリモートパスのみ指定できます。別ホスト・別バックエンドは新しい tmado を起動してください
 
 #### OneDrive
 
-OneDrive for Business、SharePoint Online の複数サイト、共有アイテムを `od://` で利用する前に、設定ファイルの `[storage.onedrive]` に Azure AD アプリの `client_id` / `tenant_id` を設定し、デバイスフローで認証します。
+OneDrive for Business、SharePoint Online の複数サイト、共有アイテムを `od://` で利用する前に、`[storage.onedrive]` を設定して認証します。
 
-1. Microsoft Entra ID（Azure portal）でアプリを登録し、アプリケーション（クライアント）ID を取得する
+1. Microsoft Entra ID でアプリを登録し、アプリケーション（クライアント）ID を取得する
 2. アプリの認証設定で「パブリック クライアント フローを許可する」を有効にする
-3. 委任されたアクセス許可に `Files.ReadWrite.All` と `Sites.ReadWrite.All` を設定する（SharePoint サイト一覧・ライブラリ操作用）
+3. 委任されたアクセス許可に `Files.ReadWrite.All` と `Sites.ReadWrite.All` を設定する
 4. `tmado.toml`（または `~/.config/tmado/config.toml`）に設定する
 
 ```toml
 [storage.onedrive]
 auth_method = "device_flow"   # 現在は device_flow のみ対応
 client_id = "your-azure-app-client-id"
-tenant_id = "common"          # 組織専用ならテナント ID、個人アカウント中心なら consumers など
-# redirect_uri = "http://localhost:8080"  # 任意。device_flow では未使用（将来のブラウザ認可フロー用）
-refresh_backoff_secs = 30     # 一時エラー時の refresh 再試行抑止（秒）。Retry-After があれば優先
+tenant_id = "common"          # 組織専用ならテナント ID、個人中心なら consumers など
+# redirect_uri = "http://localhost:8080"  # 任意。device_flow では未使用
+refresh_backoff_secs = 30     # 一時エラー時の refresh 再試行抑止（秒）
 ```
 
 ```bash
 tmado --onedrive-auth
 ```
 
-`client_id` 未設定のまま実行した場合や認証サーバーがエラーを返した場合は、原因が分かるエラーメッセージが表示されます。`redirect_uri` は `device_flow` では不要で、未設定・空文字でも動作します。
+`client_id` 未設定時はエラーになります。認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）に `0600` で保存されます（macOS では旧パスのトークンも読み込みます）。
 
-認証後のトークンは `$XDG_STATE_HOME/tmado/onedrive_token.json` に保存されます。`XDG_STATE_HOME` 未設定時は Linux では `~/.local/state/tmado/onedrive_token.json`、macOS では `~/Library/Application Support/tmado/onedrive_token.json` です（macOS では旧 `~/.local/state/tmado/onedrive_token.json` の既存トークンも読み込みます）。Unix では `0600` 権限で作成されます。
+- 起動ごとの再認証は不要です。アクセストークンは自動更新されます
+- 認証の期限切れ・失効時は `tmado --onedrive-auth` で再認証してください
 
-- 起動のたびに再認証は不要です。トークンが有効ならそのまま利用します
-- アクセストークンの有効期限は通常 60〜90 分程度（サーバー応答の `expires_in` に従う）で、期限切れの約5分前にリフレッシュトークンで自動更新します。通常の API アクセス・パス補完・バックエンド切り替えで共通のトークン状態を共有し、同時更新は1回に集約します
-- 一時的な refresh 失敗（ネットワーク・5xx・429 など）は `refresh_backoff_secs`（既定30秒）または `Retry-After` に従って再試行を抑止します。認証エラー（refresh token の失効など）はトークンファイルが更新されるまで再試行せず、access token がまだ有効な間は既存トークンを使い続けます
-- refresh 成功後にトークンファイルの保存に失敗した場合は、メモリ上の新トークンで継続し、警告を表示します
-- 外部で `tmado --onedrive-auth` を再実行してトークンファイルが更新された場合、抑止状態を解除して新しい access token を使用します
-- リフレッシュトークンは Microsoft Entra ID の既定では未使用90日で失効し、利用のたびに新しいトークンへ更新されます。ただしテナントポリシー・条件付きアクセス・ユーザーによる取り消しなどで早期に無効になることがあります
-- リフレッシュトークンが失効・削除された場合や認証情報を消した場合のみ、`tmado --onedrive-auth` で再認証してください
-
-認証後の仮想パス:
+仮想パス:
 
 ```text
-od://                                        ルート一覧（OneDrive for Business / Shared / SPO サイト）
+od://                                        ルート一覧（OneDrive / Shared / SharePoint サイト）
 od://onedrive/...                            OneDrive for Business
 od://sites/<site-slug>/<library-slug>/...    SharePoint Online のサイトとドキュメントライブラリ
 od://shared/...                              共有されたファイル・フォルダ（Shared with me）
 ```
 
-- 一覧では仮想エントリを `slug[Display Name]` の形式で表示します（例: `marketing[Marketing Team]`、`documents[Documents]`）
-- サイト一覧はアクセス可能な SharePoint サイトを表示します。個人用 Microsoft アカウントなど SharePoint が利用できない場合は OneDrive と Shared のみ表示されます
-- 旧 `od://<path>` の直接 OneDrive パスは廃止しました。OneDrive は `od://onedrive/...` を使用してください
-- ルート一覧のサイト一覧は `Sites.ReadWrite.All` の権限が必要です。権限がない場合は OneDrive と Shared のみ表示されます
-- 異なるドライブ（OneDrive と SharePoint、サイト A とサイト B など）への copy は Graph の non-synchronous copy で対応します。異なるドライブへの move は copy 完了後に元アイテムを削除します
+- エントリは `slug[Display Name]` 形式で表示します
+- 個人用 Microsoft アカウントなど SharePoint が利用できない場合は OneDrive と Shared のみ表示されます。サイト一覧には `Sites.ReadWrite.All` が必要です
+- 旧 `od://<path>` の直接 OneDrive パスは廃止しました。`od://onedrive/...` を使用してください
+- 異なるドライブへの copy は Graph の非同期コピー、move はコピー完了後に元を削除します
 
 #### rclone
 
@@ -254,7 +228,16 @@ rclone / OneDrive / SharePoint では以下は利用できません。
 - POSIX メタデータ（mode / owner / group など）の表示
 - 空の新規ファイル作成の組み込み操作
 
-Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド間の Copy / Move は URI 宛て Action で利用できます（上記の転送先制限を参照）。
+Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド間の Copy / Move は URI 宛て Action で利用できます。
+
+### バックエンド間転送
+
+- Files で項目を選択またはマークし、Copy / Move Action の宛先に `ssh://` / `od://` / `rc://` URI を指定して転送します。既存ディレクトリ、または単一項目は新しいファイル名を指定でき、複数項目は既存ディレクトリが必要です
+- URI 宛てでは sudo と `overwrite = true` による自動上書きを使いません。通常パス宛ての Copy / Move は従来どおりネイティブ操作（上書き・sudo）を使います
+- 転送先は Local / SSH / rclone / OneDrive（SharePoint ライブラリを含む）に対応します。転送中・中止時は一時ファイルや部分ファイルが残る場合があるため、対象を同時に変更しないでください
+- 衝突時は転送衝突画面で項目ごと・一括に 上書き / 別名保存 / スキップ を選択します。symlink や型違いは上書きできず、Move でスキップした項目は元に残ります
+- 転送元の symlink は拒否し、Local / SSH の宛先 symlink は上書き・削除しません。失敗・中止時は完了済み項目や上書き中の部分ファイルが残る場合があります
+- 衝突待ちは Tasks の `[CONFLICT]` から再開でき、Ctrl+C でキャンセルできます。Tasks から検索結果や Terminal を開くと開始時のバックエンドと場所を復元します
 
 ### キー操作
 
@@ -281,24 +264,12 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 
 #### パスジャンプ（Go to Path）
 
-- Explorer に限らず、Terminal / 編集画面 / モーダル表示中を除いて `g` で開けます
-- 入力欄には現在のパスが初期値として入ります。ステータスバーの `Dir:` をクリックしても同じ画面を開けます
-- 相対パスは現在のディレクトリ基準、`~` はホームディレクトリとして解決します
-- ディレクトリへ移動するほか、ファイルパスを指定すると親ディレクトリを開いてそのファイルを選択・プレビューします
-- 入力中は候補一覧を表示し、Local・現在のバックエンド（SSH / OneDrive / rclone）のパスを非同期で補完します
-  - SSH モードでもリモートパスを補完します
-  - ローカルモードで `ssh://` と入力すると `~/.ssh/config` の Host を候補表示します。候補の `ssh://host` はリモートの初期ディレクトリ、末尾に `/` を付けた `ssh://host/` はルートを開きます
-- 操作:
-  - **Tab**: 選択中の候補（未選択なら先頭）で補完
-  - **Up / Down**: 候補選択（ホイールでも移動可能）
-  - **Enter**: 入力したパス、または選択中の候補へジャンプ
-  - **Esc**: キャンセル
-  - **← / → / Home / End / Delete / BackSpace**: 入力位置の編集
-  - **Ctrl+A / Ctrl+E / Ctrl+U / Ctrl+W**: 行頭 / 行末 / 全消去 / 単語削除
-  - **貼り付け**: 改行を除いてカーソル位置へ挿入
-- 入力欄を空にすると、そのセッション内で移動した最近のパスを候補表示します（バックエンド切替時にクリア）
-- 存在しないパスなどは入力欄を閉じずにエラー表示するため、そのまま修正できます
-- SSH モードでは同一接続先のリモートパスのみ指定できます。別ホスト・別バックエンドは新しい tmado を起動してください
+- `g` で開き、現在パスを初期値にします（Terminal / 編集画面 / モーダル中は不可）。ステータスバーの `Dir:` クリックでも開けます
+- 相対パス・`~`・ファイルパス（親ディレクトリを開いて選択）に対応します
+- 入力中は Local・現在のバックエンド・`ssh://` Host を非同期補完します（最大3秒）。`ssh://host` は初期ディレクトリ、`ssh://host/` はルートを開きます
+- 操作: `Tab` 補完 / `Up`・`Down` 候補選択 / `Enter` 決定 / `Esc` キャンセル / `←`・`→`・`Home`・`End`・`Delete`・`BackSpace` 編集 / `Ctrl+A`・`Ctrl+E`・`Ctrl+U`・`Ctrl+W` / 貼り付け
+- 入力欄が空のときは最近のパスを候補表示します。存在しないパスは入力欄を閉じずにエラー表示します
+- SSH モードでは同一接続先のリモートパスのみ指定できます
 
 #### プレビュー画面
 
@@ -306,29 +277,29 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **+ / = / z / x / -**: 画像のズームイン・ズームアウト
 - **m**: 画像スケールモード切替（FitAll / FitWidth / FitHeight / ActualSize）
 - **b**: 画像背景切替（Checkerboard / Gray / None）
-- **n / p**: 次の画像 / 前の画像
+- **n / p**: 前後の画像
 - **s**: スライドショー開始・停止
-- **a**: 選択中ファイルのアクションメニューを表示（Explorer ビュー）
-- **e**: 編集 / ターミナルを開く（Preview 対象が `.` の場合は既定シェルを開く。Local / SSH のみ）
-- **i**: 現在の Preview 対象のファイル情報を表示
+- **a**: アクションメニュー表示（Explorer ビュー）
+- **e**: 編集 / ターミナルを開く（`.` は既定シェル。Local / SSH のみ）
+- **i**: ファイル情報を表示
 - **h / ?**: ガイド表示
 - **Tab / Esc**: エクスプローラーへ戻る
-- **Preview ペインのダブルクリック**（`double_click_to_edit = true`）: テキスト/通常ファイルを Edit へ（画像表示中は無効）。`.` の場合は既定シェルを開く。Files フォーカスからはフォーカス切替後さらに2クリック（実質トリプルクリック）で発動します
+- **ダブルクリック**（`double_click_to_edit = true`）: テキスト/通常ファイルを Edit へ（画像は無効、`.` は既定シェル。Files からはフォーカス切替後に再有効）
 
 #### エディタ / ターミナル画面
 
-- **Esc**: そのままエディタ/アプリへ送信（Vim のモード切替などに利用）
-- **Esc を 500ms 以内に2回**: 子プロセスを残したままエクスプローラーへデタッチ
-- **Ctrl+]**: どの画面からでも1段階戻る / ターミナルからデタッチ
-- **Ctrl+A** など通常の制御キー: 子プロセスへそのまま送信
-- 子プロセスがマウス入力を有効にしている場合、Terminal ペイン内のクリック/ホイール等を転送します
+- **Esc**: 子プロセスへ送信
+- **Esc を 500ms 以内に2回**: 子プロセスを残してデタッチ
+- **Ctrl+]**: 1段階戻る / ターミナルからデタッチ
+- **Ctrl+A** などの制御キー: 子プロセスへ送信
+- 子プロセスがマウス入力を有効にしている場合、Terminal ペイン内のクリック / ホイール等を転送します
 
 #### Guide / Help
 
-- **h / ?**: ヘルプを開く。`[1 Files]` / `[2 Preview/Edit]` / `[3 Information]` の3セクション
+- **h / ?**: ヘルプを表示（`Files` / `Preview/Edit` / `Information` の3セクション）
 - **Tab / Shift-Tab / 左 / 右 / 1・2・3 / タブクリック**: セクション切り替え
-- **Up / Down / PageUp / PageDown / ホイール**: 現在セクションのスクロール
-- Information セクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す（セッション限定、設定ファイルへは保存しない）
+- **Up / Down / PageUp / PageDown / ホイール**: スクロール
+- Information セクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す
 
 #### Search Results 画面
 
@@ -337,58 +308,54 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **e**: 選択結果を Edit で開く（画像表示中は不可）
 - **Tab**: 一覧 ↔ Preview のフォーカス切替。Preview の **Esc** は一覧へ戻る
 - **Esc（一覧）**: Explorer へ戻る
-- Preview は通常の Preview と同じ操作（テキストスクロール、画像ズーム/パン、`n/p` で Search Results 内の前後画像、ダブルクリック Edit、`e` Edit）
+- Preview は通常の Preview と同じ操作（スクロール、画像ズーム / パン、`n/p`、ダブルクリック Edit、`e` Edit）
 
 #### タスク画面
 
-- **Up / Down / Shift+Up・Down / PageUp・PageDown**: タスク選択（右 Details が追従）
-- **x / c**: 選択中タスクをキャンセル
-- **Enter / 右矢印 / ダブルクリック**: 結果へジャンプ / 実行中ターミナルを開く / `[CONFLICT]` タスクの衝突画面を開く
-- **Tab**: 一覧 ↔ Details のフォーカス切替。Details では **Up/Down/PageUp/PageDown/Home/End** でスクロール、**Ctrl-C** で選択タスクをキャンセル
+- **Up / Down / Shift+Up・Down / PageUp・PageDown**: タスク選択（Details が追従）
+- **x / c / Ctrl-C**: 選択中タスクをキャンセル
+- **Enter / 右矢印 / ダブルクリック**: 結果へジャンプ / 実行中 Terminal を開く / `[CONFLICT]` 画面を開く
+- **Tab**: 一覧 ↔ Details のフォーカス切替。Details は **Up/Down/PageUp/PageDown/Home/End** でスクロール、**Ctrl-C** でキャンセル
 - **Esc**: Details → 一覧 → Explorer の順に戻る
-- **Ctrl-C**: タスク画面では選択中タスク、それ以外では最新の実行中タスクをキャンセル
-- タスク追加・進捗・完了に追従し、選択中タスクは Task ID で保持されます
+- 対話タスクは `[TTY]` と表示され、Enter で Terminal に再アタッチできます。`sudo` 等のプロンプトは Terminal 上で入力します
 - 失敗したタスクは StatusBar にエラー通知され、Task Details に終了コードと端末出力末尾が表示されます
-- 対話タスクは一覧に `[TTY]` と表示され、選択して Enter で Terminal へ再アタッチできます。`sudo` 等のパスワードプロンプトは Terminal 上で直接入力します
-- 衝突待ちタスクは `[CONFLICT]` と表示され、Enter / ダブルクリックまたはステータスバーの競合表示クリックで衝突画面を開き直せます
 
 #### マウス操作
 
 - **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ）
 - **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）。`.` では Edit が Shell として表示されます
 - **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）
-- 画像プレビュー中はポップアップ表示中の画像を一時的に隠し、閉じると画面を消去せずに画像と画面を再描画します
-- **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール/パン（3ステップ）。ホバー中のペインをスクロールし、フォーカスは奪いません
-- **ステータスバーの `[h] Guide` / `[R/F5] Refresh` / `Dir: ...` / 競合表示**: クリックで Guide 表示 / 再取得 / パスジャンプ表示 / 衝突画面を開く
+- **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール / パン。ホバー中のペインをスクロールし、フォーカスは奪いません
+- **ステータスバー**: `[h] Guide` / `[R/F5] Refresh` / `Dir: ...` / 競合表示のクリックで各画面を開きます
+- 画像プレビュー中はポップアップ表示中の画像を隠し、閉じると画像と画面を再描画します
 
 ### アーカイブプレビュー
 
-- zip / tar / tar.gz / tar.zst / tar.xz / tar.bz2 の内容一覧をプレビューできます（圧縮 TAR の別名: tgz / tzst / txz / tbz / tbz2）
-- ZIP は Central Directory を固定予算（読み取り 512 KiB、最大 1,000 エントリ、出力 128 KiB）で段階的に読み込みます。上限に達した場合は `... (truncated)` を表示します
-- tar / 圧縮 TAR は入力 1 MiB・展開後 1 MiB・最大 1,000 エントリ・出力 128 KiB の予算内で一覧を取得し、上限到達時は `... (truncated)` を表示します。zstd の window と xz のデコーダーメモリは各 32 MiB に制限し、不正なファイルや制限を超える形式はエラー表示になります
+- zip / tar / tar.gz / tar.zst / tar.xz / tar.bz2（tgz / tzst / txz / tbz / tbz2 を含む）の内容一覧を表示します
+- 大きなアーカイブは読み取り・エントリ数・出力サイズの上限内で表示し、超過時は `... (truncated)` と表示します
 - ZIP64 とマルチディスク ZIP は未対応です
 
 ### ファイル情報ポップアップ
 
 - Explorer / Search Results / Duplicates / Preview で `i`、または右クリックメニューの `Info` で表示します
-- サイズ（bytes + IEC 単位）、パーミッション（`-rw-r--r-- (0644)`）、owner/group（名前 + uid/gid）、リンク数、inode/blocks、modified/accessed/changed、symlink target、取得済みハッシュを表示します
-- バックエンドにより取得できない項目は省略されます（例: OneDrive は POSIX 権限/owner なし、SSH は SFTP attrs から取得できる範囲 + owner/group 名は best-effort）
+- サイズ（bytes + IEC 単位）、パーミッション、owner/group（名前 + uid/gid）、リンク数、inode/blocks、modified/accessed/changed、symlink target、取得済みハッシュを表示します
+- バックエンドにより取得できない項目は省略されます（例: OneDrive は POSIX 権限 / owner なし、SSH の owner/group 名は best-effort）
 - `Up/Down` / `PageUp/PageDown` / `Home/End` / ホイールでスクロール、`R` で再取得、`Esc` / `q` / `i` で閉じます
 
 ### ディレクトリ遷移ローディング
 
 - ディレクトリ移動・Go to Path・親へ移動・Refresh では、ロード中にモーダルの Loading ポップアップを表示します
-- ロード中は背面の一覧操作を抑止し、`Esc` / `[Cancel]` / `Ctrl+]` でキャンセルできます。キャンセル時は元のディレクトリ・一覧へ即座に戻り、遅れて届いた結果は破棄します
-- OneDrive / SharePoint などのバックエンド切替はバックグラウンドで接続し、接続と一覧取得が成功した場合のみ新しいバックエンドへ切り替えます
+- ロード中は背面の一覧操作を抑止し、`Esc` / `[Cancel]` / `Ctrl+]` でキャンセルできます。キャンセル時は元のディレクトリへ戻ります
+- OneDrive / SharePoint などのバックエンド切替はバックグラウンドで接続し、接続と一覧取得が成功した場合のみ切り替えます
 - ファイル変更監視やタスク完了後の自動 Refresh は背面で実行され、モーダルを表示しません
 
 ### ステータスバー・通知・自動スクロール
 
 - ステータスバーは通知 / 読み込み中表示 / タスク進捗 / 選択情報と現在ディレクトリ（`Dir:`）を1行で表示します
-- 幅が狭い端末ではタスク詳細を `Tasks: N` に短縮し、ディレクトリ表示へ幅を回します
+- 狭い端末ではタスク詳細を `Tasks: N` に短縮します
 - 収まらないディレクトリパスと Files の選択中ファイル名は自動スクロールします
-- 通知ラベルは `Info` / `OK` / `Warn` / `Err`。表示時間は Info 4秒、Success / Warning 6秒、Error は永続です
-- Edit/Terminal を `Esc Esc` または `Ctrl+]` で明示デタッチすると、バックグラウンドで継続している旨を Info 通知で表示します
+- 通知は `Info`（4秒）/ `OK`（6秒）/ `Warn`（6秒）/ `Err`（永続）で表示します
+- Edit/Terminal を `Esc Esc` または `Ctrl+]` でデタッチすると、バックグラウンド継続を Info 通知で表示します
 
 ## 設定
 
@@ -537,7 +504,7 @@ marquee_max_cycles = 2
 | `storage.onedrive.client_id` | `""` | Azure AD アプリのクライアント ID。認証・利用時に設定必須 |
 | `storage.onedrive.tenant_id` | `"common"` | Azure AD テナント ID |
 | `storage.onedrive.redirect_uri` | なし | 任意。`device_flow` では未使用（将来のブラウザ認可フロー用） |
-| `storage.onedrive.refresh_backoff_secs` | `30` | 一時的な OneDrive refresh 失敗後の再試行抑止秒数。`Retry-After` があれば優先 |
+| `storage.onedrive.refresh_backoff_secs` | `30` | 一時的な OneDrive refresh 失敗後の再試行抑止秒数 |
 | `storage.ssh.default_path` | `"."` | `--ssh` でパス省略時のリモート開始パス |
 | `storage.ssh.connect_timeout_ms` | `10000` | SSH 接続タイムアウト（ミリ秒、秒単位に切り上げ、0 は1秒、上限 2147483647000） |
 | `storage.ssh.keepalive_interval_sec` | `15` | keepalive 間隔（秒、0 で無効） |
@@ -579,18 +546,15 @@ marquee_max_cycles = 2
 | `previewers` | なし | 外部プレビューア定義の配列。`name` / `match` / `backends` / `input` / `output` / `text_format` / `syntax` / `auto_load` / 各上限 / `command` |
 | `preview_debounce_ms` | なし | 旧設定。指定時は `preview.delay_ms` のエイリアス（Local）として優先 |
 
-画像読み込み中はプレビュー領域にパスとスピナーを表示します。デコード・エンコード・構文ハイライトはバックグラウンドで行われ、UI をブロックしません。同一ディレクトリの前後画像はローカル時のみメモリへ先読みされ、リモートバックエンドでは既定で無効です。
-
-大きな画像は `max_pixels` でデコード上限を守りつつ、`max_dimension` へ縮小してからメモリキャッシュへ保持します。上限超過時は設定変更を促すメッセージを表示します。8MiB を超える画像ファイルは自動先読みの対象外です。
+画像読み込み中はパスとスピナーを表示し、デコード・エンコード・構文ハイライトはバックグラウンドで実行します。画像は `max_pixels` で上限を守り `max_dimension` へ縮小してキャッシュします。8MiB を超える画像は自動先読みしません。
 
 #### 外部プレビュー（`[[previewers]]`）
 
 拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます。
 
-- 既定では Preview ペインを `Tab` またはクリックで選択したときだけ実行します。`[preview.external].auto_load` と各プレビューアの `auto_load`（`inherit` / `none` / `local` / `all`）で制御できます
-- リモート（SSH / OneDrive / rclone）は入力上限付きで一時ファイルへストリームし、失敗・タイムアウト・上限超過時は組み込みプレビューへフォールバックします
-- カレントの `tmado.toml` に書いた `[[previewers]]` は既定で無効です。信頼済みユーザー設定で `allow_project_previewers = true` を指定した場合のみ有効になり、ユーザー設定より優先されます。プロジェクトローカル定義は常に自動実行されず、初回実行前に Preview ペインで Yes/No 確認（既定 No）を表示し、同じ設定の承認はセッション中のみ保持します
-- プロジェクトローカル定義のプレビューアが選択されている間は Preview タイトルに `[Project]` バッジ（収まらない場合はステータスバー）を表示し、上書き・隠蔽時のみ Notice を表示します
+- 既定では Preview を `Tab` またはクリックで選択したときのみ実行します。`preview.external.auto_load` と各ルールの `auto_load`（`inherit` / `none` / `local` / `all`）で自動実行を制御できます
+- リモート（SSH / OneDrive / rclone）は上限付きで一時ファイルへストリームし、失敗・タイムアウト・上限超過時は組み込みプレビューへフォールバックします
+- プロジェクトローカルの `[[previewers]]` は `allow_project_previewers = true` のときのみ有効で、常に手動実行 + Yes/No 承認（既定 No、セッション中のみ記憶）です。上書き・隠蔽時は Notice を表示し、選択中は `[Project]` バッジを表示します
 
 ### タスク設定
 
@@ -604,10 +568,8 @@ marquee_max_cycles = 2
 
 ### キャッシュと状態データ
 
-- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）の単一 SQLite DB に保存します。削除しても次回起動時に自動再生成されます
-- キャッシュを開けない場合は警告を出し、永続キャッシュなしで起動・処理を継続します
-- 起動時に期限切れ削除・上限超過分の LRU 削除を行い、実行中も定期的に整理します
-- OneDrive トークンはキャッシュではなく状態データとして `$XDG_STATE_HOME/tmado/onedrive_token.json` に `0600` で保存します（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）
+- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）に保存します。削除しても次回起動時に自動再生成されます
+- OneDrive トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）に `0600` で保存します
 - 旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません
 
 | キー | 既定値 | 説明 |
@@ -652,14 +614,13 @@ overwrite = true
 backends = ["local", "ssh", "rclone", "onedrive"]
 ```
 
-- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"` はバックエンド API を使い、進捗・キャンセル・失敗詳細を管理します。`backends` で対象バックエンドを限定できますが、バックエンドが未対応の操作を有効にすることはできません
-- クラウドバックエンド（rclone / OneDrive / SharePoint）での非対応操作と、カスタム Action 作成時の制約は「クラウドバックエンド共通の制限」を参照してください。実装上の細かい差分は開発者向けドキュメント [`docs/backend-action-abstraction-design.md`](docs/backend-action-abstraction-design.md) に記載しています
-- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、Local/SSH の通常実行ではネイティブ操作、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存せず、通常の端末プロンプトを使います。通常パスの Backend Operation と `--ssh` のリモート sudo は従来の PTY 経路を維持しますが、URI（`ssh://` / `od://` / `rc://`。v0.1.4 では `tab://` は無効）宛て転送には sudo を適用できません
+- `operation = "copy" | "move" | "rename" | "mkdir" | "delete" | "chmod" | "chown"` はバックエンド API を使い、進捗・キャンセル・失敗詳細を管理します。`backends` で対象を限定でき、未対応バックエンドでは無効になります。クラウドの制約は「クラウドバックエンド共通の制限」を参照してください
+- `elevation = "none" | "sudo" | "optional"` は Shell Action と Backend Operation で共通です。`optional` は ActionForm に `Run with sudo` トグル（既定 OFF）を表示し、ON 時は固定 POSIX コマンドを PTY 上の `sudo` で実行します。パスワードは保存しません。URI（`ssh://` / `od://` / `rc://`）宛て転送には sudo を適用できません
 - `[[actions]]` は Action 一覧を置き換えます。既定 Action を残して追加する場合は `[[extra_actions]]` を使ってください
-- Shell Action の `command` では `{0}` / `{}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます。値は自動的に POSIX シェルクォートされるため、テンプレート側で `"{0}"` や `'{0}'` のように引用符で囲まないでください（引用符内・コマンド置換内のプレースホルダは検証エラーになります）
-- `{source.uri}` / `{source.path}` と `{destination.uri}` / `{destination.path}` も使用できます。destination は他タブがちょうど一つのときその現在ディレクトリです（v0.1.4 の単一ワークスペースでは使用できません）。`.path` は実行元と同じバックエンドインスタンスでのみ使用でき、`.uri` を指定しても任意の Shell Action が別バックエンドへ自動的にアクセスできるわけではありません。
-- `bulk = true` は複数パスを1コマンドへ渡すモードで、`{0}` / `{}` は単独の引数としてのみ使用できます（`{0}.ext` は不可）。1ファイルごとにコマンドを繰り返す場合は `bulk = false` にし、`{0}.webp` のような単語連結を利用できます
-- `interactive = true` の複数コマンドは1つの PTY で順次実行し、途中失敗で停止します。通常の複数選択アクションは非対話で stdout/stderr を捕捉します
+- Shell Action の `command` では `{0}` / `{}`（選択パス）や `{1:ラベル}` などのプレースホルダを利用できます。値は自動的に POSIX シェルクォートされるため、テンプレート側で `"{0}"` や `'{0}'` のように引用符で囲まないでください（引用符内・コマンド置換内は検証エラー）
+- `{source.uri}` / `{source.path}` も使用できます。`.path` は実行元と同じバックエンドインスタンスでのみ有効で、`.uri` を指定しても別バックエンドへ自動アクセスできるわけではありません
+- `bulk = true` は複数パスを1コマンドへ渡すモードで、`{0}` / `{}` は単独の引数としてのみ使用できます。1ファイルごとに実行する場合は `bulk = false` にします
+- `interactive = true` の複数コマンドは1つの PTY で順次実行し、途中失敗で停止します
 
 ```toml
 [[actions]]
@@ -673,20 +634,17 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 
 ### 端末終了時の復元
 
-通常終了・panic・SIGTERM/SIGHUP/SIGINT/SIGQUIT 時は raw mode / alternate screen / マウスモードを復元し、終了時の未読キー入力を破棄します。SIGKILL など捕捉不能な終了時のみ、端末で `reset` が必要になります。
+通常終了時は端末状態を復元します。SIGKILL など捕捉できない終了時のみ、端末で `reset` が必要です。
 
 ## トラブルシューティング
 
-- **画像が表示されない / 文字ブロックになる**: 端末が対応する画像プロトコルを確認し、必要なら `[preview] protocol` を明示指定してください。tmux / screen 内では自動判定が Halfblocks へフォールバックします
-- **SSH 接続できない**: `ssh <host>` で接続と認証方法を確認し、明示した `BatchMode=yes` や SSH の設定を見直してください
-- **OneDrive 認証に失敗する**: `[storage.onedrive]` の `client_id` が Azure AD アプリのアプリケーション（クライアント）ID になっているか、アプリの認証設定でパブリッククライアントフローが有効かを確認してください。`client_id` 未設定の場合は設定を促すエラーになります
-- **OneDrive / SharePoint / rclone の新規ファイル作成**: 空の新規ファイルを作る専用の組み込み操作はありません。ファイルのコピー・移動は Copy / Move Action の宛先に `od://` / `rc://` URI を指定してください。空ファイルを作る場合は Web UI や rclone 等の外部ツールを使用してください
-- **Local / SSH の新規ファイル作成**: `.` の編集から既定シェルを開いて `touch` 等を実行するか、`[[extra_actions]]` に `command = "touch -- {1:file name}"` のような Shell Action を追加してください（サンプル設定にコメント付きで記載）。プレースホルダは自動でシェルクォートされるためテンプレート側で引用符を付けず、上書き保護が必要なら `set -C` や `: >` の挙動を考慮してください
-- **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` の委任されたアクセス許可を追加したうえで `tmado --onedrive-auth` を再実行してください。個人用 Microsoft アカウントでは SharePoint サイトは表示されません（OneDrive と Shared は利用可能です）
-- **共有ファイルが見たい**: `od://` ルートの `shared[Shared with me]` を開いてください（`/me/drive/sharedWithMe` 由来）
-- **キャッシュを削除したい**: `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除しても構いません。次回起動時に再生成されます
-- **OneDrive の再認証が必要**: `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）を削除して `tmado --onedrive-auth` を再実行してください
-- **設定ファイルを初期状態に戻したい**: ユーザー設定ファイルを削除するか、`--config` で別ファイルを指定してください
+- **画像が表示されない / 文字ブロックになる**: 端末の対応プロトコルを確認し、必要なら `[preview] protocol` を指定してください。tmux / screen 内では Halfblocks になります
+- **SSH 接続できない**: `ssh <host>` で接続・認証を確認し、SSH 設定を見直してください
+- **OneDrive 認証に失敗する**: `client_id` とアプリの「パブリック クライアント フロー」設定を確認してください
+- **SharePoint サイトが表示されない**: `Sites.ReadWrite.All` を追加して `tmado --onedrive-auth` を再実行してください。個人用アカウントでは表示されません
+- **OneDrive の再認証が必要**: トークンファイル（`$XDG_STATE_HOME/tmado/onedrive_token.json`、未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）を削除して `tmado --onedrive-auth` を再実行してください
+- **新規ファイルを作成したい**: クラウドでは空ファイル作成の組み込み操作はありません。Copy / Move は Action の宛先に URI を指定し、空ファイルは Web UI や rclone 等を使用してください。Local / SSH では `.` の編集からシェルで `touch` するか、`[[extra_actions]]` に `command = "touch -- {1:file name}"` を追加してください
+- **キャッシュ / 設定を初期化したい**: キャッシュ `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）を削除するか、ユーザー設定ファイルを削除 / `--config` で別ファイルを指定してください
 
 ## 開発に参加する
 
@@ -694,8 +652,6 @@ interactive = true       # 複数コマンドでも PTY で対話実行
 
 ## ライセンス
 
-tmado は [Apache License 2.0](LICENSE) の下で配布されています。
+tmado は [Apache License 2.0](LICENSE) の下で配布されています。詳細は [`LICENSE`](LICENSE) および [`NOTICE`](NOTICE) を参照してください。
 
 Copyright 2026 okinjp
-
-詳細は [`LICENSE`](LICENSE) および [`NOTICE`](NOTICE) を参照してください。
