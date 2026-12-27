@@ -5,7 +5,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -16,15 +16,31 @@ pub struct InputControl {
     lock: Arc<Mutex<()>>,
 }
 
+struct InputSuspendGuard<'a> {
+    paused: &'a AtomicBool,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for InputSuspendGuard<'_> {
+    fn drop(&mut self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+}
+
 impl InputControl {
     /// Temporarily stop the crossterm input thread from reading stdin while
     /// `f` runs (used for one-shot terminal capability queries).
     pub fn with_input_suspended<F: FnOnce()>(&self, f: F) {
         self.paused.store(true, Ordering::SeqCst);
-        let guard = self.lock.lock().unwrap();
+        let lock = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = InputSuspendGuard {
+            paused: &self.paused,
+            _lock: lock,
+        };
         f();
-        drop(guard);
-        self.paused.store(false, Ordering::SeqCst);
     }
 }
 
@@ -90,16 +106,24 @@ impl EventHandler {
 
         // Watcher setup with debouncing
         let (raw_tx, mut raw_rx) = mpsc::channel(1000);
-        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res {
-                if event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove() {
-                    for path in event.paths {
-                        let _ = raw_tx.blocking_send(path);
+        let watcher_tx = tx.clone();
+        let watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+                Ok(event) => {
+                    if event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove() {
+                        for path in event.paths {
+                            let _ = raw_tx.blocking_send(path);
+                        }
                     }
                 }
-            }
-        })
-        .expect("Failed to create watcher");
+                Err(error) => {
+                    log::warn!("Local directory watcher error: {}", error);
+                    let _ = watcher_tx.try_send(TuiEvent::Backend(BackendEvent::WatcherError {
+                        message: format!("local watcher: {}", error),
+                    }));
+                }
+            })
+            .expect("Failed to create watcher");
 
         let debounced_tx = tx.clone();
         tokio::spawn(async move {
@@ -215,6 +239,22 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
         // Calling shutdown again is a no-op.
         handler.shutdown();
+    }
+
+    #[test]
+    fn test_with_input_suspended_restores_state_after_panic() {
+        let control = InputControl {
+            paused: Arc::new(AtomicBool::new(false)),
+            lock: Arc::new(Mutex::new(())),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            control.with_input_suspended(|| panic!("injected failure"));
+        }));
+        assert!(result.is_err());
+        assert!(!control.paused.load(Ordering::SeqCst));
+        // The poisoned mutex is recovered instead of panicking on reuse.
+        control.with_input_suspended(|| {});
+        assert!(!control.paused.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

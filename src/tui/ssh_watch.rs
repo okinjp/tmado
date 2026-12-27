@@ -96,17 +96,28 @@ impl SshWatcher {
         }
 
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<PathBuf>();
+        let error_tx = tx.clone();
         let reader_dir = watch_dir.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut last_error: Option<String> = None;
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
                         if line.starts_with("TMADO_WATCH_ERROR") || line.starts_with("ERR\t") {
                             log::warn!("ssh watcher error: {}", line);
+                            if last_error.as_deref() != Some(line.as_str()) {
+                                let _ = error_tx.try_send(TuiEvent::Backend(
+                                    BackendEvent::WatcherError {
+                                        message: format!("remote watcher: {}", line),
+                                    },
+                                ));
+                                last_error = Some(line);
+                            }
                             continue;
                         }
                         if let Some(path) = parse_watch_line(&line, &reader_dir) {
+                            last_error = None;
                             if line_tx.send(path).is_err() {
                                 break;
                             }
@@ -286,6 +297,36 @@ mod tests {
         assert!(timeout(Duration::from_millis(100), rx.recv())
             .await
             .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_watcher_error_is_reported_once() -> Result<()> {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf 'TMADO_WATCH_ERROR\\tboom\\nTMADO_WATCH_ERROR\\tboom\\n'; sleep 0.05");
+        let (tx, mut rx) = mpsc::channel(16);
+        let _watcher =
+            SshWatcher::start_test_command(command, PathBuf::from("/remote"), tx, 30, 7).await?;
+        let mut errors = 0;
+        loop {
+            let event = timeout(Duration::from_secs(3), rx.recv())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("watch channel closed"))?;
+            match event {
+                TuiEvent::Backend(BackendEvent::WatcherError { message }) => {
+                    assert!(message.contains("boom"));
+                    errors += 1;
+                }
+                TuiEvent::Backend(BackendEvent::SshWatcherStopped { generation }) => {
+                    assert_eq!(generation, 7);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(errors, 1);
         Ok(())
     }
 
