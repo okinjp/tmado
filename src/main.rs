@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if args.onedrive_auth {
-        let config = core::config::Config::load(args.config.clone());
+        let config = core::config::Config::load(args.config.clone())?;
         let client_id = config
             .storage
             .onedrive

@@ -834,7 +834,7 @@ impl App {
             Some(Path::new("tmado.toml")),
         );
         crate::tui::external_preview::cleanup_stale_preview_temps();
-        let mut config = Config::load(config_path);
+        let mut config = Config::load(config_path)?;
         // `[preview.external]` trust/auto_load/limits are trusted-config only.
         // Project-local tmado.toml may not alter them, even though other
         // settings can still override user config.

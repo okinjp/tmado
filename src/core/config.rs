@@ -1,5 +1,6 @@
 use super::previewer::{ExternalPreviewConfig, PreviewerConfig};
 use super::{BackendKind, BackendOperationKind, PreviewPolicy};
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -869,15 +870,17 @@ pub fn ensure_user_config_sample_with(
 }
 
 impl Config {
-    pub fn load(path: Option<PathBuf>) -> Self {
+    pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
         Self::load_with_user_path(path, Self::user_config_path())
     }
 
-    fn load_with_user_path(path: Option<PathBuf>, user_path: Option<PathBuf>) -> Self {
+    fn load_with_user_path(
+        path: Option<PathBuf>,
+        user_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         if let Some(config_path) = path {
-            if let Some(config) = Self::read_config_file(&config_path) {
-                return config;
-            }
+            let config = Self::read_explicit_config_file(&config_path)?;
+            return Ok(config);
         }
 
         // Project-local configuration overrides the user-wide configuration.
@@ -887,25 +890,40 @@ impl Config {
                 continue;
             }
             if let Some(config) = Self::read_config_file(&candidate) {
-                return config;
+                return Ok(config);
             }
         }
 
-        Self::default()
+        Ok(Self::default())
+    }
+
+    fn parse_config(content: &str) -> std::result::Result<Self, toml::de::Error> {
+        let mut config = toml::from_str::<Config>(content)?;
+        config
+            .actions
+            .extend(std::mem::take(&mut config.extra_actions));
+        Ok(config)
+    }
+
+    fn read_explicit_config_file(path: &Path) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config {}", path.display()))?;
+        Self::parse_config(&content)
+            .with_context(|| format!("Failed to parse config {}", path.display()))
     }
 
     fn read_config_file(path: &Path) -> Option<Self> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
-            Err(_) => return None,
-        };
-        match toml::from_str::<Config>(&content) {
-            Ok(mut config) => {
-                config
-                    .actions
-                    .extend(std::mem::take(&mut config.extra_actions));
-                Some(config)
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("Failed to read config {:?}: {}", path, error);
+                }
+                return None;
             }
+        };
+        match Self::parse_config(&content) {
+            Ok(config) => Some(config),
             Err(error) => {
                 log::warn!("Failed to parse config {:?}: {}", path, error);
                 None
@@ -1042,9 +1060,22 @@ mod tests {
         std::fs::create_dir_all(xdg.join("tmado")).unwrap();
         let user_config = xdg.join("tmado").join("config.toml");
         std::fs::write(&user_config, "[tasks]\nmax_terminals = 7\n").unwrap();
-        let config = Config::load_with_user_path(None, Some(user_config));
+        let config = Config::load_with_user_path(None, Some(user_config)).unwrap();
         assert_eq!(config.tasks.max_terminals, 7);
         assert_eq!(config.tasks.max_concurrent, 2);
+    }
+
+    #[test]
+    fn test_explicit_config_errors_fail_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        let error = Config::load_with_user_path(Some(missing), None).unwrap_err();
+        assert!(format!("{:#}", error).contains("Failed to read config"));
+
+        let malformed = dir.path().join("malformed.toml");
+        std::fs::write(&malformed, "[tasks\nmax_concurrent = 1\n").unwrap();
+        let error = Config::load_with_user_path(Some(malformed), None).unwrap_err();
+        assert!(format!("{:#}", error).contains("Failed to parse config"));
     }
 
     #[test]

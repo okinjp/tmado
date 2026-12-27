@@ -64,6 +64,8 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 3. ユーザーワイド設定: `$XDG_CONFIG_HOME/tmado/config.toml`（未設定時は `~/.config/tmado/config.toml`）
 4. デフォルト値
 
+- `--config` で明示指定されたファイルの I/O・構文エラーは fail-fast する。自動探索で見つかった設定の失敗は警告ログを出して次の候補へフォールバックする。
+
 - `serde` の `#[serde(default = "...")]` により部分指定を可能にする。新しいキーには必ずデフォルト値を用意する。
 - `tmado.toml.sample` にサンプルを追記する。
 - 互換性のため旧トップレベル `preview_max_size` も受け付ける（`[preview] max_size` を推奨）。
