@@ -61,3 +61,70 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked
+
+  macos-test:
+    name: macos-test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+  android-termux:
+    name: android-termux
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_VERSION: "27.3.13750724"
+      ANDROID_API_LEVEL: "24"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android-termux
+      - name: Configure Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          if [[ ! -d "${ndk}" ]]; then
+            sdkmanager_bin="$(command -v sdkmanager || true)"
+            if [[ -z "${sdkmanager_bin}" ]]; then
+              sdkmanager_bin="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            fi
+            yes | "${sdkmanager_bin}" --licenses >/dev/null || true
+            "${sdkmanager_bin}" "ndk;${ANDROID_NDK_VERSION}"
+          fi
+          toolchain="${ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="${toolchain}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          ar="${toolchain}/llvm-ar"
+          test -x "${cc}"
+          echo "CC_aarch64_linux_android=${cc}" >> "${GITHUB_ENV}"
+          echo "AR_aarch64_linux_android=${ar}" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${cc}" >> "${GITHUB_ENV}"
+      - name: Build Android arm64
+        run: cargo build --locked --release --target aarch64-linux-android
+      - name: Verify Android ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/aarch64-linux-android/release/tmado"
+          file "${binary}"
+          file "${binary}" | grep -q 'ARM aarch64'
+          readelf -l "${binary}" | grep -q '/system/bin/linker64'
