@@ -1833,47 +1833,51 @@ impl OneDriveBackend {
         Ok(())
     }
 
-    async fn copy_or_move(
+    async fn rename_item_by_id(
         &self,
+        token: &str,
+        drive_id: &str,
+        item_id: &str,
+        name: &str,
+    ) -> Result<()> {
+        let response = self
+            .client
+            .patch(self.item_by_id_url(drive_id, item_id))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await?;
+        Self::ensure_success(response, "rename item").await?;
+        Ok(())
+    }
+
+    async fn copy_or_move_committed(
+        &self,
+        token: &str,
         src: &Path,
         dest: &Path,
+        destination_name: &str,
+        src_drive_id: &str,
+        src_item_id: &str,
         move_item: bool,
-        overwrite: bool,
         ctx: &OperationContext,
-    ) -> Result<()> {
-        ctx.check_cancel()?;
-        if src == dest {
-            return Ok(());
-        }
-        let token = self.get_valid_token().await?;
-        let (src_drive_id, src_item_id) = self.resolve_existing_item(&token, src).await?;
-
-        if self.get_metadata(&dest.to_path_buf()).await.is_ok() {
-            if !overwrite {
-                anyhow::bail!("Destination already exists: {}", dest.display());
-            }
-            let (dest_drive_id, dest_item_id) = self.resolve_existing_item(&token, dest).await?;
-            self.delete_by_ref(&token, &dest_drive_id, &dest_item_id)
-                .await?;
-        }
-
-        let (_, name) = Self::parent_and_name(dest)?;
+    ) -> Result<Option<(String, String)>> {
         let parent = dest
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let (dest_drive_id, parent_item_id) = self.resolve_parent_item(&token, &parent).await?;
+        let (dest_drive_id, parent_item_id) = self.resolve_parent_item(token, &parent).await?;
         ctx.check_cancel()?;
 
         if move_item && src_drive_id == dest_drive_id {
-            let url = self.item_by_id_url(&src_drive_id, &src_item_id);
+            let url = self.item_by_id_url(src_drive_id, src_item_id);
             operation_or_cancel(ctx, async {
                 let response = self
                     .client
                     .patch(url)
-                    .bearer_auth(&token)
+                    .bearer_auth(token)
                     .json(&serde_json::json!({
-                        "name": name,
+                        "name": destination_name,
                         "parentReference": { "id": parent_item_id }
                     }))
                     .send()
@@ -1882,17 +1886,17 @@ impl OneDriveBackend {
             })
             .await?;
             ctx.report(1, 1, format!("Moving {}", src.display()));
-            return Ok(());
+            return Ok(None);
         }
 
-        let copy_url = format!("{}/copy", self.item_by_id_url(&src_drive_id, &src_item_id));
+        let copy_url = format!("{}/copy", self.item_by_id_url(src_drive_id, src_item_id));
         let monitor = operation_or_cancel(ctx, async {
             let response = self
                 .client
                 .post(copy_url)
-                .bearer_auth(&token)
+                .bearer_auth(token)
                 .json(&serde_json::json!({
-                    "name": name,
+                    "name": destination_name,
                     "parentReference": {
                         "driveId": dest_drive_id,
                         "id": parent_item_id
@@ -1916,7 +1920,7 @@ impl OneDriveBackend {
                     let status_resp = self
                         .client
                         .get(&monitor_url)
-                        .bearer_auth(&token)
+                        .bearer_auth(token)
                         .send()
                         .await?;
                     let status = status_resp.status();
@@ -1950,20 +1954,107 @@ impl OneDriveBackend {
         }
         ctx.check_cancel()?;
         if move_item && src_drive_id != dest_drive_id {
-            if let Err(error) = self
-                .delete_by_ref(&token, &src_drive_id, &src_item_id)
-                .await
-            {
-                anyhow::bail!(
-                    "Copied to destination, but failed to remove source item: {:#}",
-                    error
-                );
-            }
-            ctx.report(1, 1, format!("Moving {}", src.display()));
+            Ok(Some((src_drive_id.to_string(), src_item_id.to_string())))
         } else {
             ctx.report(1, 1, format!("Copying {}", src.display()));
+            Ok(None)
         }
-        Ok(())
+    }
+
+    async fn copy_or_move(
+        &self,
+        src: &Path,
+        dest: &Path,
+        move_item: bool,
+        overwrite: bool,
+        ctx: &OperationContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
+        if src == dest {
+            return Ok(());
+        }
+        let token = self.get_valid_token().await?;
+        let (_, destination_name) = Self::parent_and_name(dest)?;
+        let (src_drive_id, src_item_id) = self.resolve_existing_item(&token, src).await?;
+
+        let backup = if self.get_metadata(&dest.to_path_buf()).await.is_ok() {
+            if !overwrite {
+                anyhow::bail!("Destination already exists: {}", dest.display());
+            }
+            let (dest_drive_id, dest_item_id) = self.resolve_existing_item(&token, dest).await?;
+            let backup_name = crate::core::backup_sibling_path(dest)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| anyhow::anyhow!("Invalid OneDrive backup name"))?;
+            self.rename_item_by_id(&token, &dest_drive_id, &dest_item_id, &backup_name)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to preserve existing destination {} before overwrite",
+                        dest.display()
+                    )
+                })?;
+            Some((dest_drive_id, dest_item_id, backup_name))
+        } else {
+            None
+        };
+
+        let result = self
+            .copy_or_move_committed(
+                &token,
+                src,
+                dest,
+                &destination_name,
+                &src_drive_id,
+                &src_item_id,
+                move_item,
+                ctx,
+            )
+            .await;
+        match result {
+            Ok(source_to_delete) => {
+                if let Some((drive_id, item_id, backup_name)) = backup {
+                    if let Err(error) = self.delete_by_ref(&token, &drive_id, &item_id).await {
+                        log::warn!(
+                            "Overwrite of {} succeeded, but failed to remove backup item {:?} in drive {}: {:#}",
+                            dest.display(),
+                            backup_name,
+                            drive_id,
+                            error
+                        );
+                    }
+                }
+                if let Some((source_drive_id, source_item_id)) = source_to_delete {
+                    if let Err(error) = self
+                        .delete_by_ref(&token, &source_drive_id, &source_item_id)
+                        .await
+                    {
+                        anyhow::bail!(
+                            "Copied to destination, but failed to remove source item: {:#}",
+                            error
+                        );
+                    }
+                    ctx.report(1, 1, format!("Moving {}", src.display()));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some((drive_id, item_id, backup_name)) = backup {
+                    match self
+                        .rename_item_by_id(&token, &drive_id, &item_id, &destination_name)
+                        .await
+                    {
+                        Ok(()) => Err(error),
+                        Err(restore_error) => Err(error.context(format!(
+                            "Failed to restore previous destination; backup item {:?} remains in drive {}: {:#}",
+                            backup_name, drive_id, restore_error
+                        ))),
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     fn parent_and_name(path: &Path) -> Result<(PathBuf, String)> {
@@ -3603,6 +3694,147 @@ mod tests {
                 &ctx,
             )
             .await?;
+        Ok(())
+    }
+
+    async fn mount_onedrive_overwrite_base(
+        server: &MockServer,
+        source_path: &str,
+        destination_path: &str,
+    ) {
+        Mock::given(method("GET"))
+            .and(path("/me/drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"drive-me","driveType":"business","name":"OneDrive"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"root-id","name":"root","folder":{},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(source_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"src-id","name":"src.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(destination_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"dest-id","name":"dest.txt","size":1,"file":{"hashes":{}},"lastModifiedDateTime":"2024-01-01T00:00:00Z"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_onedrive_overwrite_failure_restores_destination() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        mount_onedrive_overwrite_base(
+            &server,
+            "/me/drive/root:/src.txt",
+            "/me/drive/root:/dest.txt",
+        )
+        .await;
+        Mock::given(method("PATCH"))
+            .and(path("/drives/drive-me/items/dest-id"))
+            .and(body_string_contains(".tmado-backup-"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"dest-id"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/drives/drive-me/items/src-id"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("move failed"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/drives/drive-me/items/dest-id"))
+            .and(body_string_contains("\"name\":\"dest.txt\""))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"dest-id"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert!(backend
+            .rename_entry(
+                &PathBuf::from("/onedrive/src.txt"),
+                &PathBuf::from("/onedrive/dest.txt"),
+                true,
+            )
+            .await
+            .is_err());
+        server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_onedrive_overwrite_success_removes_backup() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = test_backend(&server.uri());
+        let ctx = OperationContext::new(tokio_util::sync::CancellationToken::new());
+        mount_onedrive_overwrite_base(
+            &server,
+            "/me/drive/root:/src.txt",
+            "/me/drive/root:/dest.txt",
+        )
+        .await;
+        Mock::given(method("PATCH"))
+            .and(path("/drives/drive-me/items/dest-id"))
+            .and(body_string_contains(".tmado-backup-"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"dest-id"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/drives/drive-me/items/src-id/copy"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", format!("{}/monitor-overwrite", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/monitor-overwrite"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"completed"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/drives/drive-me/items/dest-id"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        backend
+            .copy_entry(
+                &PathBuf::from("/onedrive/src.txt"),
+                &PathBuf::from("/onedrive/dest.txt"),
+                &CopyOptions {
+                    overwrite: true,
+                    recursive: false,
+                },
+                &ctx,
+            )
+            .await?;
+        server.verify().await;
         Ok(())
     }
 
