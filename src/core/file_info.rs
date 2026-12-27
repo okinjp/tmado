@@ -213,7 +213,7 @@ fn grouped_digits(value: u64) -> String {
 }
 
 pub fn format_size(size: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let exact = format!("{} bytes", grouped_digits(size));
     if size < 1024 {
         return exact;
@@ -223,7 +223,7 @@ pub fn format_size(size: u64) -> String {
     for candidate in UNITS {
         value /= 1024.0;
         unit = candidate;
-        if value < 1024.0 || candidate == "TiB" {
+        if value < 1024.0 || candidate == "EiB" {
             break;
         }
     }
@@ -234,13 +234,13 @@ pub fn format_size_short(size: u64) -> String {
     if size < 1024 {
         return format!("{} bytes", size);
     }
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut value = size as f64;
     let mut unit = "KiB";
     for candidate in UNITS {
         value /= 1024.0;
         unit = candidate;
-        if value < 1024.0 || candidate == "TiB" {
+        if value < 1024.0 || candidate == "EiB" {
             break;
         }
     }
@@ -309,6 +309,10 @@ mod tests {
         assert_eq!(format_size(1023), "1,023 bytes");
         assert_eq!(format_size(1024), "1,024 bytes (1.00 KiB)");
         assert_eq!(format_size(1_234_567), "1,234,567 bytes (1.18 MiB)");
+        assert!(format_size(1u64 << 50).ends_with("(1.00 PiB)"));
+        assert!(format_size(1u64 << 60).ends_with("(1.00 EiB)"));
+        assert_eq!(format_size_short(1u64 << 50), "1.00 PiB");
+        assert_eq!(format_size_short(1u64 << 60), "1.00 EiB");
         assert_eq!(format_mode(0o100644, FileKind::File), "-rw-r--r-- (0644)");
         assert_eq!(
             format_mode(0o040755, FileKind::Directory),
