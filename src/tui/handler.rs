@@ -10,6 +10,21 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub(crate) const MAX_WATCH_DEBOUNCE_WAIT: Duration = Duration::from_secs(1);
+
+/// Compute a debounce deadline without letting continuous events postpone a
+/// directory refresh forever.
+pub(crate) fn bounded_debounce_deadline(
+    first_event: std::time::Instant,
+    last_event: std::time::Instant,
+    debounce: Duration,
+    max_wait: Duration,
+) -> std::time::Instant {
+    let quiet = last_event.checked_add(debounce).unwrap_or(last_event);
+    let cap = first_event.checked_add(max_wait).unwrap_or(first_event);
+    quiet.min(cap)
+}
+
 #[derive(Clone)]
 pub struct InputControl {
     paused: Arc<AtomicBool>,
@@ -129,7 +144,8 @@ impl EventHandler {
         tokio::spawn(async move {
             use std::collections::HashSet;
             let mut pending_paths = HashSet::new();
-            let mut last_event = std::time::Instant::now();
+            let mut first_event = std::time::Instant::now();
+            let mut last_event = first_event;
             let debounce_period = Duration::from_millis(300);
 
             loop {
@@ -137,12 +153,19 @@ impl EventHandler {
                     match raw_rx.recv().await {
                         Some(path) => {
                             pending_paths.insert(path);
-                            last_event = std::time::Instant::now();
+                            first_event = std::time::Instant::now();
+                            last_event = first_event;
                         }
                         None => break,
                     }
                 } else {
-                    let deadline = tokio::time::Instant::from_std(last_event + debounce_period);
+                    let deadline_at = bounded_debounce_deadline(
+                        first_event,
+                        last_event,
+                        debounce_period,
+                        MAX_WATCH_DEBOUNCE_WAIT,
+                    );
+                    let deadline = tokio::time::Instant::from_std(deadline_at);
                     tokio::select! {
                         maybe_path = raw_rx.recv() => {
                             match maybe_path {
@@ -255,6 +278,27 @@ mod tests {
         // The poisoned mutex is recovered instead of panicking on reuse.
         control.with_input_suspended(|| {});
         assert!(!control.paused.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_bounded_debounce_deadline_caps_continuous_events() {
+        let start = std::time::Instant::now();
+        let debounce = Duration::from_millis(300);
+        let max_wait = Duration::from_secs(1);
+        let quiet = bounded_debounce_deadline(
+            start,
+            start + Duration::from_millis(100),
+            debounce,
+            max_wait,
+        );
+        assert_eq!(quiet, start + Duration::from_millis(400));
+        let capped = bounded_debounce_deadline(
+            start,
+            start + Duration::from_millis(900),
+            debounce,
+            max_wait,
+        );
+        assert_eq!(capped, start + max_wait);
     }
 
     #[tokio::test]
