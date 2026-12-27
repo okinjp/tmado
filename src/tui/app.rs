@@ -9255,7 +9255,8 @@ impl App {
 
 fn image_clear_sequence(width: u16, height: u16, is_tmux: bool) -> String {
     use std::fmt::Write;
-    let (start, escape, end) = ratatui_image::picker::cap_parser::Parser::tmux_start_escape_end(is_tmux);
+    let (start, escape, end) =
+        ratatui_image::picker::cap_parser::Parser::tmux_start_escape_end(is_tmux);
     let mut sequence = String::from(start);
     if height <= 1 {
         let _ = write!(sequence, "{escape}[{width}X");

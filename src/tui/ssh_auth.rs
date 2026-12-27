@@ -1,11 +1,11 @@
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
-use std::num::NonZeroU16;
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
+use std::num::NonZeroU16;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -102,11 +102,7 @@ impl AuthDisplay {
                     AuthInput::None
                 } else if key.code == KeyCode::PageDown {
                     let rows = usize::from(self.parser.screen().size().0.get());
-                    let next = self
-                        .parser
-                        .screen()
-                        .scrollback()
-                        .saturating_sub(rows);
+                    let next = self.parser.screen().scrollback().saturating_sub(rows);
                     self.parser.screen_mut().set_scrollback(next);
                     AuthInput::None
                 } else {

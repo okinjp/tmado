@@ -757,8 +757,7 @@ pub fn encode_image(
             crop_w,
             crop_h,
         );
-        let halfblocks =
-            Halfblocks::new(cropped, proto_area.into()).map_err(|e| e.to_string())?;
+        let halfblocks = Halfblocks::new(cropped, proto_area.into()).map_err(|e| e.to_string())?;
         return Ok(Protocol::Halfblocks(halfblocks));
     }
 
