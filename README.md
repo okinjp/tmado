@@ -70,8 +70,8 @@ cargo install tmado
 - `SHA256SUMS` で検証できます
 
 ```bash
-# 例: v0.1.4 の amd64 バイナリを取得する場合
-VERSION=0.1.4
+# 例: v0.1.5 の amd64 バイナリを取得する場合
+VERSION=0.1.5
 ARCH=amd64  # arm64 も選択可能
 
 curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
@@ -232,9 +232,9 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 
 ### バックエンド間転送
 
-- Files で項目を選択またはマークし、Copy / Move Action の宛先に `ssh://` / `od://` / `rc://` URI を指定して転送します。既存ディレクトリ、または単一項目は新しいファイル名を指定でき、複数項目は既存ディレクトリが必要です
+- Files で項目を選択またはマークし、Copy / Move Action の宛先に `ssh://` / `od://` / `rc://` URI を指定して転送します
 - URI 宛てでは sudo と `overwrite = true` による自動上書きを使いません。通常パス宛ての Copy / Move は従来どおりネイティブ操作（上書き・sudo）を使います
-- 転送先は Local / SSH / rclone / OneDrive（SharePoint ライブラリを含む）に対応します。転送中・中止時は一時ファイルや部分ファイルが残る場合があるため、対象を同時に変更しないでください
+- 転送先は Local / SSH / rclone / OneDrive（SharePoint ライブラリを含む）に対応します
 - 衝突時は転送衝突画面で項目ごと・一括に 上書き / 別名保存 / スキップ を選択します。symlink や型違いは上書きできず、Move でスキップした項目は元に残ります
 - 転送元の symlink は拒否し、Local / SSH の宛先 symlink は上書き・削除しません。失敗・中止時は完了済み項目や上書き中の部分ファイルが残る場合があります
 - 衝突待ちは Tasks の `[CONFLICT]` から再開でき、Ctrl+C でキャンセルできます。Tasks から検索結果や Terminal を開くと開始時のバックエンドと場所を復元します
