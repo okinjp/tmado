@@ -943,6 +943,7 @@ impl App {
         let protocol_challenge_done = forced_protocol.is_some() || env_wezterm;
         let protocol_challenge_timeout_ms = Self::challenge_timeout_ms(picker_query_elapsed_ms);
         let preview_protocol = Some(Self::protocol_label(picker.protocol_type()));
+        let picker_font_size = picker.font_size();
         let terminal_info = TerminalInfo {
             term: term_env,
             term_program,
@@ -951,7 +952,7 @@ impl App {
             detected_protocol: Some(picker.protocol_type()),
             detected_source,
             current_protocol: Some(picker.protocol_type()),
-            font_size: picker.font_size(),
+            font_size: (picker_font_size.width, picker_font_size.height),
             backend: backend_label,
             app_version: env!("CARGO_PKG_VERSION"),
         };
@@ -2922,7 +2923,7 @@ impl App {
         }
 
         if let Some(protocol) = &self.preview_image {
-            let pa = protocol.area();
+            let pa = protocol.size();
             let w = pa.width.min(inner.width);
             let h = pa.height.min(inner.height);
             let x = inner.x + inner.width.saturating_sub(w) / 2;
@@ -2939,7 +2940,7 @@ impl App {
         // image row from the leftmost placeholder cell.
         if self.force_image_redraw {
             if let Some(protocol) = self.preview_image.as_deref() {
-                let pa = protocol.area();
+                let pa = protocol.size();
                 let w = pa.width.min(inner.width);
                 let h = pa.height.min(inner.height);
                 let x = inner.x + inner.width.saturating_sub(w) / 2;
@@ -4479,7 +4480,7 @@ impl App {
             .picker
             .as_ref()
             .map(|picker| picker.font_size())
-            .unwrap_or((8, 16));
+            .unwrap_or_else(|| ratatui_image::FontSize::new(8, 16));
         let (cells_w, cells_h) = if self.preview_area.width > 2 && self.preview_area.height > 2 {
             (
                 self.preview_area.width.saturating_sub(2),
@@ -4489,8 +4490,8 @@ impl App {
             (80, 24)
         };
         (
-            (cells_w as u32 * font.0.max(1) as u32).max(1),
-            (cells_h as u32 * font.1.max(1) as u32).max(1),
+            (cells_w as u32 * font.width.max(1) as u32).max(1),
+            (cells_h as u32 * font.height.max(1) as u32).max(1),
         )
     }
 
@@ -5277,9 +5278,9 @@ impl App {
         let Some(picker) = self.picker.as_ref() else {
             return (0, 0);
         };
-        let (fw, fh) = picker.font_size();
-        let fw = fw.max(1) as f32;
-        let fh = fh.max(1) as f32;
+        let font = picker.font_size();
+        let fw = font.width.max(1) as f32;
+        let fh = font.height.max(1) as f32;
         let (iw, ih) = (image.base().width() as f32, image.base().height() as f32);
         let (inner_w, inner_h) = self.preview_inner_size();
         let native_w = (iw / fw).max(1.0);
@@ -9254,7 +9255,7 @@ impl App {
 
 fn image_clear_sequence(width: u16, height: u16, is_tmux: bool) -> String {
     use std::fmt::Write;
-    let (start, escape, end) = ratatui_image::picker::cap_parser::Parser::escape_tmux(is_tmux);
+    let (start, escape, end) = ratatui_image::picker::cap_parser::Parser::tmux_start_escape_end(is_tmux);
     let mut sequence = String::from(start);
     if height <= 1 {
         let _ = write!(sequence, "{escape}[{width}X");

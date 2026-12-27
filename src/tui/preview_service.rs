@@ -682,9 +682,9 @@ pub fn encode_image(
 ) -> Result<ratatui_image::protocol::Protocol, String> {
     let orig = req.image.base();
     let (iw, ih) = (orig.width() as f32, orig.height() as f32);
-    let (fw, fh) = picker.font_size();
-    let fw = fw.max(1) as f32;
-    let fh = fh.max(1) as f32;
+    let font = picker.font_size();
+    let fw = font.width.max(1) as f32;
+    let fh = font.height.max(1) as f32;
     let inner_w = req.area.width as f32;
     let inner_h = req.area.height as f32;
     if inner_w <= 0.0 || inner_h <= 0.0 {
@@ -741,7 +741,7 @@ pub fn encode_image(
 
     if picker.protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks {
         let font = picker.font_size();
-        let font = (font.0.max(1), font.1.max(1));
+        let font = (font.width.max(1), font.height.max(1));
         let proto_area = protocol_cell_area(crop_w, crop_h, req.area, font);
         // Keep ~2x supersampling relative to the final halfblock pixel grid.
         let target_w = (proto_area.width as f32 * 2.0).max(1.0);
@@ -757,7 +757,8 @@ pub fn encode_image(
             crop_w,
             crop_h,
         );
-        let halfblocks = Halfblocks::new(cropped, proto_area).map_err(|e| e.to_string())?;
+        let halfblocks =
+            Halfblocks::new(cropped, proto_area.into()).map_err(|e| e.to_string())?;
         return Ok(Protocol::Halfblocks(halfblocks));
     }
 
@@ -784,7 +785,7 @@ pub fn encode_image(
         _ => ratatui_image::Resize::Scale(None),
     };
     picker
-        .new_protocol(cropped, req.area, resize)
+        .new_protocol(cropped, req.area.into(), resize)
         .map_err(|e| e.to_string())
 }
 

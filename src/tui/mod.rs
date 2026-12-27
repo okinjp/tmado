@@ -2367,7 +2367,7 @@ mod tests {
 
         let inner = Rect::new(0, 0, 58, 18);
         let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
-        let mut render = |app: &mut App| -> Result<Rect> {
+        let mut render = |app: &mut App| -> Result<ratatui::layout::Size> {
             terminal.draw(|f| {
                 app.render_image_preview(
                     f,
@@ -2377,7 +2377,7 @@ mod tests {
             })?;
             app.preview_image
                 .as_ref()
-                .map(|p| p.area())
+                .map(|p| p.size())
                 .ok_or_else(|| anyhow::anyhow!("no protocol rendered"))
         };
 
@@ -4288,16 +4288,23 @@ mod tests {
 
         let sixel = Protocol::Sixel(Sixel {
             data: "sixel".to_string(),
-            area: image_rect,
+            size: image_rect.into(),
             is_tmux: false,
         });
-        let kitty = Protocol::Kitty(Kitty::new(image.clone(), image_rect, 7, false)?);
+        let kitty = Protocol::Kitty(Kitty::new(
+            image.clone(),
+            image_rect.into(),
+            7,
+            false,
+            false,
+            false,
+        )?);
         for (protocol, expect_row_anchors) in [
             (sixel, false),
             (
                 Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 {
                     data: "iterm".to_string(),
-                    area: image_rect,
+                    size: image_rect.into(),
                     is_tmux: false,
                 }),
                 false,
