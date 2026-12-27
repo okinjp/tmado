@@ -42,13 +42,13 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
                 let parser = session.parser.lock().unwrap();
                 parser.screen().size()
             };
-            if current_size != (rows, cols) {
+            if current_size.0.get() != rows || current_size.1.get() != cols {
                 let _ = session.resize(rows, cols);
             }
             let parser = session.parser.lock().unwrap();
             let screen = parser.screen();
-            let visible_rows = rows.min(screen.size().0);
-            let visible_cols = cols.min(screen.size().1);
+            let visible_rows = rows.min(screen.size().0.get());
+            let visible_cols = cols.min(screen.size().1.get());
 
             let mut lines = Vec::new();
             for y in 0..visible_rows {

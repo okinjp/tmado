@@ -1,6 +1,7 @@
 use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::Write;
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,7 +34,9 @@ impl TerminalSession {
         let child = pty_pair.slave.spawn_command(cmd)?;
         let writer = pty_pair.master.take_writer()?;
 
-        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 1000)));
+        let rows_nz = NonZeroU16::new(rows.max(1)).expect("rows is at least 1");
+        let cols_nz = NonZeroU16::new(cols.max(1)).expect("cols is at least 1");
+        let parser = Arc::new(Mutex::new(Parser::new(rows_nz, cols_nz, 1000)));
         let parser_clone = Arc::clone(&parser);
         let mut reader = pty_pair.master.try_clone_reader()?;
         let output_version = Arc::new(AtomicU64::new(0));
@@ -73,7 +76,10 @@ impl TerminalSession {
             pixel_height: 0,
         })?;
         let mut parser = self.parser.lock().unwrap();
-        parser.set_size(rows, cols);
+        parser.set_size(
+            NonZeroU16::new(rows.max(1)).expect("rows is at least 1"),
+            NonZeroU16::new(cols.max(1)).expect("cols is at least 1"),
+        );
         Ok(())
     }
 
@@ -163,9 +169,11 @@ mod tests {
     fn test_resize_updates_parser_size() -> Result<()> {
         let dir = tempdir()?;
         let session = TerminalSession::new("exec sleep 1", dir.path(), 5, 20)?;
-        assert_eq!(session.parser.lock().unwrap().screen().size(), (5, 20));
+        let size = session.parser.lock().unwrap().screen().size();
+        assert_eq!((size.0.get(), size.1.get()), (5, 20));
         session.resize(12, 40)?;
-        assert_eq!(session.parser.lock().unwrap().screen().size(), (12, 40));
+        let size = session.parser.lock().unwrap().screen().size();
+        assert_eq!((size.0.get(), size.1.get()), (12, 40));
         Ok(())
     }
 

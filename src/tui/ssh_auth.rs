@@ -1,4 +1,5 @@
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use std::num::NonZeroU16;
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
@@ -72,7 +73,11 @@ impl AuthSession {
 impl AuthDisplay {
     pub fn new() -> Self {
         Self {
-            parser: vt100::Parser::new(12, 78, 1000),
+            parser: vt100::Parser::new(
+                NonZeroU16::new(12).expect("rows"),
+                NonZeroU16::new(78).expect("cols"),
+                1000,
+            ),
             close_rect: None,
             destination: String::new(),
         }
@@ -91,18 +96,18 @@ impl AuthDisplay {
                 {
                     AuthInput::Cancel
                 } else if key.code == KeyCode::PageUp {
-                    let (rows, _) = self.parser.screen().size();
-                    self.parser
-                        .set_scrollback(self.parser.screen().scrollback() + rows as usize);
+                    let rows = usize::from(self.parser.screen().size().0.get());
+                    let next = self.parser.screen().scrollback() + rows;
+                    self.parser.screen_mut().set_scrollback(next);
                     AuthInput::None
                 } else if key.code == KeyCode::PageDown {
-                    let (rows, _) = self.parser.screen().size();
-                    self.parser.set_scrollback(
-                        self.parser
-                            .screen()
-                            .scrollback()
-                            .saturating_sub(rows as usize),
-                    );
+                    let rows = usize::from(self.parser.screen().size().0.get());
+                    let next = self
+                        .parser
+                        .screen()
+                        .scrollback()
+                        .saturating_sub(rows);
+                    self.parser.screen_mut().set_scrollback(next);
                     AuthInput::None
                 } else {
                     super::key_to_bytes(*key)
@@ -145,7 +150,10 @@ impl AuthDisplay {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        self.parser.set_size(inner.height, inner.width);
+        self.parser.set_size(
+            NonZeroU16::new(inner.height.max(1)).expect("height"),
+            NonZeroU16::new(inner.width.max(1)).expect("width"),
+        );
         f.render_widget(Paragraph::new(self.parser.screen().contents()), inner);
     }
 }

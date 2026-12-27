@@ -2,6 +2,7 @@ use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::fs;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -57,7 +58,11 @@ impl TuiSession {
 
         let writer = pair.master.take_writer()?;
         let mut reader = pair.master.try_clone_reader()?;
-        let parser = Arc::new(Mutex::new(Parser::new(30, 100, 0)));
+        let parser = Arc::new(Mutex::new(Parser::new(
+            NonZeroU16::new(30).expect("rows"),
+            NonZeroU16::new(100).expect("cols"),
+            0,
+        )));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let parser_clone = Arc::clone(&parser);
         let raw_clone = Arc::clone(&raw);
