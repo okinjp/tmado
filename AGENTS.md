@@ -37,6 +37,7 @@ src/
   main.rs            CLI 引数解析、OneDrive 認証 CLI、TUI 起動
   core/
     mod.rs           StorageBackend trait、共通型、転送 session trait
+    image_format.rs  画像プレビュー対応形式の共通定義・判定
     transfer.rs      URI/tab 宛て転送コーディネーター、衝突検証、排他書き込み
     local.rs         Local バックエンド、symlink 親の同一性検証付き転送書き込み
     ssh.rs           OpenSSH + SFTP v3 バックエンド、タスク単位転送 session、認証ブリッジ、監視ヘルパー

@@ -821,6 +821,18 @@ mod tests {
     }
 
     #[test]
+    fn test_avif_external_previewer_example_is_valid() {
+        let mut config = cfg(
+            "avif",
+            &["*.avif", "*.AVIF"],
+            "magick avif:{input} png:{out}",
+        );
+        config.output = PreviewerOutput::Image;
+        config.timeout_ms = Some(15000);
+        assert_eq!(config.validation_error(), None);
+    }
+
+    #[test]
     fn test_registry_trust_priority_override_and_auto_modes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let user_path = dir.path().join("config.toml");

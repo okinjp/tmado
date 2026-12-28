@@ -5018,12 +5018,7 @@ impl App {
                         Err(e) => PreviewData::Text(format!("Failed to list directory: {}", e)),
                     },
                     Ok(meta) => {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_lowercase();
-                        if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                        if crate::core::image_format::is_image_preview(&path) {
                             if let Some(limit) =
                                 ssh_max_download.filter(|limit| *limit > 0 && meta.size > *limit)
                             {
@@ -5038,6 +5033,8 @@ impl App {
                                         if token.is_cancelled() {
                                             return;
                                         }
+                                        let image_format =
+                                            crate::core::image_format::image_format_for_path(&path);
                                         if let Some(service) = service {
                                             let cache_key = ImageCacheKey::new_scoped(
                                                 scope.clone(),
@@ -5056,10 +5053,11 @@ impl App {
                                             service.request_decode(req).await;
                                             return;
                                         }
-                                        match crate::tui::preview_service::decode_image_bytes(
+                                        match crate::tui::preview_service::decode_image_bytes_with_format(
                                             &raw_data,
                                             settings.max_pixels,
                                             settings.max_dimension,
+                                            image_format,
                                         ) {
                                             Ok(img) => PreviewData::Image(img),
                                             Err(e) => PreviewData::Text(e),
@@ -5654,12 +5652,7 @@ impl App {
     }
 
     pub fn is_image_file(&self, path: &Path) -> bool {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str())
+        crate::core::image_format::is_image_preview(path)
     }
 
     pub fn is_archive_file(&self, path: &Path) -> bool {

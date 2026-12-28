@@ -190,6 +190,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
 - 端末監視は `notify` によりカレントディレクトリを監視し、300ms デバウンスで `FileChanged` イベントを送る。変更時は一覧をリフレッシュする。
 - プレビュー読み込みはデバウンス付きバックグラウンドタスクで行い、選択変更時は `CancellationToken` で古いタスクをキャンセルする。結果適用時に現在の選択パスと一致するか確認する。
 - 画像プレビュー:
+  - `src/core/image_format.rs` が拡張子・デコーダ可否の共通判定を持つ。`image` crate の `from_extension` と `reading_enabled` を使うため、TUI・リモートプレビュー・FileInfo・テストで対応形式がずれない。`image` は default features ではなく AVIF エンコーダを除いたデコーダ feature を明示し、`ratatui-image` の `image-defaults` も外している。AVIF は組み込み対象外で README / 設定サンプルの外部プレビュー設定例（ImageMagick 等）で扱う。アニメーション再生・HEIC/HEIF・SVG も対象外。
   - `original_image` を保持し、ズーム・パン・スケールモード・背景を適用してクロップした画像をプロトコル別にエンコードする。
   - 描画キャッシュ (`PreviewRenderKey`) により、ズーム・パン・サイズ・画像が変わらない場合は再エンコードしない。
   - ポップアップ表示中は画像を隠し、復帰時は画像プロトコルを再送するとともに画面全体の通常セルを強制再描画する。画像プロトコルの Skip セルは維持し、端末全体の消去は行わない。

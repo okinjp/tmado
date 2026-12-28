@@ -355,7 +355,7 @@ fingerprint が変わり、再度 Yes/No を確認する。
 - 既存の `image` デコーダでデコードし、`max_pixels` / `max_dimension` を適用
 - 既存の画像キャッシュ・プロトコル描画（Sixel / Kitty / iTerm2 / Halfblocks）・
   ズーム・パンへ接続する
-- 対応形式は既存のラスター画像デコーダ範囲とする（SVG 等は対象外）
+- 対応形式は既存のラスター画像デコーダ範囲（AVIF / SVG / HEIC 等は組み込み対象外。AVIF は外部プレビュー設定例を参照）とする
 
 ## リモートバックエンド
 

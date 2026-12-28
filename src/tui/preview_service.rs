@@ -509,9 +509,10 @@ async fn run_decode_worker(inner: Arc<Inner>) {
         let kind = req.kind;
         let max_pixels = req.max_pixels;
         let max_dimension = req.max_dimension;
+        let format = crate::core::image_format::image_format_for_path(&req.path);
         let bytes = req.bytes;
         let result = match tokio::task::spawn_blocking(move || {
-            decode_image_bytes(&bytes, max_pixels, max_dimension)
+            decode_image_bytes_with_format(&bytes, max_pixels, max_dimension, format)
         })
         .await
         {
@@ -681,9 +682,31 @@ pub fn decode_image_bytes(
     max_pixels: u64,
     max_dimension: u32,
 ) -> Result<DynamicImage, String> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
+    decode_image_bytes_with_format(bytes, max_pixels, max_dimension, None)
+}
+
+fn image_reader_for_bytes(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+) -> Result<image::ImageReader<Cursor<&[u8]>>, String> {
+    let reader = match format {
+        Some(format) => image::ImageReader::with_format(Cursor::new(bytes), format),
+        None => image::ImageReader::new(Cursor::new(bytes)),
+    };
+    // Prefer magic-byte detection when available, while retaining the
+    // extension hint for formats without a reliable signature (for example TGA).
+    reader
         .with_guessed_format()
-        .map_err(|e| format!("Failed to load image: {}", e))?;
+        .map_err(|e| format!("Failed to load image: {}", e))
+}
+
+pub fn decode_image_bytes_with_format(
+    bytes: &[u8],
+    max_pixels: u64,
+    max_dimension: u32,
+    format: Option<image::ImageFormat>,
+) -> Result<DynamicImage, String> {
+    let reader = image_reader_for_bytes(bytes, format)?;
     let (width, height) = reader
         .into_dimensions()
         .map_err(|e| format!("Failed to load image: {}", e))?;
@@ -697,9 +720,7 @@ pub fn decode_image_bytes(
             max_pixels as f64 / 1_048_576.0
         ));
     }
-    let mut image = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("Failed to load image: {}", e))?
+    let mut image = image_reader_for_bytes(bytes, format)?
         .decode()
         .map_err(|e| format!("Failed to load image: {}", e))?;
     if max_dimension > 0 && (image.width() > max_dimension || image.height() > max_dimension) {
@@ -1081,6 +1102,69 @@ mod tests {
         assert!(cache.lookup(&key1).is_some());
         assert!(cache.lookup(&key3).is_some());
         assert_eq!(cache.total_bytes(), 800);
+    }
+
+    #[test]
+    fn test_supported_image_formats_decode() {
+        use crate::core::image_format::is_image_preview;
+        use image::ImageFormat;
+
+        let mut tested = Vec::new();
+        for format in ImageFormat::all() {
+            if !format.reading_enabled() || !format.writing_enabled() {
+                continue;
+            }
+            let image = if format == ImageFormat::Farbfeld {
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
+                    4,
+                    3,
+                    image::Rgba([1000u16, 2000, 3000, 65535]),
+                ))
+            } else if format == ImageFormat::OpenExr {
+                DynamicImage::ImageRgba32F(image::ImageBuffer::from_pixel(
+                    4,
+                    3,
+                    image::Rgba([0.2f32, 0.4, 0.6, 1.0]),
+                ))
+            } else if format == ImageFormat::Hdr {
+                DynamicImage::ImageRgb32F(image::ImageBuffer::from_pixel(
+                    4,
+                    3,
+                    image::Rgb([0.2f32, 0.4, 0.6]),
+                ))
+            } else {
+                let mut image = DynamicImage::new_rgba8(4, 3);
+                for (x, y, pixel) in image.as_mut_rgba8().unwrap().enumerate_pixels_mut() {
+                    *pixel = image::Rgba([(x * 60) as u8, (y * 80) as u8, 120, 255]);
+                }
+                image
+            };
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut bytes), format)
+                .unwrap_or_else(|error| panic!("failed to encode {format:?}: {error}"));
+            let decoded = decode_image_bytes_with_format(&bytes, 100, 32, Some(format))
+                .unwrap_or_else(|error| panic!("failed to decode {format:?}: {error}"));
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                (4, 3),
+                "unexpected dimensions for {format:?}"
+            );
+            let ext = format.extensions_str()[0];
+            assert!(
+                is_image_preview(std::path::Path::new(&format!("sample.{ext}"))),
+                "format {format:?} ({ext}) is not classified as an image"
+            );
+            tested.push(format);
+        }
+        for format in [
+            ImageFormat::Tiff,
+            ImageFormat::WebP,
+            ImageFormat::Qoi,
+            ImageFormat::OpenExr,
+        ] {
+            assert!(tested.contains(&format), "missing {format:?}");
+        }
     }
 
     #[test]

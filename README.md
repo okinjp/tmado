@@ -29,6 +29,8 @@ tmado は Rust で実装されたターミナル向けファイルマネージ�
 
 ![earth.jpg の画像プレビュー](docs/screenshots/image-preview.png)
 
+組み込みの画像プレビューは `image` デコーダで読み取れる形式に対応します。`png` / `apng`、`jpg` / `jpeg` / `jfif`、`gif`、`webp`、`bmp`、`ico`、`tiff` / `tif`、`tga`、`qoi`、`pnm`（`pbm` / `pgm` / `ppm` / `pam`）、`hdr`、`exr`、`ff` が対象です。アニメーション再生には対応せず、静止画として表示します。AVIF、HEIC/HEIF、SVG は組み込みでは未対応です。AVIF は外部プレビュー設定で対応できます（後述の `[[previewers]]` 例を参照）。
+
 ### 重複ファイル検索
 
 ![重複ファイル検索画面](docs/screenshots/duplicates.png)
@@ -459,6 +461,16 @@ name = "pdf"
 match = ["*.pdf"]
 output = "image"
 command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
+
+# AVIF is not built in; delegate conversion to an installed tool.
+# Remote {input}/{out} paths have no extension, so ImageMagick coder prefixes
+# are used. Raise per-rule timeout_ms if conversion is slow.
+[[previewers]]
+name = "avif"
+match = ["*.avif", "*.AVIF"]
+output = "image"
+timeout_ms = 15000
+command = "magick avif:{input} png:{out}"
 
 [input]
 refresh_alt_key = "F5"

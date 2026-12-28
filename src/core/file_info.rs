@@ -172,12 +172,13 @@ impl FileInfo {
 }
 
 fn file_extension_kind(path: &std::path::Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" => Some("image"),
-        "zip" | "tar" | "gz" | "tgz" => Some("archive"),
-        _ => None,
+    if crate::core::image_format::is_image_preview(path) {
+        return Some("image");
     }
+    if crate::core::archive::is_archive_preview(path) {
+        return Some("archive");
+    }
+    None
 }
 
 pub fn sanitize_display(value: &str) -> String {
@@ -373,5 +374,22 @@ mod tests {
         assert!(!lines.contains("Permissions / Ownership"));
         assert!(!lines.contains("Filesystem"));
         assert!(lines.contains("Backend     : OneDrive"));
+    }
+
+    #[test]
+    fn test_file_extension_kind_uses_shared_archive_detection() {
+        for path in ["a.zip", "a.tar.zst", "a.txz", "a.tar.bz2"] {
+            let info = FileInfo {
+                path: PathBuf::from(path),
+                kind: FileKind::File,
+                ..FileInfo::default()
+            };
+            assert!(
+                info.display_lines("Local")
+                    .join("\n")
+                    .contains("Regular file (archive)"),
+                "{path}"
+            );
+        }
     }
 }

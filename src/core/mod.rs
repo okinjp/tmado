@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod duplicate;
 pub mod file_info;
+pub mod image_format;
 pub mod local;
 pub mod onedrive;
 pub mod paths;

@@ -62,6 +62,14 @@
 # match = ["*.pdf"]
 # output = "image"
 # command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
+#
+# AVIF is not built in; delegate conversion to ImageMagick 7.
+# [[previewers]]
+# name = "avif"
+# match = ["*.avif", "*.AVIF"]
+# output = "image"
+# timeout_ms = 15000
+# command = "magick avif:{input} png:{out}"
 
 # --- Input / Tasks ---
 # [input]

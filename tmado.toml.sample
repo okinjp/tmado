@@ -119,6 +119,15 @@ timeout_ms = 5000
 # match = ["*.pdf"]
 # output = "image"
 # command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
+#
+# AVIF is not built in; delegate conversion to ImageMagick 7 (coder prefixes
+# handle extensionless remote temp paths).
+# [[previewers]]
+# name = "avif"
+# match = ["*.avif", "*.AVIF"]
+# output = "image"
+# timeout_ms = 15000
+# command = "magick avif:{input} png:{out}"
 
 [input]
 # Alternate refresh key in addition to fixed `R` ("none" disables it)

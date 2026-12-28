@@ -2361,12 +2361,7 @@ mod tests {
         let mut image_count = 0;
         for entry in std::fs::read_dir(&fixture_dir)? {
             let path = entry?.path();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+            if !crate::core::image_format::is_image_preview(&path) {
                 continue;
             }
             assert!(std::fs::metadata(&path)?.len() < 1_048_576);
