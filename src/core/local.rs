@@ -806,6 +806,7 @@ impl StorageBackend for LocalBackend {
             .await??;
             Ok(result)
         }
+        // WORKAROUND(#42): Android and other platforms fall back to non-atomic move handling.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (src, dest);

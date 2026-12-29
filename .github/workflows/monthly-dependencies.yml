@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 concurrency:
   group: monthly-dependency-pr
@@ -40,6 +41,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.MONTHLY_DEPS_TOKEN }}
+          REPO_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -53,6 +55,18 @@ jobs:
           merged=""
           skipped=""
           manual=""
+
+          # List open workaround issues via the workflow token (issues: read).
+          if workaround_issues="$(GH_TOKEN="${REPO_TOKEN}" gh issue list --state open --label workaround --limit 100 \
+            --json number,title,url \
+            --jq '.[] | "- [ ] #\(.number) \(.title) (\(.url))' )"; then
+            if [[ -z "${workaround_issues}" ]]; then
+              workaround_issues="_None_"
+            fi
+          else
+            echo "::warning::Failed to list open workaround issues."
+            workaround_issues="_Failed to list open workaround issues._"
+          fi
 
           # Merge open minor/patch Dependabot PRs in the same repository.
           # Major and other ungrouped PRs stay open for manual review.
@@ -110,6 +124,11 @@ jobs:
             git commit -m "chore: monthly dependency updates ${month}"
           fi
 
+          {
+            echo "## Open workaround issues"
+            echo "${workaround_issues}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
           if [[ "$(git rev-parse HEAD)" == "${base_sha}" ]] && git diff --quiet; then
             if [[ -n "${skipped}" ]]; then
               {
@@ -133,9 +152,13 @@ jobs:
           ## Manual updates
           ${manual:-_None_}
 
+          ## Open workaround issues
+          ${workaround_issues}
+
           ## Manual follow-up
           - [ ] Review major dependency updates separately.
           - [ ] Review external tools (OpenSSH, rclone) outside this repository.
+          - [ ] Review open workaround issues and confirm whether their removal/review conditions are met.
           EOF
 
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"

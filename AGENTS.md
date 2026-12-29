@@ -197,10 +197,11 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - 作業単位（機能・設計・修正）ごとにブランチを分け、コミット履歴から変更内容を追えるようにする。
 - `main` / `master` へのマージはメンテナーが行う。作業ブランチから直接マージしない。
 - 仕様変更は設計ドキュメント、実装、テスト、設定サンプル、README/AGENTS を同じ変更単位で揃える。
+- リリース前に open な `workaround` Issue を確認し（`gh issue list --label workaround --state open`）、解除・再検討の条件に該当するものがないか確認する。
 - `v*` タグを push すると `.github/workflows/release.yml` が先に `cargo test --release --locked`（`CARGO_BUILD_JOBS=1`）を実行し、成功後に Linux amd64 / arm64 のリリースアーカイブと `SHA256SUMS` を生成して GitHub Release に添付します。同じタグでは build 成功後に `cargo publish --locked` で crates.io へも自動 publish します（リポジトリ secret `CARGO_REGISTRY_TOKEN` が必要、公開済みバージョンはスキップ）。タグ名 `vX.Y.Z` と `Cargo.toml` の version が一致している必要があります。
 - 既存機能・設定・Action の後方互換を維持する。互換性を壊す変更が必要な場合は、理由と移行方針をドキュメント化する。
 - `.github/workflows/` の Action はフル SHA に固定し、更新は Dependabot（`.github/dependabot.yml`）または月次統合 workflow で行う。Action を追加する場合はリポジトリ設定の allowed actions にも追加する。
-- `.github/workflows/monthly-dependencies.yml` は月次レビュー日に未マージの Dependabot minor/patch グループ PR と `dtolnay/rust-toolchain@stable` の SHA 更新を1つの PR にまとめる（手動実行は `workflow_dispatch`）。major 更新やその他の未グループ PR は自動統合せず、PR 本文または workflow summary に手動確認項目として残す。実行には Contents と Pull requests の write 権限を持つ fine-grained PAT を `MONTHLY_DEPS_TOKEN` secret に設定する必要がある。マージコンフリクトも自動解決しない。
+- `.github/workflows/monthly-dependencies.yml` は月次レビュー日に未マージの Dependabot minor/patch グループ PR と `dtolnay/rust-toolchain@stable` の SHA 更新を1つの PR にまとめる（手動実行は `workflow_dispatch`）。major 更新やその他の未グループ PR は自動統合せず、PR 本文または workflow summary に手動確認項目として残す。open な `workaround` Issue の一覧も PR 本文と workflow summary に出力する。実行には Contents と Pull requests の write 権限を持つ fine-grained PAT を `MONTHLY_DEPS_TOKEN` secret に設定する必要がある（`workaround` Issue の読み取りには GitHub Actions のトークンを使う）。マージコンフリクトも自動解決しない。
 - コミット前に `cargo test` と `cargo build` を実行し、可能なら `cargo build --release` も確認する。
 - ユーザー向けドキュメントと開発者向けドキュメントの責務を混在させない（ユーザー向けは `README.md`、開発者向けは本ファイルと `GEMINI.md`、設計詳細は `docs/`）。
 
@@ -242,7 +243,8 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - Terminal/Edit 開始時のプレースホルダ、起動時 SSH 接続メッセージは未実装
 - v0.1.4 は単一ワークスペース固定で、タブ UI と `tab://` は無効（将来設計は `docs/tabs-design.md`）。URI（`ssh://` / `od://` / `rc://`）宛ての Copy/Move は共通コーディネーターを使用し、転送先は Local / SSH / rclone / OneDrive に対応。rclone は一時ファイル + `moveto` の best-effort で原子的 no-clobber 保証なし、OneDrive は upload session の `conflictBehavior=fail` / `If-Match` / `deferCommit` + 明示コミット / 中止時 `DELETE` を使うが、session 作成後の同時変更や最終応答喪失に対する完全な原子性は Graph が保証しない。URI 宛ての sudo は拒否し、Action の `overwrite` 設定は自動適用せず衝突画面で解決する。通常パス Action は従来のバックエンド操作と PTY sudo を維持し、SSH/SFTP v3 の上書きは親ディレクトリ置換を原子的に防げない
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
-- Windows は未対応。macOS と Android (Termux) は CI でビルド・テストを検証します
-- `ratatui-image` は Android で利用できない `rustix::shm` を 12.x が参照するため 11.1 系に固定しています
+- Windows は未対応。Linux は CI でテストとビルド、macOS は Intel runner でテストと Apple Silicon 向けクロスビルド、Android (Termux) は `aarch64-linux-android` のクロスビルドのみ検証します（#39, #40）
+- `ratatui-image` は Android で利用できない `rustix::shm` を 12.x が参照するため 11.1 系に固定しています（#41）
+- 一時的な回避策・プラットフォーム制約は GitHub Issue の `workaround` ラベルで管理します（`is:issue is:open label:workaround`）。コード・CI の該当箇所には `WORKAROUND(#NN)` コメントを置き、詳細は Issue を参照します
 - 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）
 - 一部の設計ドキュメントに実装状況とズレた記述が残っている（リリース前に更新する）

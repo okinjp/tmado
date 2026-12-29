@@ -148,7 +148,7 @@ OneDrive / rclone 宛ての上書き・別名保存は backend の制約に従�
 - rclone は宛先内の一時ファイル `.tmado-part-<pid>-<seq>.tmp` に `rcat` し、完了時に `moveto` する。abort は子プロセスを kill し一時ファイル削除を best-effort で試みる。転送元はタスク単位の持続 `rclone cat` 子プロセスで範囲読み取りする。
 - SSH 転送はタスク単位の `SshTransferSession` が最大 16 個の持続 read handle と最大 2 本の idle writer 接続を所有する。接続が不要になった時点で close / kill し、connect / open / read / write 中のキャンセルは子プロセスグループを kill する。排他作成の `abort` は close と remove をそれぞれ最大 1 秒で試した後に接続を kill し、途中ファイルを削除する。上書き途中の `abort` は部分ファイルを残す。
 - rclone の全子プロセスは `ChildGuard` + `kill_on_drop` とキャンセル時の kill + wait で終了する。SSH watcher、外部プレビュー、BulkAction の捕捉コマンドもキャンセル・ドロップ時に子プロセスを終了する。OneDrive のコピー監視はキャンセルで HTTP 待機と監視 sleep を中断する。
-- Local 同士の単一項目 Move は Linux の `renameat2(RENAME_NOREPLACE)` を試し、`EXDEV` / 未対応等では通常転送へフォールバックする。その他の組合せはストリームコピーし、全コピー成功後に size / modified / type を再確認してから、コピー済み項目だけを子から非再帰削除する。削除中の失敗・キャンセルでは移動元の一部が残る。
+- Local 同士の単一項目 Move は Linux の `renameat2(RENAME_NOREPLACE)` と macOS の `renameatx_np(RENAME_EXCL)` を試し、`EXDEV` / 未対応等では通常転送へフォールバックする。Android (Termux) を含むその他の OS では原子的 no-replace 移動が未実装で、常に通常転送へフォールバックする（#42）。その他の組合せはストリームコピーし、全コピー成功後に size / modified / type を再確認してから、コピー済み項目だけを子から非再帰削除する。削除中の失敗・キャンセルでは移動元の一部が残る。
 - Move で skip した項目とその祖先は元に残す。`TaskData::FileOperation { operation, completed, skipped, errors }` の `skipped` にスキップした移動元を記録し、完了メッセージと Task Details に件数・一覧を表示する。errors も skipped も空のときだけ単純成功表示とする。
 - 失敗・キャンセル時は転送元を削除せず、排他作成途中の不完全ファイルは `abort` で削除する。それ以前に完了したファイル・ディレクトリ、上書き途中のファイルは残ることがある。
 - 転送先が URI の Copy / Move は `execute_backend_operation` から共通 coordinator に入り、宛先 backend / path を Task 登録時に固定する。URI 宛ての elevated は拒否する。Action の `overwrite=true` は自動上書きに使わず、衝突は確認画面で明示選択する。

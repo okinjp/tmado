@@ -1,0 +1,53 @@
+name: 質問・使い方
+description: 設定や操作方法についての質問
+title: "[Question] "
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        バグの可能性がある場合は「バグ報告」テンプレートを利用してください。認証情報やトークンなどの機密情報は記載しないでください。
+  - type: textarea
+    id: question
+    attributes:
+      label: 質問内容
+      description: 知りたいことを簡潔に記載してください
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 状況・試したこと
+      description: 実現したいこと、試した操作や設定、結果など
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境
+      description: バージョン、OS / アーキテクチャ、端末、バックエンドなど
+      placeholder: |
+        - tmado version:
+        - OS / arch:
+        - terminal:
+        - backend:
+    validations:
+      required: false
+  - type: textarea
+    id: config
+    attributes:
+      label: 関連する設定
+      description: 関係する設定キーや Action 定義など（秘密情報は除去）
+      render: toml
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 確認済み
+      options:
+        - label: README と `tmado.toml.sample` を確認した
+          required: true
+        - label: 既存の Issue を検索した
+          required: true

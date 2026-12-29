@@ -1,0 +1,48 @@
+name: ドキュメント改善
+description: README・開発者ガイド・設計ドキュメントの誤りや不足を報告する
+title: "[Docs] "
+labels:
+  - documentation
+body:
+  - type: markdown
+    attributes:
+      value: |
+        利用者向けは `README.md`、開発者向けは `AGENTS.md` / `GEMINI.md`、設計詳細は `docs/` が対象です。
+  - type: input
+    id: target
+    attributes:
+      label: 対象ファイル・見出し
+      description: 該当するファイル名や見出し、リンク
+      placeholder: "例: README.md の設定表 / docs/backend-transfer-design.md"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 問題点
+      description: 誤っている内容、古くなっている箇所、不足している情報
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: 改善案
+      description: どのように記載すべきか、追加したい情報
+    validations:
+      required: false
+  - type: textarea
+    id: additional
+    attributes:
+      label: 追加情報
+      description: 関連する実装・Issue・PR へのリンクなど
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 確認済み
+      options:
+        - label: 既存の Issue を検索した
+          required: true
+        - label: 現在の実装と照らし合わせて確認した
+          required: false

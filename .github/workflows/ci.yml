@@ -64,6 +64,7 @@ jobs:
 
   macos-test:
     name: macos-test
+    # WORKAROUND(#39): Use the Intel runner and cross-build Apple Silicon to avoid macOS arm64 runner queue delays.
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,8 +82,10 @@ jobs:
 
   android-termux:
     name: android-termux
+    # WORKAROUND(#40): Build-only verification; the NDK and API pins below are tracked in this issue.
     runs-on: ubuntu-latest
     env:
+      # WORKAROUND(#40): Pinned NDK / API level for the build-only Android CI job.
       ANDROID_NDK_VERSION: "27.3.13750724"
       ANDROID_API_LEVEL: "24"
     steps:
