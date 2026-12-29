@@ -1,6 +1,7 @@
 use crate::core::{
-    config::TaskConfig, ssh::SshConnectionSpec, BackendOperationKind, FileOperationArgs,
-    ProgressUpdate, StorageBackend, StorageLocation, TaskData,
+    config::TaskConfig, duplicate::SmartMarkCriterion, ssh::SshConnectionSpec,
+    BackendOperationKind, FileOperationArgs, ProgressUpdate, StorageBackend, StorageLocation,
+    TaskData,
 };
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
@@ -26,8 +27,8 @@ pub enum TaskKind {
         paths: Vec<PathBuf>,
     },
     SmartMark {
-        paths: Vec<PathBuf>,
-        leave_newest: bool,
+        groups: Vec<Vec<PathBuf>>,
+        criterion: SmartMarkCriterion,
     },
     Terminal {
         path: PathBuf,
@@ -551,7 +552,7 @@ pub fn spawn_core_task<F, Fut>(
                             format!("Deleted {} file(s), {} failed", deleted.len(), errors.len())
                         }
                     }
-                    TaskData::SmartMark { marks } => {
+                    TaskData::SmartMark { marks, .. } => {
                         format!("Marked {} file(s)", marks.len())
                     }
                 };

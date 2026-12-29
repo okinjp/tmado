@@ -1,6 +1,6 @@
 use crate::tui::app::{App, Focus, InputMode, SortBy, SortDirection, ViewMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::marquee::MarqueeConfig;
+use crate::tui::marquee::{render_scrolling_text, MarqueeConfig};
 use crate::tui::ui::truncate_end_width;
 use crate::tui::utils::format_size;
 use anyhow::Result;
@@ -164,28 +164,23 @@ impl Component for ExplorerComponent {
                     name_col_width,
                     viewport
                 );
-                app.explorer_marquee
-                    .sync(now, &marquee_config, key, name_width, viewport);
-                app.explorer_marquee.advance(now, &marquee_config);
                 if viewport == 0 {
                     truncate_end_width(
                         &format!("{}{}", row_data.prefix, row_data.name),
                         name_col_width,
                     )
-                } else if name_width <= viewport {
-                    format!("{}{}", row_data.prefix, row_data.name)
-                } else if marquee_config.enabled {
-                    format!(
-                        "{}{}",
-                        row_data.prefix,
-                        app.explorer_marquee.visible(&row_data.name)
-                    )
                 } else {
-                    format!(
-                        "{}{}",
-                        row_data.prefix,
-                        truncate_end_width(&row_data.name, viewport)
-                    )
+                    let name = render_scrolling_text(
+                        &mut app.explorer_marquee,
+                        now,
+                        &marquee_config,
+                        key,
+                        &row_data.name,
+                        name_width,
+                        viewport,
+                        truncate_end_width,
+                    );
+                    format!("{}{}", row_data.prefix, name)
                 }
             } else {
                 truncate_end_width(

@@ -1,7 +1,7 @@
 use crate::tui::app::{App, Focus, ViewMode};
 use crate::tui::components::preview::render_preview_pane;
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{list_row_at, rect_contains, LIST_WHEEL_STEP};
+use crate::tui::ui::{list_row_at, rect_contains, DoubleClickTracker, LIST_WHEEL_STEP};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
@@ -10,15 +10,15 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use std::time::{Duration, Instant};
-
 pub struct SearchComponent {
-    last_click: Option<(Instant, u16, u16, usize)>,
+    last_click: DoubleClickTracker,
 }
 
 impl SearchComponent {
     pub fn new() -> Self {
-        Self { last_click: None }
+        Self {
+            last_click: DoubleClickTracker::new(),
+        }
     }
 }
 
@@ -179,27 +179,13 @@ impl Component for SearchComponent {
                                 if old_selected != Some(row) {
                                     let _ = app.update_preview().await;
                                 }
-                                let now = Instant::now();
-                                let double = self
-                                    .last_click
-                                    .as_ref()
-                                    .map(|(t, lx, ly, lrow)| {
-                                        *lrow == row
-                                            && *lx == x
-                                            && *ly == y
-                                            && now.duration_since(*t) <= Duration::from_millis(500)
-                                    })
-                                    .unwrap_or(false);
-                                if double {
-                                    self.last_click = None;
+                                if self.last_click.is_double_click(x, y, row) {
                                     if let Some(path) = app.search_results.get(row).cloned() {
                                         if let Err(e) = app.open_search_result_location(path).await
                                         {
                                             return Ok(Message::Error(e.to_string()));
                                         }
                                     }
-                                } else {
-                                    self.last_click = Some((now, x, y, row));
                                 }
                             }
                         } else if rect_contains(detail_rect, x, y) {

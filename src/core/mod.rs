@@ -228,6 +228,7 @@ pub enum TaskData {
     },
     SmartMark {
         marks: Vec<PathBuf>,
+        target_paths: Vec<PathBuf>,
     },
 }
 

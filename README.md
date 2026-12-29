@@ -299,10 +299,30 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 
 #### Guide / Help
 
-- **h / ?**: ヘルプを表示（`Files` / `Preview/Edit` / `Information` の3セクション）
-- **Tab / Shift-Tab / 左 / 右 / 1・2・3 / タブクリック**: セクション切り替え
+- **h / ?**: ヘルプを表示（`Files` / `Preview/Edit` / `Duplicates` / `Information` の4セクション。Information は常に末尾）
+- **Tab / Shift-Tab / 左 / 右 / 1・2・3・4 / タブクリック**: セクション切り替え
+- Duplicates 画面では Help を開くと `Duplicates` セクションを表示
 - **Up / Down / PageUp / PageDown / ホイール**: スクロール
 - Information セクションで **p / Shift-p**: 画像プロトコルを一時切り替え、**Backspace / Reset**: 起動時の検出値へ戻す
+
+#### 重複ファイル画面（Duplicates）
+
+- **Up / Down**: 現在のフォーカス（Groups / Paths）の行移動
+- **Tab**: フォーカス切替（Groups → Paths → Preview）
+- **Space**: Paths フォーカス時、選択パスのマーク切替
+- **A / I**: 選択グループの全マーク / マーク反転
+- **N / O**: SmartMark（最新 / 最古を残す）
+- **L / S**: SmartMark（最長 / 最短パスを残す）
+- SmartMark は Groups フォーカスでは全グループ、Paths フォーカスでは選択グループが対象。グループごとに1件を残し、それ以外をマークする。対象グループの既存マークは置き換える
+- **x**: 全グループのマーク済みファイルを削除（確認あり）
+- **Enter / 右矢印**: Paths フォーカス時、選択ファイルの位置へジャンプ
+- **i**: 選択パスのファイル情報
+- **t**: タスク履歴
+- **R / F5**: ディレクトリとプレビューの更新
+- **Esc**: Explorer へ戻る
+- Paths ペインは選択グループの共通祖先パスを `Common:` 行に表示し、各行は相対パスを表示する。長い共通プレフィックスと選択中パスは自動スクロール表示する
+- **マウス**: Groups / Paths クリック選択、チェックボックス列クリックでマーク、Paths 行ダブルクリックで位置ジャンプ、Preview クリックでフォーカス・ダブルクリックで Edit、ホイールでホバー中のペインをスクロール（フォーカスは奪わない）
+- 重複検索完了時は `Found N duplicate groups`、SmartMark 完了時は `Smart mark: Marked N file(s)` を通知する
 
 #### Search Results 画面
 
@@ -325,7 +345,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 
 #### マウス操作
 
-- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ）
+- **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ、Duplicates Paths では位置へジャンプ）
 - **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）。`.` では Edit が Shell として表示されます
 - **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）
 - **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール / パン。ホバー中のペインをスクロールし、フォーカスは奪いません

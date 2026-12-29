@@ -2166,6 +2166,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_smart_mark_runs_as_task_and_applies_marks() -> Result<()> {
+        use crate::core::duplicate::SmartMarkCriterion;
         use crate::tui::tasks::TaskKind;
         use std::time::{Duration, SystemTime};
 
@@ -2189,9 +2190,12 @@ mod tests {
         .await?;
         app.refresh().await?;
         app.view_mode = ViewMode::Duplicates;
+        app.focus = Focus::DuplicateGroups;
         app.duplicates = vec![("h".to_string(), vec![old.clone(), new.clone()])];
         app.list_state.select(Some(0));
-        app.mark_smart(true).await?;
+        // A stale mark on the keeper must be cleared when SmartMark succeeds.
+        app.marked_paths.insert(new.clone());
+        app.mark_smart(SmartMarkCriterion::KeepNewest).await?;
         assert!(matches!(
             &app.task_manager.tasks()[0].kind,
             TaskKind::SmartMark { .. }
@@ -2206,6 +2210,309 @@ mod tests {
         assert!(app.marked_paths.contains(&old));
         assert!(!app.marked_paths.contains(&new));
         assert_eq!(app.task_manager.tasks()[0].status, TaskStatus::Finished);
+        assert_eq!(
+            app.notifications.current_message(),
+            Some("Smart mark: Marked 1 file(s)")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_smart_mark_scope_criteria_and_mark_replacement() -> Result<()> {
+        use crate::core::duplicate::SmartMarkCriterion;
+        use crate::tui::tasks::TaskKind;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let group_a_old = dir.path().join("a_old.txt");
+        let group_a_new = dir.path().join("a_new.txt");
+        let group_b_old = dir.path().join("b_old.txt");
+        let group_b_new = dir.path().join("b_new.txt");
+        for path in [&group_a_old, &group_a_new, &group_b_old, &group_b_new] {
+            std::fs::write(path, "same")?;
+        }
+        for path in [&group_a_old, &group_b_old] {
+            let old_time = SystemTime::now() - Duration::from_secs(60);
+            std::fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(old_time)?;
+        }
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        app.view_mode = ViewMode::Duplicates;
+        app.focus = Focus::DuplicateGroups;
+        app.duplicates = vec![
+            (
+                "hash_a".to_string(),
+                vec![group_a_old.clone(), group_a_new.clone()],
+            ),
+            (
+                "hash_b".to_string(),
+                vec![group_b_old.clone(), group_b_new.clone()],
+            ),
+        ];
+        app.list_state.select(Some(0));
+        app.path_list_state.select(Some(0));
+
+        app.mark_smart(SmartMarkCriterion::KeepOldest).await?;
+        assert!(matches!(
+            &app.task_manager.tasks()[0].kind,
+            TaskKind::SmartMark { groups, criterion }
+                if groups.len() == 2 && *criterion == SmartMarkCriterion::KeepOldest
+        ));
+        for _ in 0..200 {
+            app.tick_tasks().await;
+            if !app.task_manager.tasks()[0].status.is_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.marked_paths.contains(&group_a_new));
+        assert!(app.marked_paths.contains(&group_b_new));
+        assert!(!app.marked_paths.contains(&group_a_old));
+        assert!(!app.marked_paths.contains(&group_b_old));
+
+        // Paths focus limits SmartMark to the selected group and replaces its
+        // marks without touching another group's marks.
+        app.focus = Focus::DuplicatePaths;
+        app.list_state.select(Some(0));
+        app.mark_smart(SmartMarkCriterion::KeepNewest).await?;
+        assert!(matches!(
+            &app.task_manager.tasks()[1].kind,
+            TaskKind::SmartMark { groups, criterion }
+                if groups.len() == 1 && *criterion == SmartMarkCriterion::KeepNewest
+        ));
+        for _ in 0..200 {
+            app.tick_tasks().await;
+            if !app.task_manager.tasks()[1].status.is_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.marked_paths.contains(&group_a_old));
+        assert!(!app.marked_paths.contains(&group_a_new));
+        assert!(app.marked_paths.contains(&group_b_new));
+        assert!(!app.marked_paths.contains(&group_b_old));
+
+        // L key dispatches the longest-path criterion through the component.
+        app.focus = Focus::DuplicateGroups;
+        let mut duplicate = crate::tui::components::duplicate::DuplicateComponent::new();
+        duplicate
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        assert!(matches!(
+            &app.task_manager.tasks()[2].kind,
+            TaskKind::SmartMark { groups, criterion }
+                if groups.len() == 2 && *criterion == SmartMarkCriterion::KeepLongestPath
+        ));
+        let third_id = app.task_manager.tasks()[2].id;
+        app.cancel_task_by_id(third_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicates_wheel_scrolls_hovered_pane_without_stealing_focus() -> Result<()> {
+        use crate::tui::components::duplicate::DuplicateComponent;
+        use crate::tui::components::Component;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.view_mode = ViewMode::Duplicates;
+        app.duplicates = vec![
+            (
+                "hash_a".to_string(),
+                vec![dir.path().join("a1"), dir.path().join("a2")],
+            ),
+            (
+                "hash_b".to_string(),
+                vec![dir.path().join("b1"), dir.path().join("b2")],
+            ),
+        ];
+        app.list_state.select(Some(0));
+        app.path_list_state.select(Some(0));
+        app.ui_layout.list = Rect::new(0, 0, 40, 20);
+        app.ui_layout.paths = Some(Rect::new(40, 0, 60, 20));
+        app.ui_layout.duplicate_paths_list = Some(Rect::new(41, 2, 58, 17));
+        let mut duplicate = DuplicateComponent::new();
+
+        app.focus = Focus::DuplicatePaths;
+        duplicate
+            .handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 2,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.list_state.selected(), Some(1));
+        assert_eq!(app.path_list_state.selected(), Some(0));
+        assert_eq!(app.focus, Focus::DuplicatePaths);
+
+        app.config.reverse_scroll = true;
+        duplicate
+            .handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 2,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.list_state.selected(), Some(0));
+
+        app.config.reverse_scroll = false;
+        app.focus = Focus::DuplicateGroups;
+        duplicate
+            .handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 50,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.path_list_state.selected(), Some(1));
+        assert_eq!(app.focus, Focus::DuplicateGroups);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_search_completion_notification() -> Result<()> {
+        use crate::core::TaskData;
+        use crate::tui::tasks::{TaskEvent, TaskKind, TaskUpdate};
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        let root = dir.path().to_path_buf();
+        let (id, _) = app.task_manager.add_task(
+            TaskKind::DuplicateSearch { root },
+            "Duplicates".into(),
+            dir.path().to_path_buf(),
+        );
+        app.task_manager.mark_running(id);
+        app.task_manager
+            .sender()
+            .send(TaskEvent {
+                task_id: id,
+                update: TaskUpdate::Finished {
+                    message: "Found 2 duplicate groups".into(),
+                    data: Some(TaskData::Duplicates(vec![])),
+                },
+            })
+            .map_err(|error| anyhow::anyhow!(error))?;
+        app.process_task_events();
+        let notification = app.notifications.current().expect("completion notice");
+        assert_eq!(
+            notification.level,
+            crate::tui::notifications::NotificationLevel::Success
+        );
+        assert_eq!(notification.message, "Found 2 duplicate groups");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicates_prefix_mouse_jump_and_marquee() -> Result<()> {
+        use crate::tui::components::duplicate::DuplicateComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let common = dir
+            .path()
+            .join("a_very_long_common_directory_prefix_for_marquee");
+        let first_dir = common.join("first_subdirectory");
+        let second_dir = common.join("second_subdirectory");
+        std::fs::create_dir_all(&first_dir)?;
+        std::fs::create_dir_all(&second_dir)?;
+        let p1 = first_dir.join("duplicate_filename_with_long_name_alpha.txt");
+        let p2 = second_dir.join("duplicate_filename_with_long_name_beta.txt");
+        std::fs::write(&p1, "dup")?;
+        std::fs::write(&p2, "dup")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.view_mode = ViewMode::Duplicates;
+        app.focus = Focus::DuplicateGroups;
+        app.duplicates = vec![("hash".to_string(), vec![p1.clone(), p2.clone()])];
+        app.list_state.select(Some(0));
+        app.path_list_state.select(Some(0));
+        let mut duplicate = DuplicateComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20))?;
+        terminal.draw(|f| duplicate.draw(f, Rect::new(0, 0, 60, 20), &mut app))?;
+        let header = app
+            .ui_layout
+            .duplicate_paths_header
+            .expect("common prefix header");
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Common:"));
+        assert!(app.duplicate_prefix_marquee.is_animating());
+        assert!(app.marquee_animation_active());
+
+        // Header click is consumed without changing focus or selection.
+        duplicate
+            .handle_event(
+                &Event::Mouse(mouse_left_down(header.x + 1, header.y)),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.focus, Focus::DuplicateGroups);
+        assert_eq!(app.path_list_state.selected(), Some(0));
+
+        // Double-clicking a path row jumps to its location in Explorer.
+        let list = app.ui_layout.duplicate_paths_list.expect("paths list rect");
+        let second_row = list.y + 1;
+        let click = mouse_left_down(list.x + 10, second_row);
+        duplicate
+            .handle_event(&Event::Mouse(click), &mut app)
+            .await?;
+        assert_eq!(app.path_list_state.selected(), Some(1));
+        duplicate
+            .handle_event(&Event::Mouse(click), &mut app)
+            .await?;
+        assert_eq!(app.view_mode, ViewMode::Explorer);
+        assert_eq!(app.current_dir, second_dir);
+        assert_eq!(
+            app.entries
+                .get(app.table_state.selected().unwrap())
+                .map(|entry| entry.path.clone()),
+            Some(p2)
+        );
         Ok(())
     }
 
@@ -3839,7 +4146,15 @@ mod tests {
         assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
         assert!(text.contains("Preview/Edit"));
 
-        let info = Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        let duplicates = Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        guide.handle_event(&duplicates, &mut app).await?;
+        let text = draw(&mut guide, &mut app, &mut terminal)?;
+        assert_eq!(guide.current_section(), GuideSection::Duplicates);
+        assert!(text.contains("Files: Duplicates"));
+        assert!(text.contains("keep longest / shortest path"));
+        assert!(text.contains("[ Mouse ]"));
+
+        let info = Event::Key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         guide.handle_event(&info, &mut app).await?;
         let text = draw(&mut guide, &mut app, &mut terminal)?;
         assert_eq!(guide.current_section(), GuideSection::Information);
@@ -3921,6 +4236,67 @@ mod tests {
         app.show_guide_overlay = true;
         let _ = draw(&mut guide, &mut app, &mut terminal)?;
         assert_eq!(guide.current_section(), GuideSection::PreviewEdit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_guide_duplicates_default_and_section_order() -> Result<()> {
+        use crate::tui::components::guide_overlay::{GuideOverlayComponent, GuideSection};
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        std::fs::write(dir.path().join("file.txt"), "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.view_mode = ViewMode::Duplicates;
+        app.focus = Focus::DuplicateGroups;
+        app.duplicates = vec![(
+            "hash".to_string(),
+            vec![dir.path().join("a.txt"), dir.path().join("b.txt")],
+        )];
+        let mut guide = GuideOverlayComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 50))?;
+        app.show_guide_overlay = true;
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        assert_eq!(guide.current_section(), GuideSection::Duplicates);
+        let sections: Vec<GuideSection> = guide.tab_rects().iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            sections,
+            vec![
+                GuideSection::Files,
+                GuideSection::PreviewEdit,
+                GuideSection::Duplicates,
+                GuideSection::Information,
+            ]
+        );
+        let text = rendered_text(&terminal);
+        assert!(text.contains("[3 Duplicates]"));
+        assert!(text.contains("[4 Information]"));
+        assert!(text.contains("Smart mark"));
+        assert!(text.contains("keep longest / shortest path"));
+
+        // Preview focus inside Duplicates still defaults to Duplicates.
+        app.show_guide_overlay = false;
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        app.focus = Focus::Preview;
+        app.show_guide_overlay = true;
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        assert_eq!(guide.current_section(), GuideSection::Duplicates);
+
+        // Compact labels retain the same order on narrow terminals.
+        let mut narrow = ratatui::Terminal::new(TestBackend::new(40, 12))?;
+        narrow.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&narrow);
+        assert!(text.contains("[1 F]"));
+        assert!(text.contains("[3 D]"));
+        assert!(text.contains("[4 i]"));
         Ok(())
     }
 
@@ -4011,19 +4387,39 @@ mod tests {
         let mut duplicate = DuplicateComponent::new();
         let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30))?;
         terminal.draw(|f| duplicate.draw(f, Rect::new(0, 0, 100, 30), &mut app))?;
-        let paths_rect = app.ui_layout.paths.expect("paths layout");
-        let marker_click = mouse_left_down(paths_rect.x + 2, paths_rect.y + 1);
+        let paths_list = app
+            .ui_layout
+            .duplicate_paths_list
+            .expect("paths list layout");
+        assert!(app.ui_layout.duplicate_paths_header.is_some());
+        let marker_click = mouse_left_down(paths_list.x + 1, paths_list.y);
         duplicate
             .handle_event(&Event::Mouse(marker_click), &mut app)
             .await?;
         assert!(app.marked_paths.contains(&p1));
         assert_eq!(app.focus, Focus::DuplicatePaths);
-        let text_click = mouse_left_down(paths_rect.x + 12, paths_rect.y + 2);
+        let text_click = mouse_left_down(paths_list.x + 12, paths_list.y + 1);
         duplicate
             .handle_event(&Event::Mouse(text_click), &mut app)
             .await?;
         assert_eq!(app.path_list_state.selected(), Some(1));
         assert!(!app.marked_paths.contains(&p2));
+
+        // Wheel scrolling over Groups keeps the current keyboard focus.
+        app.focus = Focus::DuplicatePaths;
+        let groups_rect = app.ui_layout.list;
+        duplicate
+            .handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: groups_rect.x + 2,
+                    row: groups_rect.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut app,
+            )
+            .await?;
+        assert_eq!(app.focus, Focus::DuplicatePaths);
 
         // Quit confirm: outside click does nothing; No cancels; Yes quits.
         app.waiting_to_quit = true;

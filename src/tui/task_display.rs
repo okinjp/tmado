@@ -1,7 +1,17 @@
 use unicode_width::UnicodeWidthStr;
 
+use crate::core::duplicate::SmartMarkCriterion;
 use crate::tui::tasks::{TaskKind, TaskProgress, TaskRecord};
 use crate::tui::ui::{progress_bar, truncate_end_width};
+
+fn smart_mark_criterion_label(criterion: SmartMarkCriterion) -> &'static str {
+    match criterion {
+        SmartMarkCriterion::KeepNewest => "newest",
+        SmartMarkCriterion::KeepOldest => "oldest",
+        SmartMarkCriterion::KeepLongestPath => "longest path",
+        SmartMarkCriterion::KeepShortestPath => "shortest path",
+    }
+}
 
 pub fn compact_task_title(task: &TaskRecord) -> String {
     match &task.kind {
@@ -11,17 +21,11 @@ pub fn compact_task_title(task: &TaskRecord) -> String {
             format!("Search \"{}\"", query)
         }
         TaskKind::DeleteFiles { paths } => format!("Delete {} files", paths.len()),
-        TaskKind::SmartMark {
-            paths,
-            leave_newest,
-        } => format!(
-            "Smart Mark {} ({})",
-            paths.len(),
-            if *leave_newest {
-                "keep newest"
-            } else {
-                "keep oldest"
-            }
+        TaskKind::SmartMark { groups, criterion } => format!(
+            "Smart Mark {} ({} groups, {})",
+            groups.iter().map(Vec::len).sum::<usize>(),
+            groups.len(),
+            smart_mark_criterion_label(*criterion)
         ),
         TaskKind::Terminal { .. } => "Terminal".to_string(),
         TaskKind::Action { name, .. } => name.clone(),

@@ -31,6 +31,7 @@ use crate::core::{
     config::{
         ActionConfig, Config, ElevationMode, ImageBackground, ImageScaleMode, PreviewSettings,
     },
+    duplicate::{select_smart_mark_marks, SmartMarkCriterion},
     local::LocalBackend,
     terminal::TerminalSession,
     ActionRunner, BackendKind, BackendOperationKind, CopyOptions, DuplicateDetector, FileMetadata,
@@ -353,6 +354,8 @@ pub struct App {
     pub pending_refresh: bool,
     pub status_dir_marquee: MarqueeState,
     pub explorer_marquee: MarqueeState,
+    pub duplicate_prefix_marquee: MarqueeState,
+    pub duplicate_path_marquee: MarqueeState,
     pub activity: Option<ActivityState>,
     pub activity_id: u64,
     pub pending_directory_load: Option<PendingDirectoryLoad>,
@@ -1075,6 +1078,8 @@ impl App {
             pending_refresh: false,
             status_dir_marquee: MarqueeState::new(),
             explorer_marquee: MarqueeState::new(),
+            duplicate_prefix_marquee: MarqueeState::new(),
+            duplicate_path_marquee: MarqueeState::new(),
             activity: None,
             activity_id: 0,
             pending_directory_load: None,
@@ -2383,7 +2388,11 @@ impl App {
         let explorer_active = self.view_mode == ViewMode::Explorer
             && self.focus != Focus::Terminal
             && self.explorer_marquee.is_animating();
-        status_active || explorer_active
+        let duplicate_active = self.view_mode == ViewMode::Duplicates
+            && self.focus != Focus::Terminal
+            && (self.duplicate_prefix_marquee.is_animating()
+                || self.duplicate_path_marquee.is_animating());
+        status_active || explorer_active || duplicate_active
     }
 
     fn marquee_modal_open(&self) -> bool {
@@ -2405,12 +2414,19 @@ impl App {
         } else {
             None
         };
-        match (status, explorer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        let (duplicate_prefix, duplicate_path) =
+            if self.view_mode == ViewMode::Duplicates && self.focus != Focus::Terminal {
+                (
+                    self.duplicate_prefix_marquee.next_deadline(now, &config),
+                    self.duplicate_path_marquee.next_deadline(now, &config),
+                )
+            } else {
+                (None, None)
+            };
+        [status, explorer, duplicate_prefix, duplicate_path]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn set_image_protocol(&mut self, protocol: ProtocolType) {
@@ -4023,7 +4039,7 @@ impl App {
                             .push_str(&format!("   ... and {} more failed\n", errors.len() - 10));
                     }
                 }
-                TaskData::SmartMark { marks } => {
+                TaskData::SmartMark { marks, .. } => {
                     details.push_str(&format!("   {} path(s) marked.\n", marks.len()));
                     for p in marks.iter().take(10) {
                         details.push_str(&format!("   - {}\n", p.display()));
@@ -4174,6 +4190,8 @@ impl App {
         self.path_list_state.select(Some(0));
         self.preview_last_click = None;
         self.last_click = None;
+        self.duplicate_prefix_marquee = MarqueeState::new();
+        self.duplicate_path_marquee = MarqueeState::new();
         let _ = self.update_preview().await;
     }
 
@@ -5200,6 +5218,62 @@ impl App {
         self.move_list_selection_raw(delta)
     }
 
+    /// Move the duplicate group selection for hover-wheel scrolling without
+    /// changing keyboard focus.
+    pub fn move_duplicate_group_selection(&mut self, mut delta: i32) -> bool {
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
+        let max = self.duplicates.len();
+        if max == 0 {
+            return false;
+        }
+        let current = self.list_state.selected().unwrap_or(0).min(max - 1);
+        let next = if delta > 0 {
+            current.saturating_add(delta as usize).min(max - 1)
+        } else {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        if next == current {
+            return false;
+        }
+        self.list_state.select(Some(next));
+        self.path_list_state.select(Some(0));
+        true
+    }
+
+    /// Move the duplicate path selection for hover-wheel scrolling without
+    /// changing keyboard focus.
+    pub fn move_duplicate_path_selection(&mut self, mut delta: i32) -> bool {
+        if self.config.reverse_scroll {
+            delta = -delta;
+        }
+        let group_idx = self.list_state.selected().unwrap_or(0);
+        let paths_len = self
+            .duplicates
+            .get(group_idx)
+            .map(|(_, paths)| paths.len())
+            .unwrap_or(0);
+        if paths_len == 0 {
+            return false;
+        }
+        let current = self
+            .path_list_state
+            .selected()
+            .unwrap_or(0)
+            .min(paths_len - 1);
+        let next = if delta > 0 {
+            current.saturating_add(delta as usize).min(paths_len - 1)
+        } else {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        if next == current {
+            return false;
+        }
+        self.path_list_state.select(Some(next));
+        true
+    }
+
     fn move_list_selection_raw(&mut self, delta: i32) -> bool {
         let (current, max): (usize, usize) = match self.view_mode {
             ViewMode::Explorer => {
@@ -5914,22 +5988,41 @@ impl App {
         }
     }
 
-    pub async fn mark_smart(&mut self, leave_newest: bool) -> Result<()> {
+    pub async fn mark_smart(&mut self, criterion: SmartMarkCriterion) -> Result<()> {
         if self.view_mode != ViewMode::Duplicates {
             return Ok(());
         }
-        let idx = self.list_state.selected().unwrap_or(0);
-        let Some((_, paths)) = self.duplicates.get(idx).cloned() else {
-            return Ok(());
+        let (groups, scope_label) = match self.focus {
+            Focus::DuplicateGroups => (
+                self.duplicates
+                    .iter()
+                    .map(|(_, paths)| paths.clone())
+                    .collect::<Vec<_>>(),
+                "all groups",
+            ),
+            Focus::DuplicatePaths => {
+                let idx = self.list_state.selected().unwrap_or(0);
+                let Some((_, paths)) = self.duplicates.get(idx) else {
+                    return Ok(());
+                };
+                (vec![paths.clone()], "selected group")
+            }
+            _ => return Ok(()),
         };
-        if paths.is_empty() {
+        let groups: Vec<Vec<PathBuf>> = groups
+            .into_iter()
+            .filter(|paths| paths.len() >= 2)
+            .collect();
+        if groups.is_empty() {
             return Ok(());
         }
+        let target_paths: HashSet<PathBuf> = groups.iter().flatten().cloned().collect();
         if let Some(task) = self.task_manager.tasks().iter().find(|task| {
             task.status.is_active()
                 && matches!(
                     &task.kind,
-                    TaskKind::SmartMark { paths: active, .. } if active == &paths
+                    TaskKind::SmartMark { groups: active, .. }
+                        if active.iter().flatten().any(|path| target_paths.contains(path))
                 )
         }) {
             self.notify(
@@ -5939,22 +6032,21 @@ impl App {
             return Ok(());
         }
         let kind = TaskKind::SmartMark {
-            paths: paths.clone(),
-            leave_newest,
+            groups: groups.clone(),
+            criterion,
         };
         let host = self
             .ssh_connection
             .as_ref()
             .map(|s| format!(" on {}", s.display_destination()))
             .unwrap_or_default();
+        let file_count: usize = groups.iter().map(Vec::len).sum();
         let description = format!(
-            "Smart mark {} file(s) [{}]{}",
-            paths.len(),
-            if leave_newest {
-                "keep newest"
-            } else {
-                "keep oldest"
-            },
+            "Smart mark {} file(s) in {} group(s) [{} / {}]{}",
+            file_count,
+            groups.len(),
+            scope_label,
+            criterion.label(),
             host
         );
         self.submit_scan_task(kind, description)
@@ -6792,15 +6884,11 @@ impl App {
                     });
                 });
             }
-            TaskKind::SmartMark {
-                paths,
-                leave_newest,
-            } => {
+            TaskKind::SmartMark { groups, criterion } => {
                 let work_token = token.clone();
                 tokio::spawn(async move {
-                    let total = paths.len();
-                    let mut metas = Vec::with_capacity(total);
-                    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                    let target_paths: Vec<PathBuf> = groups.iter().flatten().cloned().collect();
+                    let total = target_paths.len();
                     let _ = event_tx.send(TaskEvent {
                         task_id: id,
                         update: TaskUpdate::Progress(TaskProgress {
@@ -6810,29 +6898,49 @@ impl App {
                             message: format!("Calculating smart marks (0/{})...", total),
                         }),
                     });
-                    for (idx, path) in paths.iter().enumerate() {
-                        if work_token.is_cancelled() {
-                            break;
+                    let mut modified: HashMap<PathBuf, Option<chrono::DateTime<chrono::Utc>>> =
+                        HashMap::new();
+                    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                    if criterion.needs_modified() {
+                        for (idx, path) in target_paths.iter().enumerate() {
+                            if work_token.is_cancelled() {
+                                break;
+                            }
+                            let _ = event_tx.send(TaskEvent {
+                                task_id: id,
+                                update: TaskUpdate::Progress(TaskProgress {
+                                    phase: "SmartMark".to_string(),
+                                    current: (idx + 1) as u64,
+                                    total: total as u64,
+                                    message: format!(
+                                        "Calculating smart marks ({}/{})...",
+                                        idx + 1,
+                                        total
+                                    ),
+                                }),
+                            });
+                            match backend.get_metadata(path).await {
+                                Ok(meta) => {
+                                    modified.insert(path.clone(), meta.modified);
+                                }
+                                Err(error) => {
+                                    errors.push((path.clone(), format!("{:#}", error)));
+                                }
+                            }
                         }
+                    } else if total > 0 {
                         let _ = event_tx.send(TaskEvent {
                             task_id: id,
                             update: TaskUpdate::Progress(TaskProgress {
                                 phase: "SmartMark".to_string(),
-                                current: (idx + 1) as u64,
+                                current: total as u64,
                                 total: total as u64,
                                 message: format!(
                                     "Calculating smart marks ({}/{})...",
-                                    idx + 1,
-                                    total
+                                    total, total
                                 ),
                             }),
                         });
-                        match backend.get_metadata(path).await {
-                            Ok(meta) => metas.push((path.clone(), meta.modified)),
-                            Err(error) => {
-                                errors.push((path.clone(), format!("{:#}", error)));
-                            }
-                        }
                     }
                     let update = if work_token.is_cancelled() {
                         TaskUpdate::Cancelled { data: None }
@@ -6850,25 +6958,13 @@ impl App {
                             data: None,
                         }
                     } else {
-                        metas.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                        let keep = if leave_newest {
-                            metas.last().map(|(path, _)| path.clone())
-                        } else {
-                            metas.first().map(|(path, _)| path.clone())
-                        };
-                        let marks: Vec<PathBuf> = metas
-                            .into_iter()
-                            .filter_map(|(path, _)| {
-                                if Some(&path) != keep.as_ref() {
-                                    Some(path)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
+                        let marks = select_smart_mark_marks(&groups, criterion, &modified);
                         TaskUpdate::Finished {
                             message: format!("Marked {} file(s)", marks.len()),
-                            data: Some(TaskData::SmartMark { marks }),
+                            data: Some(TaskData::SmartMark {
+                                marks,
+                                target_paths,
+                            }),
                         }
                     };
                     let _ = event_tx.send(TaskEvent {
@@ -9023,7 +9119,13 @@ impl App {
                 self.search_results.retain(|p| !deleted_set.contains(p));
                 self.pending_refresh = true;
             }
-            TaskData::SmartMark { marks } => {
+            TaskData::SmartMark {
+                marks,
+                target_paths,
+            } => {
+                for path in target_paths {
+                    self.marked_paths.remove(path);
+                }
                 for path in marks {
                     self.marked_paths.insert(path.clone());
                 }
@@ -9055,6 +9157,18 @@ impl App {
                     data: Some(TaskData::Deleted { deleted, errors }),
                     ..
                 } if errors.is_empty() => Some(deleted.len()),
+                _ => None,
+            };
+            let completion_notice = match (
+                &event.update,
+                self.task_manager.get(event.task_id).map(|task| &task.kind),
+            ) {
+                (TaskUpdate::Finished { message, .. }, Some(TaskKind::DuplicateSearch { .. })) => {
+                    Some(message.clone())
+                }
+                (TaskUpdate::Finished { message, .. }, Some(TaskKind::SmartMark { .. })) => {
+                    Some(format!("Smart mark: {}", message))
+                }
                 _ => None,
             };
             let result_data = match &event.update {
@@ -9094,6 +9208,9 @@ impl App {
                     NotificationLevel::Success,
                     format!("Deleted {} file(s)", deleted),
                 );
+            }
+            if let Some(message) = completion_notice {
+                self.notify(NotificationLevel::Success, message);
             }
             if finished {
                 self.transfer_conflicts.remove(&event.task_id);

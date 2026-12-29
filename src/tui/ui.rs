@@ -3,7 +3,43 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+#[derive(Debug, Default)]
+pub struct DoubleClickTracker {
+    last_click: Option<(Instant, u16, u16, usize)>,
+}
+
+impl DoubleClickTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_double_click(&mut self, x: u16, y: u16, row: usize) -> bool {
+        let now = Instant::now();
+        let double = self
+            .last_click
+            .as_ref()
+            .map(|(time, last_x, last_y, last_row)| {
+                *last_row == row
+                    && *last_x == x
+                    && *last_y == y
+                    && now.duration_since(*time) <= Duration::from_millis(500)
+            })
+            .unwrap_or(false);
+        if double {
+            self.last_click = None;
+        } else {
+            self.last_click = Some((now, x, y, row));
+        }
+        double
+    }
+
+    pub fn clear(&mut self) {
+        self.last_click = None;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLayer {
@@ -26,6 +62,8 @@ pub struct UiLayout {
     pub list: Rect,
     pub detail: Rect,
     pub paths: Option<Rect>,
+    pub duplicate_paths_header: Option<Rect>,
+    pub duplicate_paths_list: Option<Rect>,
     pub preview: Option<Rect>,
     pub status: Rect,
     pub explorer_header_columns: [Rect; 3],
@@ -43,6 +81,8 @@ impl UiLayout {
         self.list = Rect::default();
         self.detail = Rect::default();
         self.paths = None;
+        self.duplicate_paths_header = None;
+        self.duplicate_paths_list = None;
         self.preview = None;
         self.status = Rect::default();
         self.explorer_header_columns = [Rect::default(); 3];
@@ -109,6 +149,19 @@ pub fn list_row_at(
         return None;
     }
     let index = offset.saturating_add((y - top) as usize);
+    if index < total {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Return the logical row index for a click in a borderless list content area.
+pub fn list_content_row_at(area: Rect, offset: usize, total: usize, y: u16) -> Option<usize> {
+    if area.width == 0 || area.height == 0 || y < area.y || y >= area.bottom() {
+        return None;
+    }
+    let index = offset.saturating_add((y - area.y) as usize);
     if index < total {
         Some(index)
     } else {

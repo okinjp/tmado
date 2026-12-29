@@ -19,13 +19,15 @@ use ratatui_image::picker::ProtocolType;
 pub enum GuideSection {
     Files,
     PreviewEdit,
+    Duplicates,
     Information,
 }
 
 impl GuideSection {
-    const ALL: [GuideSection; 3] = [
+    const ALL: [GuideSection; 4] = [
         GuideSection::Files,
         GuideSection::PreviewEdit,
+        GuideSection::Duplicates,
         GuideSection::Information,
     ];
 
@@ -33,14 +35,15 @@ impl GuideSection {
         match self {
             GuideSection::Files => 0,
             GuideSection::PreviewEdit => 1,
-            GuideSection::Information => 2,
+            GuideSection::Duplicates => 2,
+            GuideSection::Information => 3,
         }
     }
 }
 
 pub struct GuideOverlayComponent {
     section: GuideSection,
-    scroll: [u16; 3],
+    scroll: [u16; 4],
     max_scroll: u16,
     was_open: bool,
     tab_rects: Vec<(GuideSection, Rect)>,
@@ -55,7 +58,7 @@ impl GuideOverlayComponent {
     pub fn new() -> Self {
         Self {
             section: GuideSection::Files,
-            scroll: [0; 3],
+            scroll: [0; 4],
             max_scroll: 0,
             was_open: false,
             tab_rects: Vec::new(),
@@ -68,7 +71,9 @@ impl GuideOverlayComponent {
     }
 
     fn default_section(app: &App) -> GuideSection {
-        if app.view_mode == ViewMode::Tasks {
+        if app.view_mode == ViewMode::Duplicates {
+            GuideSection::Duplicates
+        } else if app.view_mode == ViewMode::Tasks {
             GuideSection::Files
         } else if matches!(app.focus, Focus::Preview | Focus::Terminal) {
             GuideSection::PreviewEdit
@@ -106,10 +111,9 @@ impl GuideOverlayComponent {
                 if app.show_hidden { "shown" } else { "hidden" },
                 refresh
             ),
-            ViewMode::Duplicates => format!(
-                "\n [ Files: Duplicates ]\n\n Up / Down  : Move Selection\n Space      : Toggle mark on selected path\n A / I      : Mark ALL / Invert marks in group\n N / O      : Smart mark (Keep Newest / Oldest)\n i          : File Info on selected path\n x          : Delete all marked\n Tab        : Focus Preview\n Esc        : Back to Explorer\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click group/path : Select\n Click [ ] column : Toggle mark\n Click preview    : Focus Preview\n Wheel            : Scroll hovered pane\n",
-                refresh
-            ),
+            ViewMode::Duplicates => {
+                "\n [ Files ]\n\n Duplicate view operations are listed in the [3 Duplicates] section.\n".to_string()
+            }
             ViewMode::Search => format!(
                 "\n [ Files: Search Results ]\n\n Up / Down  : Move Selection\n Shift+Up/Down : Move 10 items\n PageUp/PageDown : Move 25 items\n Enter / Right : Open file location\n e          : Edit selected result\n i          : File Info\n t          : Task History\n Tab        : Focus Preview / Back to Results\n Esc        : Preview -> Results -> Back (Tasks / Explorer)\n {}         : Refresh directory and preview\n h / ?      : Close this guide\n\n [ Mouse ]\n Click result    : Select\n Double click    : Open location\n Click preview   : Focus Preview (double-click edits text)\n Wheel           : Scroll hovered pane (list 1 row / preview 3 lines)\n Right click     : Ignored\n",
                 refresh
@@ -119,6 +123,23 @@ impl GuideOverlayComponent {
                 refresh
             ),
         }
+    }
+
+    fn duplicates_text(app: &App) -> String {
+        let alt = app
+            .refresh_alt_key
+            .as_ref()
+            .map(|k| k.label())
+            .unwrap_or_default();
+        let refresh = if alt.is_empty() {
+            "R".to_string()
+        } else {
+            format!("R / {}", alt)
+        };
+        format!(
+            "\n [ Files: Duplicates ]\n\n Up / Down   : Select group / path (current focus)\n Tab         : Focus Groups -> Paths -> Preview\n Space       : Toggle mark on selected path (Paths)\n Enter/Right : Jump to selected file (Paths)\n A / I       : Mark ALL / Invert marks in selected group\n N / O       : Smart mark (keep newest / oldest)\n L / S       : Smart mark (keep longest / shortest path)\n x           : Delete ALL marked files (confirm required)\n i           : File Info on selected path\n t           : Task History\n {}          : Refresh directory and preview\n Esc         : Back to Explorer\n h / ?       : Close this guide\n\n [ SmartMark ]\n - Groups focus: applies to all groups.\n - Paths focus: applies to selected group only.\n - Keeps 1 file per group and marks the others.\n - Replaces marks in target groups; other marks remain.\n - Marked files are not deleted until x.\n\n [ Mouse ]\n Left click        : Select group / path\n Click [ ] column  : Toggle mark\n Double click path : Jump to file location\n Click preview     : Focus Preview\n Wheel             : Scroll hovered pane (Groups / Paths / Preview)\n",
+            refresh
+        )
     }
 
     fn preview_edit_text(app: &App) -> String {
@@ -287,7 +308,7 @@ impl Component for GuideOverlayComponent {
         }
         if !self.was_open {
             self.section = Self::default_section(app);
-            self.scroll = [0; 3];
+            self.scroll = [0; 4];
             self.was_open = true;
         }
 
@@ -315,10 +336,15 @@ impl Component for GuideOverlayComponent {
         }
 
         // Tab row (compact labels on narrow screens)
-        let full_labels = ["[1 Files]", "[2 Preview/Edit]", "[3 Information]"];
-        let compact_labels = ["[1 F]", "[2 P/E]", "[3 i]"];
-        let tiny_labels = ["[1]", "[2]", "[3]"];
-        let line_width = |labels: &[&str; 3]| -> usize {
+        let full_labels = [
+            "[1 Files]",
+            "[2 Preview/Edit]",
+            "[3 Duplicates]",
+            "[4 Information]",
+        ];
+        let compact_labels = ["[1 F]", "[2 P/E]", "[3 D]", "[4 i]"];
+        let tiny_labels = ["[1]", "[2]", "[3]", "[4]"];
+        let line_width = |labels: &[&str]| -> usize {
             labels.iter().map(|l| l.chars().count()).sum::<usize>() + labels.len() - 1
         };
         let labels = if line_width(&full_labels) <= inner.width as usize {
@@ -372,8 +398,11 @@ impl Component for GuideOverlayComponent {
         let idx = self.section.index();
 
         match self.section {
-            GuideSection::Files => {
-                let text = Self::files_text(app);
+            GuideSection::Files | GuideSection::Duplicates => {
+                let text = match self.section {
+                    GuideSection::Duplicates => Self::duplicates_text(app),
+                    _ => Self::files_text(app),
+                };
                 let total = wrapped_line_count(&text, content_rect.width);
                 let para = Paragraph::new(text).wrap(Wrap { trim: false });
                 self.max_scroll = total.saturating_sub(content_rect.height as usize) as u16;
@@ -445,15 +474,19 @@ impl Component for GuideOverlayComponent {
                 }
                 KeyCode::Tab | KeyCode::Right => {
                     let idx = self.section.index();
-                    self.switch_section(GuideSection::ALL[(idx + 1) % 3]);
+                    self.switch_section(GuideSection::ALL[(idx + 1) % GuideSection::ALL.len()]);
                 }
                 KeyCode::BackTab | KeyCode::Left => {
                     let idx = self.section.index();
-                    self.switch_section(GuideSection::ALL[(idx + 2) % 3]);
+                    self.switch_section(
+                        GuideSection::ALL
+                            [(idx + GuideSection::ALL.len() - 1) % GuideSection::ALL.len()],
+                    );
                 }
                 KeyCode::Char('1') => self.switch_section(GuideSection::Files),
                 KeyCode::Char('2') => self.switch_section(GuideSection::PreviewEdit),
-                KeyCode::Char('3') => self.switch_section(GuideSection::Information),
+                KeyCode::Char('3') => self.switch_section(GuideSection::Duplicates),
+                KeyCode::Char('4') => self.switch_section(GuideSection::Information),
                 KeyCode::Up => self.adjust_scroll(-1),
                 KeyCode::Down => self.adjust_scroll(1),
                 KeyCode::PageUp => self.adjust_scroll(-(self.viewport_page() as i32)),

@@ -1,9 +1,103 @@
 use crate::core::{cache::Cache, ProgressUpdate, StorageBackend};
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartMarkCriterion {
+    KeepNewest,
+    KeepOldest,
+    KeepLongestPath,
+    KeepShortestPath,
+}
+
+impl SmartMarkCriterion {
+    pub fn label(self) -> &'static str {
+        match self {
+            SmartMarkCriterion::KeepNewest => "keep newest",
+            SmartMarkCriterion::KeepOldest => "keep oldest",
+            SmartMarkCriterion::KeepLongestPath => "keep longest path",
+            SmartMarkCriterion::KeepShortestPath => "keep shortest path",
+        }
+    }
+
+    pub fn needs_modified(self) -> bool {
+        matches!(
+            self,
+            SmartMarkCriterion::KeepNewest | SmartMarkCriterion::KeepOldest
+        )
+    }
+}
+
+fn path_display_width(path: &Path) -> usize {
+    UnicodeWidthStr::width(path.to_string_lossy().as_ref())
+}
+
+fn choose_smart_mark_keeper<'a>(
+    paths: &'a [PathBuf],
+    criterion: SmartMarkCriterion,
+    modified: &HashMap<PathBuf, Option<DateTime<Utc>>>,
+) -> Option<&'a PathBuf> {
+    let use_modified = criterion.needs_modified()
+        && paths.iter().all(|path| {
+            modified
+                .get(path)
+                .and_then(|value| value.as_ref())
+                .is_some()
+        });
+    let mut candidates: Vec<&PathBuf> = paths.iter().collect();
+    candidates.sort_by(|a, b| {
+        let ordering = if use_modified {
+            let modified_a = modified
+                .get(a.as_path())
+                .and_then(|value| value.as_ref())
+                .copied();
+            let modified_b = modified
+                .get(b.as_path())
+                .and_then(|value| value.as_ref())
+                .copied();
+            match criterion {
+                SmartMarkCriterion::KeepNewest => modified_b.cmp(&modified_a),
+                SmartMarkCriterion::KeepOldest => modified_a.cmp(&modified_b),
+                _ => std::cmp::Ordering::Equal,
+            }
+        } else if criterion == SmartMarkCriterion::KeepLongestPath {
+            path_display_width(b).cmp(&path_display_width(a))
+        } else {
+            path_display_width(a).cmp(&path_display_width(b))
+        };
+        ordering
+            .then_with(|| path_display_width(a).cmp(&path_display_width(b)))
+            .then_with(|| a.cmp(b))
+    });
+    candidates.first().copied()
+}
+
+/// Choose one keeper per group and return all other paths as SmartMark
+/// targets. Groups with fewer than two paths are ignored. For newest/oldest
+/// criteria, if any path lacks a modified timestamp the group falls back to
+/// the deterministic path order used by the path-length criteria.
+pub fn select_smart_mark_marks(
+    groups: &[Vec<PathBuf>],
+    criterion: SmartMarkCriterion,
+    modified: &HashMap<PathBuf, Option<DateTime<Utc>>>,
+) -> Vec<PathBuf> {
+    let mut marks = Vec::new();
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let Some(keeper) = choose_smart_mark_keeper(group, criterion, modified) else {
+            continue;
+        };
+        marks.extend(group.iter().filter(|path| *path != keeper).cloned());
+    }
+    marks
+}
 
 pub struct DuplicateDetector {
     cache: Cache,
@@ -158,6 +252,90 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::tempdir;
     use tokio::fs;
+
+    fn modified_at(seconds: i64) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp(seconds, 0)
+    }
+
+    #[test]
+    fn smart_mark_selects_one_keeper_per_group() {
+        let groups = vec![
+            vec![PathBuf::from("/a/older.txt"), PathBuf::from("/a/newer.txt")],
+            vec![
+                PathBuf::from("/b/newest.txt"),
+                PathBuf::from("/b/oldest.txt"),
+            ],
+        ];
+        let mut modified = HashMap::new();
+        modified.insert(PathBuf::from("/a/older.txt"), modified_at(10));
+        modified.insert(PathBuf::from("/a/newer.txt"), modified_at(20));
+        modified.insert(PathBuf::from("/b/newest.txt"), modified_at(30));
+        modified.insert(PathBuf::from("/b/oldest.txt"), modified_at(5));
+
+        let marks = select_smart_mark_marks(&groups, SmartMarkCriterion::KeepNewest, &modified);
+        assert_eq!(
+            marks,
+            vec![
+                PathBuf::from("/a/older.txt"),
+                PathBuf::from("/b/oldest.txt"),
+            ]
+        );
+        let marks = select_smart_mark_marks(&groups, SmartMarkCriterion::KeepOldest, &modified);
+        assert_eq!(
+            marks,
+            vec![
+                PathBuf::from("/a/newer.txt"),
+                PathBuf::from("/b/newest.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn smart_mark_path_length_and_tie_breaks() {
+        let paths = vec![
+            PathBuf::from("/a/b/c.txt"),
+            PathBuf::from("/a/c.txt"),
+            PathBuf::from("/a/d.txt"),
+        ];
+        let groups = vec![paths.clone()];
+        let modified = HashMap::new();
+
+        let longest =
+            select_smart_mark_marks(&groups, SmartMarkCriterion::KeepLongestPath, &modified);
+        assert!(!longest.contains(&PathBuf::from("/a/b/c.txt")));
+        assert_eq!(longest.len(), 2);
+
+        let shortest =
+            select_smart_mark_marks(&groups, SmartMarkCriterion::KeepShortestPath, &modified);
+        // Equal length path tie-break keeps the lexicographically first path.
+        assert!(!shortest.contains(&PathBuf::from("/a/c.txt")));
+        assert!(shortest.contains(&PathBuf::from("/a/b/c.txt")));
+        assert!(shortest.contains(&PathBuf::from("/a/d.txt")));
+    }
+
+    #[test]
+    fn smart_mark_missing_modified_falls_back_to_path_order() {
+        let groups = vec![vec![
+            PathBuf::from("/a/long/name.txt"),
+            PathBuf::from("/a/x.txt"),
+        ]];
+        let mut modified = HashMap::new();
+        modified.insert(PathBuf::from("/a/long/name.txt"), modified_at(100));
+        modified.insert(PathBuf::from("/a/x.txt"), None);
+
+        let newest = select_smart_mark_marks(&groups, SmartMarkCriterion::KeepNewest, &modified);
+        let oldest = select_smart_mark_marks(&groups, SmartMarkCriterion::KeepOldest, &modified);
+        assert_eq!(newest, vec![PathBuf::from("/a/long/name.txt")]);
+        assert_eq!(oldest, vec![PathBuf::from("/a/long/name.txt")]);
+    }
+
+    #[test]
+    fn smart_mark_skips_single_file_groups() {
+        let groups = vec![vec![PathBuf::from("/only/one.txt")]];
+        let marks =
+            select_smart_mark_marks(&groups, SmartMarkCriterion::KeepNewest, &HashMap::new());
+        assert!(marks.is_empty());
+    }
 
     #[tokio::test]
     async fn test_duplicate_detector() -> Result<()> {

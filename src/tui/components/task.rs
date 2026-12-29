@@ -1,3 +1,11 @@
+use crate::tui::app::{App, Focus, ViewMode};
+use crate::tui::components::{Component, Message};
+use crate::tui::task_display::{compact_progress, compact_task_title};
+use crate::tui::tasks::TaskStatus;
+use crate::tui::ui::{
+    list_row_at, rect_contains, truncate_end_width, wrapped_line_count, DoubleClickTracker,
+    LIST_WHEEL_STEP,
+};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
@@ -7,19 +15,10 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::app::{App, Focus, ViewMode};
-use crate::tui::components::{Component, Message};
-use crate::tui::task_display::{compact_progress, compact_task_title};
-use crate::tui::tasks::TaskStatus;
-use crate::tui::ui::{
-    list_row_at, rect_contains, truncate_end_width, wrapped_line_count, LIST_WHEEL_STEP,
-};
-
 pub struct TaskComponent {
-    last_click: Option<(Instant, u16, u16, usize)>,
+    last_click: DoubleClickTracker,
     last_max_scroll: u16,
     last_page: u16,
 }
@@ -27,7 +26,7 @@ pub struct TaskComponent {
 impl TaskComponent {
     pub fn new() -> Self {
         Self {
-            last_click: None,
+            last_click: DoubleClickTracker::new(),
             last_max_scroll: 0,
             last_page: 1,
         }
@@ -271,22 +270,8 @@ impl Component for TaskComponent {
                             {
                                 app.focus = Focus::Explorer;
                                 app.select_task_row(row);
-                                let now = Instant::now();
-                                let double = self
-                                    .last_click
-                                    .as_ref()
-                                    .map(|(t, lx, ly, lrow)| {
-                                        *lrow == row
-                                            && *lx == x
-                                            && *ly == y
-                                            && now.duration_since(*t) <= Duration::from_millis(500)
-                                    })
-                                    .unwrap_or(false);
-                                if double {
-                                    self.last_click = None;
+                                if self.last_click.is_double_click(x, y, row) {
                                     app.open_task_at(row).await;
-                                } else {
-                                    self.last_click = Some((now, x, y, row));
                                 }
                             }
                         } else if rect_contains(detail_rect, x, y) {

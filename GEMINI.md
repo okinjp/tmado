@@ -178,7 +178,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
   - `Esc` は画面遷移のみでタスクをキャンセルしない。
   - ターミナル/エディタフォーカス中: `Esc` は即座に子プロセスへ転送し、500ms以内の2回目でデタッチする。`Ctrl+]` はグローバル復旧キーとして端末/モーダル/プレビューからExplorerへ戻る。`Ctrl+A` も子プロセスへ転送する。子プロセスの mouse mode/encoding に従いTerminalペイン内のマウス入力を転送する。
   - Preview/Edit: タイトルは `Preview: <filename>` / `Edit: <filename>`。画像プロトコル名はGuideのInformationへ移動。画像表示中はダブルクリックと `e` によるEdit遷移を抑止する。
-  - Guideは `Files` / `Preview/Edit` / `Information` の3セクション。`Tab`/矢印/数字/タブクリックで切替、Informationで画像プロトコルを一時切替（`p`/`Shift-p`/`Backspace`/チップクリック）。
+  - Guideは `Files` / `Preview/Edit` / `Duplicates` / `Information` の4セクション（Information は常に末尾）。`Tab`/矢印/数字/タブクリックで切替、Duplicates画面では `Duplicates` を既定表示、Informationで画像プロトコルを一時切替（`p`/`Shift-p`/`Backspace`/チップクリック）。
   - ソートキー `n/z/D` は同一列再指定で方向トグル（フロントエンドソートのみ）。再取得は `R` または `[input] refresh_alt_key`（既定`F5`）。`r` は従来通り最後の検索結果ジャンプ。
   - 一覧ホイールは1ノッチ1行（reverse_scroll対応、クランプ時はプレビュー再読込なし）。StatusBarの `[R/F5] Refresh` はクリックでも再取得可能。
   - Explorer右クリックメニューは File（Open/Edit/Preview/Mark）/ Tools（Refresh/Search/Duplicate/GoTo/Tasks）/ Actions（設定action）をセクション表示し、ショートカットを併記する。画像表示中のEditは無効。
@@ -251,6 +251,8 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - Graph の `@odata.nextLink` ページングを実装。`scope_id_for_path` でキャッシュを drive 単位に分離。drive 間 copy は `parentReference: { driveId, id }`、drive 間 move は copy 完了後の元アイテム削除で実装。
 - Explorer の `/` キーはキャッシュ済みエントリを対象にしたファイル名フィルタ（`InputMode::Filter`）。追加 API リクエストなしで絞り込み、`Esc` で解除。
 - Explorer の `.` キーは実行時の隠しファイル表示（`App.show_hidden`、初期値は `Config.show_hidden`）を切り替える。`directory_entries` から再構築し、設定ファイルは書き戻さない。選択パスが残れば維持し、消えた場合は近傍を選択して必要時のみ `update_preview` する。表示中は Files タイトルに `[Hidden]` を付ける。
+- Duplicates ビューは共通祖先パスを `Common:` 行にまとめ、相対パスを表示する。共通プレフィックスヘッダと選択中パス行は `duplicate_prefix_marquee` / `duplicate_path_marquee` でスクロール表示し、非選択行は末尾省略する。Paths 行はチェックボックス列クリックでマーク、ダブルクリックで位置ジャンプ、ホイールはフォーカスを奪わず対象ペインをスクロールする。
+- `SmartMark` は `TaskKind::SmartMark { groups, criterion }`。`N/O` は最新/最古、`L/S` は最長/最短パスを残し、各グループで1件だけ残して他をマークする。Groups フォーカスは全グループ、Paths フォーカスは選択グループが対象。同着は短いパス→辞書順、`modified=None` 混在時はパス順にフォールバックする。成功時は `TaskData::SmartMark { marks, target_paths }` で対象スコープの既存マークを置き換え、失敗・キャンセル時は変更しない。完了時に `DuplicateSearch` は `Found N duplicate groups`、`SmartMark` は `Smart mark: Marked N file(s)` の成功通知を出す。`DeleteFiles` は既存の `Deleted N file(s)` 通知を維持する。
 
 ## キャッシュ・状態データ
 

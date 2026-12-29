@@ -217,6 +217,29 @@ impl MarqueeState {
     }
 }
 
+/// Render text with marquee scrolling when it exceeds the viewport. Falls back
+/// to `fallback_truncate` when marquee animation is disabled.
+pub fn render_scrolling_text(
+    state: &mut MarqueeState,
+    now: Instant,
+    config: &MarqueeConfig,
+    key: impl Into<String>,
+    text: &str,
+    text_width: usize,
+    viewport_width: usize,
+    fallback_truncate: fn(&str, usize) -> String,
+) -> String {
+    state.sync(now, config, key, text_width, viewport_width);
+    state.advance(now, config);
+    if text_width <= viewport_width {
+        text.to_string()
+    } else if config.enabled {
+        state.visible(text)
+    } else {
+        fallback_truncate(text, viewport_width)
+    }
+}
+
 /// Return a viewport_width-wide slice of `text` scrolled by `offset` columns.
 /// A blank gap of `gap_columns` is inserted between repeated cycles. Wide
 /// characters are never split across the viewport boundary.
