@@ -136,7 +136,7 @@
 # include_globs = []
 # exclude_globs = []
 # hash_concurrency = 2
-# verify_hash = false
+# verify_hash = true
 
 # --- Actions ---
 # Built-in actions (no configuration needed):

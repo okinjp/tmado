@@ -450,27 +450,18 @@ marquee_max_cycles = 2
 
 ```rust
 #[derive(Clone, Debug)]
-pub enum ViewSnapshotData {
-    Explorer,
-    Search {
-        results: Vec<PathBuf>,
-        selected: Option<usize>,
-    },
-    Duplicates {
-        groups: Vec<(String, Vec<PathBuf>)>,
-        group: Option<usize>,
-        path: Option<usize>,
-    },
-    Tasks {
-        selected_task_id: Option<TaskId>,
-    },
-}
-
-#[derive(Clone, Debug)]
 pub struct ViewSnapshot {
+    pub view_mode: ViewMode,
     pub focus: Focus,
     pub current_dir: PathBuf,
-    pub data: ViewSnapshotData,
+    pub table_selected: Option<usize>,
+    pub list_selected: Option<usize>,
+    pub path_selected: Option<usize>,
+    pub selected_task_id: Option<TaskId>,
+    pub search_results: Vec<PathBuf>,
+    pub duplicates: Vec<DuplicateGroup>,
+    pub entries: Vec<FileMetadata>,
+    pub slideshow_active: bool,
 }
 ```
 
@@ -649,7 +640,7 @@ Tasks から Files へ戻る操作や位置ジャンプが遅く感じる。
 - 通知本文の自動スクロール（難読化・長文エラーは従来どおり静的表示）。
 - 非選択行のファイル名スクロール（選択中行のみを対象にする）。
 - backend-action-abstraction 設計 §6 の複数バックエンド横断（LocationRegistry /
-  ScopedPath）と組み合わせた場合のロケーション別ディレクトリ表示。今回は
+  FileRef）と組み合わせた場合のロケーション別ディレクトリ表示。今回は
   現在の `current_dir` を `Dir:` として表示する。
 
 ## 9. テスト計画

@@ -59,15 +59,14 @@
 
 ### キャッシュ
 
-- schema v2 で `hash_algorithm` 列を追加し、既存 DB は disposable として再作成する。
-- `get_hash_scoped_algorithm` / `update_hash_scoped_algorithm` を追加し、既存の `get_hash*` / `update_hash*` API は `"blake3"` を既定とする。
+スキーマと保存先は `docs/cache-storage-design.md` に従う。
 
 ## 安全な削除
 
 - `src/core/duplicate.rs::validate_delete_target(backend, target, verify_hash, cancel)` を共通検証として使う。
   - `validation: None` はそのまま許可（Explorer の通常削除）。
   - `get_metadata` と `file_identity` を再取得し、`DuplicateValidation::matches_metadata`（非ディレクトリ・非 symlink、size、modified、identity 一致）を検証する。不一致は `file changed since duplicate scan` で削除しない。
-  - `verify_hash = true` の場合は `canonical_hash_cancellable` で BLAKE3 を再計算し、`group_hash` と一致しなければ `content changed since duplicate scan` で削除しない。
+  - `verify_hash = true`（既定）は `canonical_hash_cancellable` で BLAKE3 を再計算し、`group_hash` と一致しなければ削除しない。
 - `DeleteFiles` ワーカーは `LocationRegistry` で対象 `FileRef` の backend を解決し、各ファイルごとに検証→削除を行う。失敗はファイルごとに集計し、削除成功分のみ `TaskData::Deleted.deleted` に含める。部分失敗は Task Failure になり、削除されなかったファイルのマーク・選択・重複結果は保持される。
 - 明示的な検証は削除 API 直前の race を完全には防がない（検証後に同時変更された場合の限界）。
 
@@ -96,7 +95,7 @@ exclude_extensions = []
 include_globs = []
 exclude_globs = []
 hash_concurrency = 2
-verify_hash = false
+verify_hash = true
 ```
 
 `[duplicates]` は部分指定可能で、未指定キーは既定値を使う。`tmado.toml.sample` と初回設定テンプレートに追記する。
@@ -111,6 +110,6 @@ verify_hash = false
 
 - `PathFilter`: hidden / size / extension / glob、ネストしたディレクトリへの glob、未設定 min/max の境界。
 - 重複検出: BLAKE3 グルーピング、フィルタ、0 バイト、ハードリンク折りたたみ、symlink スキップ、ハッシュ中のファイル変更除外、キャンセル、並列ハッシュ設定。
-- 削除検証: metadata 不一致の拒否、`verify_hash` 無効時の同一メタデータ許可、`verify_hash` 有効時の内容変更拒否。
+- 削除検証: metadata 不一致の拒否、`verify_hash` 無効時の同一メタデータ許可、有効時の内容変更拒否。
 - UI: グループ要約タイトル、ソート切替、ライブフィルタと Esc 復元、`C` 全マーク解除、SmartMark、変更済みファイル削除拒否とマーク保持、Search 結果マーキー、選択フォルダの重複検索メニュー。
 - 設定: `[duplicates]` 既定値・部分上書き、`tmado.toml.sample` のパース。

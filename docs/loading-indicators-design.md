@@ -255,7 +255,7 @@ pub enum BackendEvent {
 | 高 | ディレクトリ移動・Refresh・位置ジャンプ・watcher refresh | UI スレッド await でフリーズ | §3 の非同期 Directory Loader + StatusBar/タイトル Loading + Esc キャンセル |
 | 高 | ローカル→SSH 接続 (`Go to Path`) | 接続中無表示でフリーズ | `Connecting` Activity + `BackendConnected` イベント。失敗時は旧状態維持 |
 | 高 | マーク済み削除 (`delete_marked` / Duplicates `x`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・履歴・失敗詳細がなく、最後の refresh もブロック | **TaskManager の組み込み `TaskKind::DeleteFiles`** として実行（§4.1）。`StorageBackend::delete_file` を使用し、進捗/キャンセル/履歴/失敗詳細/完了後クリーンアップを Action Task と同じ枠組みで提供。UI は即 return |
-| 高 | スマートマーク (`mark_smart` / Duplicates `N`/`O`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・失敗詳細がなく、リモートでは件数分の metadata 往復で UI が止まる | **TaskManager の組み込み `TaskKind::SmartMark`** として実行（§4.2）。進捗・キャンセル・失敗詳細・Tasks履歴を提供し、完了時に `marked_paths` 更新 |
+| 高 | スマートマーク (`mark_smart` / Duplicates `N`/`O`) | App メソッドで直接 await。Task ではないため進捗・キャンセル・失敗詳細がなく、リモートでは件数分の metadata 往復で UI が止まる | **TaskManager の組み込み `TaskKind::SmartMark`** として実行（§4.2）。進捗・キャンセル・失敗詳細・Tasks履歴を提供し、完了時に `duplicate_marks` 更新 |
 | 中 | Terminal/Edit 開始（SSH/エディタ起動） | Terminal ペインが空のまま無表示 | Terminal 出力が一定時間（例: 150ms）届かない場合に中央へ `Starting terminal...` / `Connecting...` を表示。1バイトでも出力が来たら通常描画へ。`TerminalSession` に `started_at` を持たせる |
 | 中 | パス補完 (`request_path_suggestions`) | 以前は `std::fs::read_dir` 同期実行 | **対応済み**: `spawn_blocking` / バックエンド非同期 + デバウンス + キャンセル + 候補一覧（`docs/path-jump-design.md`） |
 | 低 | 起動時 SSH 接続 | alternate screen 前に無表示 | stderr に1行の接続中メッセージを表示（スピナー不要） |
@@ -273,7 +273,7 @@ pub enum BackendEvent {
 - Duplicates の `x` が `delete_marked().await` を直接呼び、完了まで UI が止まる。
 - 設定の既定 Action `Remove (rm)`（シェルコマンド `rm -rf`）とは別実装であり、
   `x` は組み込み削除、ActionMenu の Remove は設定Action、という二重構造になっている。
-- マーク集合も Explorer は `selected_paths`、Duplicates は `marked_paths` に分かれており、
+- マーク集合も Explorer は `selected_paths`、Duplicates は `duplicate_marks` に分かれており、
   `delete_marked` が両方を都合よく統合している。
 
 #### 方針: Action ではなく「組み込み Task」
@@ -287,7 +287,7 @@ StatusBar通知）を提供する。
 - 削除は `StorageBackend::delete_file` を使うことで Local / SSH / rclone / OneDrive の
   どのバックエンドでも同じ意味で動く。シェル `rm` はクラウドバックエンドや
   リモート実行設定に依存し、`rm -rf` の挙動も異なる。
-- 削除後に `marked_paths` / `selected_paths` から成功パスを除去し、
+- 削除後に `duplicate_marks` / `selected_paths` から成功項目を除去し、
   `duplicates` グループを更新する必要がある。単なるシェルコマンド結果だけでは
   この UI 状態を安全に更新できない。
 - `x` の挙動をユーザーの `actions` 設定上書きやショートカット衝突に依存させない。
@@ -299,16 +299,15 @@ StatusBar通知）を提供する。
 ```rust
 pub enum TaskKind {
     // 既存...
-    DeleteFiles { paths: Vec<PathBuf> },
+    DeleteFiles { targets: Vec<DeleteTarget>, verify_hash: bool },
+    SmartMark { groups: Vec<Vec<FileRef>>, criterion: SmartMarkCriterion },
 }
 
 pub enum TaskData {
-    Duplicates(Vec<(String, Vec<PathBuf>)>),
+    Duplicates(Vec<DuplicateGroup>),
     Search(Vec<PathBuf>),
-    Deleted {
-        deleted: Vec<PathBuf>,
-        errors: Vec<(PathBuf, String)>,
-    },
+    Deleted { deleted: Vec<FileRef>, errors: Vec<(FileRef, String)> },
+    SmartMark { marks: Vec<FileRef>, target_paths: Vec<FileRef> },
 }
 ```
 
@@ -320,7 +319,7 @@ pub enum TaskData {
   - `x` キー/実行メニューからの呼び出しは即座に戻り、StatusBar / Tasks に
     `Tasks: 1 | Delete 3 files ... [progress]` が表示される。
 - ワーカー:
-  - パスごとに `backend.delete_file(&path).await` を実行。
+  - `DeleteTarget` ごとに削除前検証を行い、`StorageBackend::delete_file` を実行。検証はスキャン時メタデータと既定の BLAKE3 再計算を使う。
   - 各開始/完了で `TaskUpdate::Progress(TaskProgress { phase: "Deleting", current, total, message })`
     を送る。既存の進捗バー・パーセント表示を再利用する。
   - 個別失敗しても残りを続行し、`(path, error)` を収集する。
@@ -336,7 +335,7 @@ pub enum TaskData {
   - キャンセル: `TaskUpdate::Cancelled` にも部分結果 `data: Option<TaskData>` を
     持たせ、削除済みパスを UI 状態へ反映できるようにする。未処理パスはマークを残す。
 - 結果適用（App）:
-  - `deleted` のパスを `marked_paths` / `selected_paths` から除去。
+  - `deleted` の `FileRef` を `duplicate_marks` から、パスを `selected_paths` から除去。
   - `duplicates` から `deleted` を除去し、残り1件以下のグループを削除。
   - 失敗・未処理パスはマークを残して再試行可能にする。
   - 完了後に Directory Loader で現在ビューを非同期 Refresh（`refresh().await` を
@@ -366,7 +365,7 @@ pub enum TaskData {
   - 1件でも metadata 取得に失敗した場合は、部分的なマーク変更を行わず
     `TaskFailure`（失敗パスとエラー詳細）にする。
 - 完了時は計算したメタデータから keep 対象を除いたマーク対象パスを
-  `TaskData::MarkPaths { paths }` として返し、App が `marked_paths` に適用する。
+  `TaskData::SmartMark { marks, target_paths }` として返し、App が `duplicate_marks` に適用する。
   - 変更対象は開始時スナップショットのグループのみ。実行中に別グループへ移動しても
     対象は変わらない。
   - キャンセル/失敗時はマークを変更しない。
@@ -448,7 +447,7 @@ pub enum TaskData {
   - 同一パスへの重複実行抑止と完了後の非同期 Refresh。
 - `TaskKind::SmartMark`:
   - `N`/`O` で Task が即登録され、metadata 取得の進捗が表示されること。
-  - 完了時に `marked_paths` が更新され、失敗/キャンセル時は変更されないこと。
+  - 完了時に `duplicate_marks` が更新され、失敗/キャンセル時は変更されないこと。
   - metadata 失敗の TaskFailure 詳細、Tasks からのキャンセル、重複実行抑止。
 - `Go to Path` の SSH 接続中に `Connecting` 表示、成功後の backend 差し替えと
   ディレクトリロード、失敗時の旧状態維持。

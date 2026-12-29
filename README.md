@@ -317,7 +317,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **N / O**: SmartMark（最新 / 最古を残す）
 - **L / S**: SmartMark（最長 / 最短パスを残す）
 - SmartMark は Groups フォーカスでは全グループ、Paths フォーカスでは選択グループが対象。グループごとに1件を残し、それ以外をマークする。対象グループの既存マークは置き換える
-- **x**: 全グループのマーク済みファイルを削除（確認あり。削除前にスキャン時点の size / modified / identity を再検証し、`[duplicates].verify_hash = true` なら BLAKE3 を再計算して内容変更も拒否する）
+- **x**: 全グループのマーク済みファイルを削除（確認あり。削除前にスキャン時点のメタデータと、既定で BLAKE3 による内容を再検証する）
 - **Enter / 右矢印**: Paths フォーカス時、選択ファイルの位置へジャンプ
 - **i**: 選択パスのファイル情報
 - **t**: タスク履歴
@@ -424,7 +424,7 @@ exclude_extensions = []
 include_globs = []
 exclude_globs = []
 hash_concurrency = 2
-verify_hash = false
+verify_hash = true
 
 [storage.local]
 default_path = "/home/user/Documents"
@@ -560,7 +560,7 @@ marquee_max_cycles = 2
 | `duplicates.include_globs` | `[]` | ルート相対パスに一致させる include glob（`*` / `**` / `?` / 文字クラス） |
 | `duplicates.exclude_globs` | `[]` | 除外する exclude glob。各ディレクトリ名位置からの一致も対象 |
 | `duplicates.hash_concurrency` | `2` | 並列ハッシュ worker 数（1 以上） |
-| `duplicates.verify_hash` | `false` | 重複ビューからの削除前に BLAKE3 を再計算して内容を検証する |
+| `duplicates.verify_hash` | `true` | 重複ビューからの削除前に BLAKE3 で内容を再検証する |
 
 `min_size > max_size`（`max_size > 0` のとき）や不正な glob は重複検索開始時にエラーになります。
 
@@ -637,7 +637,7 @@ marquee_max_cycles = 2
 
 ### キャッシュと状態データ
 
-- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）に保存します。削除しても次回起動時に自動再生成されます。スキーマはアルゴリズム列付きの v2 で、旧 DB は disposable として再作成されます
+- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）に保存します。削除しても次回起動時に自動再生成されます
 - OneDrive トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）に `0600` で保存します
 
 | キー | 既定値 | 説明 |

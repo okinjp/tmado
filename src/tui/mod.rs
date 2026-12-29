@@ -9401,7 +9401,6 @@ auto_load = "none"
         mark_duplicate_path(&mut app, &a);
         // Change the marked file after the duplicate scan.
         std::fs::write(&a, b"changed!")?;
-        app.config.duplicates.verify_hash = true;
         app.delete_marked().await?;
         assert!(app.pending_delete_confirm.is_some());
         app.confirm_pending_delete();

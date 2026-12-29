@@ -43,7 +43,7 @@
    - 一覧が空なら `None` にする。
 5. `explorer_revision` を進め、Explorer の行キャッシュを無効化する。
 6. 選択パスが変わった場合だけ `update_preview` を実行する。同じパスなら不要なプレビュー再読込をしない。
-7. マーク状態（`selected_paths` / `marked_paths`）は変更しない。
+7. マーク状態（`selected_paths` / `duplicate_marks`）は変更しない。
 8. `Hidden files: shown` / `Hidden files: hidden` の Info 通知を出す。
 
 名前フィルタは `prepare_directory_entries` 内で隠しファイル判定と同時に適用する。フィルタ中に切り替えた場合も両条件を組み合わせて再構築し、フィルタ解除時は現在の `show_hidden` を反映する。

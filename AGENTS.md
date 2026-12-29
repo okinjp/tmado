@@ -79,7 +79,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 - **TUI**: `ratatui` + `crossterm`。`Component` trait で描画と入力処理を分離し、`App` が画面状態とフォーカスを管理します。
 - **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
 - **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。転送の衝突待ちは共通の通知・Tasks・ステータスバーから開き直せます。
-- **重複検出**: 共通の `FileRef` / `LocationRegistry` / `walk_files` / `PathFilter` を使い、サイズ + BLAKE3（並列・キャッシュ・ハードリンク折りたたみ）で検出します。重複ビューの削除は `DeleteTarget` のスキャン時メタデータ（と任意の再ハッシュ）を再検証してから実行します。設定は `[duplicates]`（既定: hidden 除外 / min_size 1 / max_size 0 / hash_concurrency 2 / verify_hash false）。
+- **重複検出**: 共通の `FileRef` / `LocationRegistry` / `walk_files` / `PathFilter` を使い、サイズ + BLAKE3（並列・キャッシュ・ハードリンク折りたたみ）で検出します。重複ビューの削除は `DeleteTarget` のスキャン時メタデータと既定の再ハッシュを再検証してから実行します。設定は `[duplicates]`（既定: hidden 除外 / min_size 1 / max_size 0 / hash_concurrency 2 / verify_hash true）。
 - **タブと転送**: `WorkspaceTab` はバックエンド Arc・場所・一覧・選択を保持し、タスクは開始元タブ ID と backend handle/location を保持します。v0.1.4 では `WORKSPACE_TABS_ENABLED = false` でタブ UI・`Alt` ショートカット・タブクリック・`tab://` を無効化し、タスク復帰は単一タブ内で復元します（タブ有効化は v0.2.0）。`ssh://` / `od://` / `rc://` など URI 宛ての Copy/Move が `core::transfer` コーディネーターを使い、通常パスは従来のバックエンド操作を使います。転送先は Local / SSH / rclone / OneDrive（SharePoint 含む）に対応し、OneDrive は upload session と `deferCommit`、rclone は一時ファイル + `moveto` を使います（原子的 no-clobber の完全保証はありません）。
 - **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。
 - **ランタイムデータ**: キャッシュと認証状態を分離し、XDG ディレクトリ配下へ保存します（後述）。

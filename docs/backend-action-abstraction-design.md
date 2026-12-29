@@ -24,7 +24,7 @@
 | ActionMenu / ショートカット | すべての設定 Action を無条件に有効表示 | シェル非対応バックエンドでも実行可能に見える |
 | SSH `StorageBackend` | `delete_file` は SFTP REMOVE、write は SFTP 書き込み | rename/mkdir/rmdir/copy/recursive delete 未実装 |
 | OneDrive / rclone | 読み書き・削除 API は一部あるが、移動/コピー/フォルダ作成 API 未実装 | バックエンド操作タスクから利用できない |
-| マーク済み削除 | 現在は `App::delete_marked` 直実行（別設計で `TaskKind::DeleteFiles` 化を検討中） | バックエンド操作抽象化と Task 化を揃える必要がある |
+| マーク済み削除 | `TaskKind::DeleteFiles` / `App::delete_marked` として実装済み | 削除前検証と FileRef ベースの `DeleteTarget` に対応 |
 
 ## 2. 基本方針
 
@@ -203,7 +203,7 @@ pub trait StorageBackend {
 
 - Action 実行時の選択は現在のビューに応じて決定する:
   - Explorer: `selected_paths` が非空ならそれら、なければ現在選択行。
-  - Duplicates: `marked_paths`（Paths フォーカス時）。
+  - Duplicates: `duplicate_marks`（Paths フォーカス時、`FileRef` キー）。
   - Search Results: 選択結果は 1 件（複数選択は未対応でもよい）。
 - 宛先は入力フィールド（`destination` 等）から受け取り、相対パスは現在の
   `current_dir` 基準で解決する。OneDrive/rclone の仮想パスも同じ規則。
@@ -624,41 +624,26 @@ pub enum TaskKind {
 Search や Dedup を実行できるようになった場合に備え、結果パス・バルク実行・
 シェル Action の境界を先に定義しておく。
 
-### 6.1 スコープ付きパスとロケーション
+### 6.1 FileRef とロケーション（基盤実装済み）
 
-現在の検索結果・重複結果・マークは単なる `PathBuf` で、同一の `/home/user/a` が
-Local と SSH で衝突する。横断実行では `LocationId` で包む。
+重複結果・マーク・削除対象は `src/core/file_ref.rs` の `FileRef` と `LocationRegistry` へ移行済み。
 
 ```rust
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LocationId(pub String); // scope_id: "local", "ssh://user@host:22", "rc://remote", "od://"
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ScopedPath {
-    pub location: LocationId,
+pub struct FileRef {
+    pub location: FileLocationId,
+    pub scope_id: String,
     pub path: PathBuf,
 }
 ```
 
-- `App` に `LocationRegistry`（`LocationId -> LocationHandle { backend, label, spec/home, ... }`）を置き、
-  `active_location` を別に持つ。SSH は接続先ごとに独立したバックエンドインスタンスを持つ。
-- `FileMetadata` の `path` は各バックエンド内の仮想パスのまま。
-  検索結果・重複結果・マーク集合は `ScopedPath` を使う。
-  - `TaskData::Search` / `TaskData::Duplicates` / `TaskData::Deleted` も `ScopedPath` 化。
-  - `selected_paths` / `marked_paths` も `HashSet<ScopedPath>` にする。
-- UI の一覧表示は `Local: /a/b` / `SSH host: /a/b` のようにロケーションラベルを
-  併記（狭い画面では短縮）。Preview / FileInfo / Edit / Action は `ScopedPath.location`
-  からバックエンドと接続設定を解決する。
-- Search Results の「位置へジャンプ」は対象 `LocationId` を active に切り替え
-  （必要なら接続を再利用/再接続）、そのバックエンドでパスを選択する。
-- `open_task_at` で別ロケーションの Terminal を開く場合も、LocationRegistry から
-  該当バックエンド/接続情報を取得して復帰する。
-- マーク済み削除・スマートマーク Task も `ScopedPath` を扱い、削除結果の
-  クリーンアップをロケーション単位で行う。
+- `LocationRegistry` は `FileLocationId -> { backend, label }` を保持し、削除ワーカーは `FileRef.location` から backend を解決する。
+- `TaskData::Duplicates` / `Deleted` / `SmartMark` と `duplicate_marks` は `FileRef` / `DuplicateGroup` ベース。
+- Search 結果と Explorer の `selected_paths` は `PathBuf` のまま。横断 Search / Dedup の実行 UI と `TaskData::Search` の参照化は将来対応とする。
+- `LocationRegistry` が開いたバックエンドを保持し続ける点は単一タブでは想定内とし、解放設計はタブ実装（`docs/tabs-design.md`）で扱う。
 
 ### 6.2 横断 Search / Dedup の実行
 
-- Search / Duplicate タスクは `Vec<SearchTarget>`（`LocationId + root`）を受け取り、
+- Search / Duplicate タスクは `Vec<SearchTarget>`（`FileLocationId + root`）を受け取り、
   開始時に `LocationRegistry` からバックエンドの `Arc` スナップショットを作成する。
 - 進捗は全体件数 + 対象ロケーション名をメッセージに含める。
   - 例: `Searching 'foo' on SSH host (26 files scanned)`
@@ -679,7 +664,7 @@ pub struct ScopedPath {
 ### 6.3 バルク実行のスコープ処理
 
 複数バックエンドの結果をまとめて選択して Action を実行する場合、
-`ActionContext { selection: Vec<ScopedPath>, active_location: LocationId }` から
+`ActionContext { selection: Vec<FileRef>, active_location: FileLocationId }` から
 **実行計画（ActionPlan）** を作り、実行前に検証する。
 
 #### Backend Operation Action
@@ -694,19 +679,19 @@ pub struct ScopedPath {
 - 宛先を必要とする操作（`copy` / `move` / `rename` / `mkdir`）:
   - 宛先は active location 内のパスとして解決する（相対パスは active の
     `current_dir` 基準）。
-  - `copy` / `move` は全選択項目が宛先と同じ `LocationId` に属する場合のみ許可。
+  - `copy` / `move` は全選択項目が宛先と同じ `FileLocationId` に属する場合のみ許可。
     異なるロケーション間のコピー/移動は「未対応」として明確に拒否する。
     バックエンド間転送（Local↔OneDrive等）は将来の専用 Transfer 操作として
     ストリーミング実装する。
   - `rename` は単一選択・同一ロケーションのみ。`mkdir` は active location のみ。
-- 結果適用は `ScopedPath` 単位で行い、対象ロケーションの画面・マーク・
+- 結果適用は `FileRef` 単位で行い、対象ロケーションの画面・マーク・
   Duplicates グループを更新する。Refresh は影響する各ロケーションについて
   非同期 Directory Loader を要求する（非アクティブは次回表示時に更新でもよい）。
 
 #### Shell Action
 
 - Shell Action は実行ドメイン（Local シェル / SSH 接続先ごとのリモートシェル）に
-  依存するため、`LocationId` ごとに独立した `ExecutionDomain` を持つ。
+  依存するため、`FileLocationId` ごとに独立した `ExecutionDomain` を持つ。
 - 選択項目に `capabilities().shell == false` のバックエンド（OneDrive/rclone）が
   含まれる場合は実行不可とし、理由を表示する。
 - 既定では **1つの実行ドメイン内の選択だけ**を許可する（安全側）。
@@ -729,13 +714,13 @@ pub struct ScopedPath {
 ### 6.4 変更が必要な既存構造
 
 - `App::backend` 単体から `LocationRegistry` + active location へ。
-- タスクのパス・結果・マーク・削除/スマートマークの対象を `ScopedPath` に統一。
+- タスクのパス・結果・マーク・削除/スマートマークの対象を `FileRef` に統一。
 - `Preview` / `FileInfo` / `open_search_result_location` / `open_task_at` の
-  バックエンド解決を `LocationId` 経由に。
+  バックエンド解決を `FileLocationId` 経由に。
 - `BulkAction` ワーカーは単一 backend/単一 SSH spec ではなく、実行計画の
   ドメイン/ロケーション群を扱う。単一ドメイン時は既存挙動を維持。
-- `ActionRunner` はドメインごとの `ScopedPath.path` を使ってコマンド生成し、
-  `ScopedPath` の `location` をシェル文字列へ混ぜない。
+- `ActionRunner` はドメインごとの `FileRef.path` を使ってコマンド生成し、
+  `FileRef` の `location` をシェル文字列へ混ぜない。
 
 ## 7. 設計上の判断（どこまでユーザー定義可能か）
 
@@ -802,7 +787,7 @@ pub struct ScopedPath {
 
 ### 8.3 相互運用・横断実行
 
-- 同じファイルパスを Local と SSH に置いた Dedup で、`ScopedPath` と canonical BLAKE3 に
+- 同じファイルパスを Local と SSH に置いた Dedup で、`FileRef` と canonical BLAKE3 に
   より別ロケーションとして扱われ、異なるハッシュアルゴリズムを誤比較しないこと。
 - 横断 Search の結果一覧でロケーションラベルが表示され、Preview/位置ジャンプ/FileInfo が
   対象バックエンドを解決できること。
@@ -828,7 +813,7 @@ pub struct ScopedPath {
    ActionMenu 能力判定、ActionForm の操作入力 + テスト
 5. `TaskKind::FileOperation` 実行・進捗/キャンセル/結果適用・非同期 Refresh、
    Local/SSH の特権アダプタ（PTY sudo）・既定 Action 移行 + テスト
-6. `LocationRegistry` / `ScopedPath` 化、横断 Search/Dedup の canonical hash と
+6. `LocationRegistry` / `FileRef` 化、横断 Search/Dedup の canonical hash と
    スコープ別バルク実行計画（ドメイン分割・検証）+ テスト
 7. `[[extra_actions]]` のマージ、初回起動サンプル生成（埋め込みテンプレート、
    opt-out、原子作成）+ テスト

@@ -249,4 +249,4 @@ exclude_extensions = []
 include_globs = []
 exclude_globs = []
 hash_concurrency = 2  # parallel canonical hash workers
-verify_hash = false   # re-hash duplicates before deletion
+verify_hash = true    # re-hash duplicates before deletion

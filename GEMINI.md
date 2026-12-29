@@ -114,7 +114,7 @@ exclude_extensions = []
 include_globs = []
 exclude_globs = []
 hash_concurrency = 2  # parallel canonical hash workers
-verify_hash = false   # re-hash duplicates before deletion
+verify_hash = true    # re-hash duplicates before deletion
 ```
 
 `PathFilter::from_duplicate_config` は `max_size > 0 && min_size > max_size` と不正 glob をエラーにする。拡張子は大文字小文字・先頭 `.` を無視し、glob はルート相対パス全体または各パス要素境界からのサフィックスに一致させる。詳細は `docs/duplicates-extension-design.md`。
@@ -273,7 +273,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - Duplicates ビューは共通祖先パスを `Common:` 行にまとめ、相対パスを表示する。共通プレフィックスヘッダと選択中パス行は `duplicate_prefix_marquee` / `duplicate_path_marquee` でスクロール表示し、非選択行は末尾省略する。Paths 行はチェックボックス列クリックでマーク、ダブルクリックで位置ジャンプ、ホイールはフォーカスを奪わず対象ペインをスクロールする。
 - Duplicates の Groups タイトルは表示件数（フィルタ時 `表示/全体`）・reclaimable 合計・ソート列/方向を表示する。`z`/`c`/`n` で reclaimable size / 件数 / ハッシュのソート（同一キーで方向トグル）、`/` で `InputMode::DuplicateFilter` のライブフィルタ（パス / 表示名 / ハッシュ、Enter 確定、Esc で元へ復元）、`C` で全マーク解除。`x` は全マークを確認つきで `TaskKind::DeleteFiles { targets: Vec<DeleteTarget>, verify_hash }` へ渡す。
 - 重複結果は `DuplicateGroup { hash: ContentHash, size, entries: Vec<DuplicateEntry> }`、各エントリは `FileRef` (`location` / `scope_id` / `path`)・`modified`・`identity` を持つ。ハードリンクは同一 `(device, inode)` を折りたたみ、`reclaimable_bytes()` は一意ファイル数から算出する。検出は `walk_files` + `PathFilter` の後に並列 BLAKE3 ハッシュ（`[duplicates].hash_concurrency`）を行い、ハッシュ前後で size/modified が変わったファイルを除外する。
-- マークは `duplicate_marks: HashMap<FileRef, DuplicateValidation>` で保持し、検出結果更新時は `reconcile_duplicate_marks` でスキャン時点と一致しないマークを警告つきで外す。削除ワーカーは `LocationRegistry` で `FileRef.location` の backend を解決し、`validate_delete_target` で size / modified / identity（および `verify_hash=true` なら BLAKE3 内容一致）を再検証してから削除する。Explorer 通常削除は `DeleteTarget { validation: None }`。削除失敗ファイルはマークと結果に残る。
+- マークは `duplicate_marks: HashMap<FileRef, DuplicateValidation>` で保持し、検出結果更新時は `reconcile_duplicate_marks` でスキャン時点と一致しないマークを警告つきで外す。削除ワーカーは `LocationRegistry` で `FileRef.location` の backend を解決し、`validate_delete_target` で size / modified / identity（および既定の `verify_hash=true` では BLAKE3 内容一致）を再検証してから削除する。Explorer 通常削除は `DeleteTarget { validation: None }`。削除失敗ファイルはマークと結果に残る。
 - `SmartMark` は `TaskKind::SmartMark { groups: Vec<Vec<FileRef>>, criterion }`。`N/O` は最新/最古、`L/S` は最長/最短パスを残し、各グループで1件だけ残して他をマークする。Groups フォーカスは全グループ、Paths フォーカスは選択グループが対象。同着は短いパス→辞書順、`modified=None` 混在時はパス順にフォールバックする。成功時は `TaskData::SmartMark { marks: Vec<FileRef>, target_paths: Vec<FileRef> }` で対象スコープの既存マークを置き換え、失敗・キャンセル時は変更しない。完了時に `DuplicateSearch` は `Found N duplicate groups`、`SmartMark` は `Smart mark: Marked N file(s)` の成功通知を出す。`DeleteFiles` は `TaskData::Deleted { deleted: Vec<FileRef>, errors }` を返し `Deleted N file(s)` 通知を維持する。
 - Search Results の選択中パスは `search_result_marquee` で `render_scrolling_text` を適用し、`App::marquee_animation_active` / `next_marquee_delay` の tick 対象にする。
 

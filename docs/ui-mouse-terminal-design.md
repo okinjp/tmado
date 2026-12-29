@@ -652,7 +652,7 @@ pub struct SortState {
 | クリック位置 | 動作 |
 |---|---|
 | Groups行 | そのグループを選択、Paths先頭へリセット、Preview更新、フォーカスをGroupsへ |
-| Paths行のマーク列 | その行を選択しフォーカスをPathsへ。`marked_paths` の該当パスをトグル。Preview更新 |
+| Paths行のマーク列 | その行を選択しフォーカスをPathsへ。`duplicate_marks` の該当 `FileRef` をトグル。Preview更新 |
 | Paths行のそれ以外 | その行を選択しフォーカスをPathsへ。マークは変更しない。Preview更新 |
 | Preview領域 | Previewフォーカス |
 | リスト/Preview外 | 消費して何もしない |

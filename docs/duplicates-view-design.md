@@ -85,7 +85,7 @@
   - `DuplicateSearch`: `Found N duplicate groups`
   - `SmartMark`: `Smart mark: Marked N file(s)`
   - `DeleteFiles`: 既存の `Deleted N file(s)` を維持
-- SmartMark はマークのみを行い、`x` の削除確認後に `TaskKind::DeleteFiles { targets: Vec<DeleteTarget>, verify_hash }` で削除する。`x` は全グループのマークを対象とし、削除前にスキャン時点のメタデータ（と任意でハッシュ）を再検証する。
+- SmartMark はマークのみを行い、`x` の削除確認後に `TaskKind::DeleteFiles { targets: Vec<DeleteTarget>, verify_hash }` で削除する。`x` は全グループのマークを対象とし、削除前にスキャン時点のメタデータを再検証し、既定で BLAKE3 も再計算する。
 - フィルタ・ソート・グループ要約・全マーク解除の詳細は `docs/duplicates-extension-design.md` を参照する。
 
 ## 共通化したコード
