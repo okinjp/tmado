@@ -260,6 +260,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **t**: タスク一覧を表示
 - **r**: 最後の検索結果にジャンプ
 - **n / z / D**: 名前順 / サイズ順 / 日付順でソート（再指定で昇順・降順切替）
+- **.**: 隠しファイル（`.` で始まるファイル）の表示を切り替え（設定ファイルは書き換えず、表示中は Files タイトルに `[Hidden]` を表示）
 - **h / ?**: ガイドの表示切替
 - **Esc**: ステータス/エラーバナーをクリア
 - **q**: 終了
@@ -501,7 +502,7 @@ marquee_max_cycles = 2
 | `theme_color` | `"Yellow"` | アクセント色（`Yellow` / `Blue` / `Green` / `Cyan`） |
 | `confirm_quit` | `true` | 初期画面以外で終了前に確認する |
 | `reverse_scroll` | `false` | マウスホイールのスクロール方向を反転する |
-| `show_hidden` | `false` | 隠しファイルを表示する |
+| `show_hidden` | `false` | 起動時の隠しファイル表示（実行中は `.` で切替可能、設定ファイルは書き換えない） |
 | `show_dotdot` | `true` | `..` を表示する |
 | `show_current` | `true` | `.` を表示する |
 | `duplicate_preview` | `true` | 重複ビューでプレビューを表示する |

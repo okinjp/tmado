@@ -200,15 +200,18 @@ impl Component for ExplorerComponent {
             ]));
         }
 
-        let title = if let Some(pending) = &app.pending_directory_load {
-            match pending.mode {
-                crate::tui::app::DirectoryLoadMode::Refresh => {
-                    " Files [Refreshing...] ".to_string()
-                }
-                crate::tui::app::DirectoryLoadMode::Navigate => " Files [Loading...] ".to_string(),
-            }
-        } else {
-            " Files ".to_string()
+        let pending_status =
+            app.pending_directory_load
+                .as_ref()
+                .map(|pending| match pending.mode {
+                    crate::tui::app::DirectoryLoadMode::Refresh => "Refreshing...",
+                    crate::tui::app::DirectoryLoadMode::Navigate => "Loading...",
+                });
+        let title = match (app.show_hidden, pending_status) {
+            (true, Some(status)) => format!(" Files [Hidden] [{}] ", status),
+            (true, None) => " Files [Hidden] ".to_string(),
+            (false, Some(status)) => format!(" Files [{}] ", status),
+            (false, None) => " Files ".to_string(),
         };
         let block = Block::default()
             .title(title)
@@ -327,6 +330,12 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
 
+                KeyCode::Char('.') => {
+                    if let Err(e) = app.toggle_hidden_files().await {
+                        return Ok(Message::Error(e.to_string()));
+                    }
+                    return Ok(Message::Consume);
+                }
                 KeyCode::Char(' ') => {
                     app.toggle_mark();
                     let _ = app.update_preview().await;

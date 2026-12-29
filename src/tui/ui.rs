@@ -334,6 +334,7 @@ fn conflicts_with_fixed_shortcut(spec: &KeySpec) -> bool {
                 | 'D'
                 | 'x'
                 | ' '
+                | '.'
         )
     )
 }

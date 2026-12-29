@@ -292,6 +292,7 @@ pub struct App {
     pub search_results: Vec<PathBuf>,
     pub sort_by: SortBy,
     pub sort_direction: SortDirection,
+    pub show_hidden: bool,
     pub focus: Focus,
     pub input_mode: InputMode,
     pub input_value: String,
@@ -1013,6 +1014,7 @@ impl App {
             search_results: Vec::new(),
             sort_by: SortBy::Name,
             sort_direction: SortDirection::Ascending,
+            show_hidden: final_config.show_hidden,
             focus: Focus::Explorer,
             input_mode: InputMode::Normal,
             input_value: String::new(),
@@ -3127,7 +3129,7 @@ impl App {
     }
 
     fn prepare_directory_entries(&self, dir: &Path) -> Vec<FileMetadata> {
-        let show_hidden = self.config.show_hidden;
+        let show_hidden = self.show_hidden;
         let needle = self.name_filter.trim().to_lowercase();
         let mut entries: Vec<FileMetadata> = self
             .directory_entries
@@ -3549,6 +3551,51 @@ impl App {
             SortBy::Name => SortDirection::Ascending,
             SortBy::Size | SortBy::Date => SortDirection::Descending,
         }
+    }
+
+    pub async fn toggle_hidden_files(&mut self) -> Result<()> {
+        let old_index = self.table_state.selected().unwrap_or(0);
+        let selected_path = self
+            .table_state
+            .selected()
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| entry.path.clone());
+        self.show_hidden = !self.show_hidden;
+        self.entries = self.prepare_directory_entries(&self.current_dir);
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+        let new_selected_path = if let Some(path) = selected_path.as_ref() {
+            if let Some(index) = self.entries.iter().position(|entry| &entry.path == path) {
+                self.table_state.select(Some(index));
+                Some(path.clone())
+            } else if self.entries.is_empty() {
+                self.table_state.select(None);
+                None
+            } else {
+                let index = old_index.min(self.entries.len().saturating_sub(1));
+                self.table_state.select(Some(index));
+                self.entries.get(index).map(|entry| entry.path.clone())
+            }
+        } else if self.entries.is_empty() {
+            self.table_state.select(None);
+            None
+        } else {
+            let mut index = 0;
+            if self.config.show_dotdot && self.current_dir.parent().is_some() {
+                index += 1;
+            }
+            if self.config.show_current {
+                index += 1;
+            }
+            let index = index.min(self.entries.len().saturating_sub(1));
+            self.table_state.select(Some(index));
+            self.entries.get(index).map(|entry| entry.path.clone())
+        };
+        let state = if self.show_hidden { "shown" } else { "hidden" };
+        self.notify(NotificationLevel::Info, format!("Hidden files: {}", state));
+        if selected_path != new_selected_path {
+            self.update_preview().await?;
+        }
+        Ok(())
     }
 
     pub fn set_sort(&mut self, by: SortBy) {

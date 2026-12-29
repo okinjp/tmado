@@ -250,6 +250,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - 仮想エントリの表示名は `slug[displayName]`。サイト・ライブラリの slug は表示名から生成し衝突時は `-2` を付与。`FileMetadata.display_name` を Explorer が使用する。
 - Graph の `@odata.nextLink` ページングを実装。`scope_id_for_path` でキャッシュを drive 単位に分離。drive 間 copy は `parentReference: { driveId, id }`、drive 間 move は copy 完了後の元アイテム削除で実装。
 - Explorer の `/` キーはキャッシュ済みエントリを対象にしたファイル名フィルタ（`InputMode::Filter`）。追加 API リクエストなしで絞り込み、`Esc` で解除。
+- Explorer の `.` キーは実行時の隠しファイル表示（`App.show_hidden`、初期値は `Config.show_hidden`）を切り替える。`directory_entries` から再構築し、設定ファイルは書き戻さない。選択パスが残れば維持し、消えた場合は近傍を選択して必要時のみ `update_preview` する。表示中は Files タイトルに `[Hidden]` を付ける。
 
 ## キャッシュ・状態データ
 

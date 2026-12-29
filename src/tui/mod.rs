@@ -2484,17 +2484,150 @@ mod tests {
         std::fs::write(dir.path().join("visible.txt"), "public")?;
         let mut app = App::new(dir.path().to_path_buf(), db_path, None, false).await?;
         app.refresh().await?;
+        assert!(!app.show_hidden);
         assert!(app
             .entries
             .iter()
             .all(|e| e.path.file_name().and_then(|n| n.to_str()) != Some(".hidden")));
 
-        app.config.show_hidden = true;
-        app.refresh().await?;
+        let visible_path = dir.path().join("visible.txt");
+        select_path(&mut app, &visible_path);
+        app.toggle_hidden_files().await?;
+        assert!(app.show_hidden);
+        assert!(!app.config.show_hidden);
         assert!(app
             .entries
             .iter()
             .any(|e| e.path.file_name().and_then(|n| n.to_str()) == Some(".hidden")));
+        assert_eq!(
+            app.current_preview_path().as_deref(),
+            Some(visible_path.as_path())
+        );
+        assert_eq!(
+            app.notifications.current_message(),
+            Some("Hidden files: shown")
+        );
+
+        // Cached entries are rebuilt without re-reading the backend.
+        std::fs::remove_dir_all(dir.path())?;
+        let hidden_path = app.current_dir.join(".hidden");
+        select_path(&mut app, &hidden_path);
+        app.toggle_hidden_files().await?;
+        assert!(!app.show_hidden);
+        assert!(app
+            .entries
+            .iter()
+            .all(|e| e.path.file_name().and_then(|n| n.to_str()) != Some(".hidden")));
+        assert_eq!(
+            app.current_preview_path().as_deref(),
+            Some(visible_path.as_path())
+        );
+        assert_eq!(
+            app.notifications.current_message(),
+            Some("Hidden files: hidden")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hidden_files_initial_config_filter_and_empty_entries() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        std::fs::write(dir.path().join(".hidden"), "secret")?;
+        std::fs::write(dir.path().join("alpha.txt"), "a")?;
+        let config_path = db_dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "show_hidden = true\nshow_dotdot = false\nshow_current = false\n",
+        )?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            Some(config_path),
+            false,
+        )
+        .await?;
+        assert!(app.show_hidden);
+        assert!(app.config.show_hidden);
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with(".hidden")));
+
+        app.set_name_filter("alpha".into());
+        app.toggle_hidden_files().await?;
+        assert!(!app.show_hidden);
+        assert!(app.config.show_hidden);
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("alpha.txt")));
+        assert!(app
+            .entries
+            .iter()
+            .all(|entry| !entry.path.ends_with(".hidden")));
+
+        app.clear_name_filter();
+        assert!(app
+            .entries
+            .iter()
+            .all(|entry| !entry.path.ends_with(".hidden")));
+
+        app.set_name_filter("hidden".into());
+        assert!(app.entries.is_empty());
+        app.toggle_hidden_files().await?;
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with(".hidden")));
+        app.toggle_hidden_files().await?;
+        assert!(app.entries.is_empty());
+        assert_eq!(app.table_state.selected(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hidden_toggle_key_and_ui_feedback() -> Result<()> {
+        use crate::tui::components::explorer::ExplorerComponent;
+        use crate::tui::components::guide_overlay::GuideOverlayComponent;
+        use crate::tui::components::{Component, Message};
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        std::fs::write(dir.path().join("file.txt"), "hello")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.refresh().await?;
+        let mut explorer = ExplorerComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 50))?;
+        let dot = Event::Key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+
+        let msg = explorer.handle_event(&dot, &mut app).await?;
+        assert!(matches!(msg, Message::Consume));
+        assert!(app.show_hidden);
+        terminal.draw(|f| explorer.draw(f, f.area(), &mut app))?;
+        assert!(rendered_text(&terminal).contains("Files [Hidden]"));
+
+        let mut guide = GuideOverlayComponent::new();
+        app.show_guide_overlay = true;
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Toggle hidden files"));
+        assert!(text.contains("currently shown"));
+
+        let msg = explorer.handle_event(&dot, &mut app).await?;
+        assert!(matches!(msg, Message::Consume));
+        assert!(!app.show_hidden);
+        terminal.draw(|f| guide.draw(f, f.area(), &mut app))?;
+        let text = rendered_text(&terminal);
+        assert!(text.contains("currently hidden"));
+        assert!(!text.contains("Files [Hidden]"));
         Ok(())
     }
 
@@ -3651,6 +3784,17 @@ mod tests {
         .await?;
         assert_eq!(app_none.refresh_alt_key, None);
         assert!(!is_refresh_shortcut(&app_none, &f5));
+
+        let config_dot = config_dir.path().join("dot.toml");
+        std::fs::write(&config_dot, "[input]\nrefresh_alt_key = \".\"\n")?;
+        let app_dot = App::new(
+            dir.path().to_path_buf(),
+            config_dir.path().join("dot.db"),
+            Some(config_dot),
+            false,
+        )
+        .await?;
+        assert_eq!(app_dot.refresh_alt_key, Some(crate::tui::ui::KeySpec::F(5)));
         Ok(())
     }
 

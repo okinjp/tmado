@@ -7,6 +7,7 @@
 # theme_color = "Yellow"
 # confirm_quit = true
 # reverse_scroll = false
+# Initial hidden-file visibility (toggle at runtime with '.'; not written back)
 # show_hidden = false
 # show_dotdot = true
 # show_current = true

@@ -226,6 +226,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/action-form-source-header-design.md`](docs/action-form-source-header-design.md) | ActionForm ソースヘッダ表示の将来設計（Backend Operation 限定） |
 | [`docs/action-placeholders-design.md`](docs/action-placeholders-design.md) | パス値・Action プレースホルダー（`source` / `destination` URI・path）の設計 |
 | [`docs/backend-transfer-design.md`](docs/backend-transfer-design.md) | ストレージバックエンド間転送、衝突解決、排他作成・上書き・中止時の制限 |
+| [`docs/hidden-files-toggle-design.md`](docs/hidden-files-toggle-design.md) | Explorer の隠しファイル表示トグル（実行時状態、キャッシュ再構築、UI 表示） |
 | [`docs/shared-selection-preview-design.md`](docs/shared-selection-preview-design.md) | 衝突・重複画面の選択/プレビュー UI 共通化、手動プレビュー、クロスバックエンド重複の将来設計 |
 | [`docs/tabs-design.md`](docs/tabs-design.md) | 複数タブ、タブ間転送、`tab://` 仮想ストレージ参照の将来設計（v0.1.4 では無効） |
 

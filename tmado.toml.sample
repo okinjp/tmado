@@ -8,7 +8,7 @@ confirm_quit = true
 reverse_scroll = false
 # Legacy alias for [preview] delay_ms (milliseconds). Prefer [preview].delay_ms.
 # preview_debounce_ms = 50
-# Show hidden files / ".." / "." entries in the file list
+# Initial hidden-file visibility (toggle at runtime with '.'; not written back)
 show_hidden = false
 show_dotdot = true
 show_current = true
