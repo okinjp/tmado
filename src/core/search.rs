@@ -1,80 +1,81 @@
-use crate::core::{ProgressUpdate, StorageBackend};
+use crate::core::walk::{walk_files, FileVisitor, PathFilter};
+use crate::core::{FileMetadata, ProgressUpdate, StorageBackend};
 use anyhow::Result;
-use std::path::PathBuf;
+use async_trait::async_trait;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub struct SearchEngine;
 
+struct SearchVisitor<'a> {
+    backend: &'a dyn StorageBackend,
+    query: &'a str,
+    max_file_bytes: Option<u64>,
+    progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    cancel_token: CancellationToken,
+    results: Vec<PathBuf>,
+    scanned: u64,
+}
+
+#[async_trait]
+impl FileVisitor for SearchVisitor<'_> {
+    async fn visit_file(&mut self, path: &PathBuf, meta: &FileMetadata) -> Result<()> {
+        self.scanned += 1;
+        if self.scanned % 20 == 0 {
+            if let Some(tx) = &self.progress_tx {
+                let _ = tx.send(ProgressUpdate::Running {
+                    current: self.scanned,
+                    total: 0,
+                    message: format!("Searching... ({} files scanned)", self.scanned),
+                });
+            }
+        }
+        if self
+            .max_file_bytes
+            .is_some_and(|limit| limit > 0 && meta.size > limit)
+        {
+            return Ok(());
+        }
+        match self
+            .backend
+            .file_contains(path, self.query, &self.cancel_token)
+            .await
+        {
+            Ok(true) => self.results.push(path.clone()),
+            Ok(false) => {}
+            Err(error) => log::debug!("Search skipped {:?}: {}", path, error),
+        }
+        Ok(())
+    }
+}
+
 impl SearchEngine {
     pub async fn search(
         backend: &dyn StorageBackend,
-        root: &PathBuf,
+        root: &Path,
         query: &str,
         progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
     ) -> Result<Vec<PathBuf>> {
-        let max_file_bytes = backend.max_search_file_bytes();
-        let mut results = Vec::new();
-        let mut stack = vec![root.clone()];
-        let mut scanned = 0;
-
-        if let Some(ref tx) = progress_tx {
+        if let Some(tx) = &progress_tx {
             let _ = tx.send(ProgressUpdate::Started(format!(
                 "Searching for '{}'...",
                 query
             )));
         }
-
-        while let Some(current_path) = stack.pop() {
-            if cancel_token.is_cancelled() {
-                return Ok(Vec::new());
-            }
-            let entries = backend.list_directory(&current_path).await?;
-            for entry in entries {
-                if entry.is_dir {
-                    if !entry.is_symlink {
-                        stack.push(entry.path);
-                    }
-                } else {
-                    scanned += 1;
-                    if scanned % 20 == 0 {
-                        if let Some(ref tx) = progress_tx {
-                            let _ = tx.send(ProgressUpdate::Running {
-                                current: scanned,
-                                total: 0,
-                                message: format!("Searching... ({} files scanned)", scanned),
-                            });
-                        }
-                    }
-
-                    if entry.is_symlink {
-                        continue;
-                    }
-                    if max_file_bytes
-                        .map(|limit| limit > 0 && entry.size > limit)
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    match backend
-                        .file_contains(&entry.path, query, &cancel_token)
-                        .await
-                    {
-                        Ok(true) => results.push(entry.path),
-                        Ok(false) => {}
-                        Err(error) => {
-                            log::debug!("Search skipped {:?}: {}", entry.path, error);
-                        }
-                    }
-                    if cancel_token.is_cancelled() {
-                        return Ok(results);
-                    }
-                }
-            }
-        }
-
-        Ok(results)
+        let mut visitor = SearchVisitor {
+            backend,
+            query,
+            max_file_bytes: backend.max_search_file_bytes(),
+            progress_tx,
+            cancel_token: cancel_token.clone(),
+            results: Vec::new(),
+            scanned: 0,
+        };
+        let filter = PathFilter::allow_all();
+        walk_files(backend, root, &filter, &cancel_token, &mut visitor).await?;
+        Ok(visitor.results)
     }
 }
 

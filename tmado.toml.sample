@@ -14,6 +14,7 @@ show_dotdot = true
 show_current = true
 # Show file preview in the duplicates view
 duplicate_preview = true
+
 # Initial image scale mode: "FitAll", "FitWidth", "FitHeight", "ActualSize"
 image_scale_mode = "FitAll"
 # Image background: "None", "Gray", "Checkerboard"
@@ -237,3 +238,15 @@ marquee_max_cycles = 2
 #
 # NOTE: [[actions]] replaces the entire built-in action list.
 # To keep the built-ins, use [[extra_actions]] instead.
+
+[duplicates]
+# Scan filters and safety for duplicate detection
+include_hidden = false
+min_size = 1          # 0 includes empty files
+max_size = 0          # 0 disables the upper size limit
+include_extensions = []
+exclude_extensions = []
+include_globs = []
+exclude_globs = []
+hash_concurrency = 2  # parallel canonical hash workers
+verify_hash = false   # re-hash duplicates before deletion

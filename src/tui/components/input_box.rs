@@ -53,11 +53,16 @@ impl InputBoxComponent {
             return;
         }
         let was_filter = app.input_mode == InputMode::Filter;
+        let was_duplicate_filter = app.input_mode == InputMode::DuplicateFilter;
         app.input_mode = InputMode::Normal;
         app.input_value.clear();
         if was_filter {
             let restore = app.filter_original.take().unwrap_or_default();
             app.set_name_filter(restore);
+            let _ = app.update_preview().await;
+        } else if was_duplicate_filter {
+            let restore = app.filter_original.take().unwrap_or_default();
+            app.set_duplicate_group_filter(restore);
             let _ = app.update_preview().await;
         }
     }
@@ -66,6 +71,7 @@ impl InputBoxComponent {
         let title = match app.input_mode {
             InputMode::Search => " Search Keyword ".to_string(),
             InputMode::Filter => " Filter Filename ".to_string(),
+            InputMode::DuplicateFilter => " Filter Groups ".to_string(),
             _ => " Input ".to_string(),
         };
 
@@ -326,6 +332,10 @@ impl Component for InputBoxComponent {
                         app.filter_original = None;
                         app.set_name_filter(app.input_value.clone());
                         let _ = app.update_preview().await;
+                    } else if mode == InputMode::DuplicateFilter {
+                        app.filter_original = None;
+                        app.set_duplicate_group_filter(app.input_value.clone());
+                        let _ = app.update_preview().await;
                     } else if mode == InputMode::Search {
                         if let Err(e) = app.run_keyword_search().await {
                             return Ok(Message::Error(e.to_string()));
@@ -342,6 +352,9 @@ impl Component for InputBoxComponent {
                     if app.input_mode == InputMode::Filter {
                         app.set_name_filter(app.input_value.clone());
                         let _ = app.update_preview().await;
+                    } else if app.input_mode == InputMode::DuplicateFilter {
+                        app.set_duplicate_group_filter(app.input_value.clone());
+                        let _ = app.update_preview().await;
                     }
                     return Ok(Message::Consume);
                 }
@@ -349,6 +362,9 @@ impl Component for InputBoxComponent {
                     app.input_value.pop();
                     if app.input_mode == InputMode::Filter {
                         app.set_name_filter(app.input_value.clone());
+                        let _ = app.update_preview().await;
+                    } else if app.input_mode == InputMode::DuplicateFilter {
+                        app.set_duplicate_group_filter(app.input_value.clone());
                         let _ = app.update_preview().await;
                     }
                     return Ok(Message::Consume);
@@ -363,6 +379,9 @@ impl Component for InputBoxComponent {
             app.input_value.push_str(&cleaned);
             if app.input_mode == InputMode::Filter {
                 app.set_name_filter(app.input_value.clone());
+                let _ = app.update_preview().await;
+            } else if app.input_mode == InputMode::DuplicateFilter {
+                app.set_duplicate_group_filter(app.input_value.clone());
                 let _ = app.update_preview().await;
             }
             return Ok(Message::Consume);

@@ -1,5 +1,5 @@
 use crate::core::duplicate::SmartMarkCriterion;
-use crate::tui::app::{App, Focus, ViewMode};
+use crate::tui::app::{App, DuplicateSortBy, Focus, InputMode, ViewMode};
 use crate::tui::components::preview::render_preview_pane;
 use crate::tui::components::{Component, Message};
 use crate::tui::marquee::{render_scrolling_text, MarqueeConfig};
@@ -7,7 +7,7 @@ use crate::tui::ui::{
     list_content_row_at, list_row_at, rect_contains, truncate_end_width, truncate_middle_width,
     DoubleClickTracker, LIST_WHEEL_STEP,
 };
-use crate::tui::utils::common_parent_prefix;
+use crate::tui::utils::{common_parent_prefix, format_size};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use ratatui::{
@@ -61,7 +61,7 @@ impl DuplicateComponent {
         }
     }
 
-    fn open_selected_path<'a>(&self, app: &'a App) -> Option<PathBuf> {
+    fn open_selected_path(&self, app: &App) -> Option<PathBuf> {
         let _ = self;
         app.current_preview_path()
     }
@@ -80,7 +80,6 @@ impl Component for DuplicateComponent {
             _ => Color::Yellow,
         };
 
-        // Split the provided area (usually the main horizontal chunk 0)
         let main_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
@@ -89,14 +88,52 @@ impl Component for DuplicateComponent {
         app.ui_layout.list = main_chunks[0];
         app.ui_layout.detail = main_chunks[1];
 
-        let groups: Vec<ListItem> = app
+        let group_indices = app.duplicate_group_indices();
+        let visible_reclaimable: u64 = group_indices
+            .iter()
+            .map(|index| app.duplicates[*index].reclaimable_bytes())
+            .sum();
+        let total_reclaimable: u64 = app
             .duplicates
             .iter()
-            .map(|(h, p)| {
+            .map(|group| group.reclaimable_bytes())
+            .sum();
+        let sort_label = match app.duplicate_sort_by {
+            DuplicateSortBy::Count => "count",
+            DuplicateSortBy::ReclaimableSize => "size",
+            DuplicateSortBy::Hash => "hash",
+        };
+        let sort_arrow = match app.duplicate_sort_direction {
+            crate::tui::app::SortDirection::Ascending => "↑",
+            crate::tui::app::SortDirection::Descending => "↓",
+        };
+        let groups_title = if app.duplicate_group_filter.trim().is_empty() {
+            format!(
+                " Groups {} · {} · {}{} ",
+                app.duplicates.len(),
+                format_size(total_reclaimable),
+                sort_label,
+                sort_arrow
+            )
+        } else {
+            format!(
+                " Groups {}/{} · {} · {}{} ",
+                group_indices.len(),
+                app.duplicates.len(),
+                format_size(visible_reclaimable),
+                sort_label,
+                sort_arrow
+            )
+        };
+        let groups: Vec<ListItem> = group_indices
+            .iter()
+            .map(|index| {
+                let group = &app.duplicates[*index];
                 ListItem::new(format!(
-                    "Hash: {} ({} files)",
-                    &h[..h.len().min(8)],
-                    p.len()
+                    "Hash: {}  {} files  {}",
+                    group.hash.short(),
+                    group.entries.len(),
+                    format_size(group.reclaimable_bytes())
                 ))
             })
             .collect();
@@ -106,7 +143,7 @@ impl Component for DuplicateComponent {
                 .highlight_style(Style::default().bg(Color::Blue).fg(Color::White))
                 .block(
                     Block::default()
-                        .title(" Groups ")
+                        .title(groups_title)
                         .borders(Borders::ALL)
                         .border_style(if app.focus == Focus::DuplicateGroups {
                             Style::default().fg(theme_color)
@@ -130,12 +167,14 @@ impl Component for DuplicateComponent {
         app.ui_layout.paths = Some(paths_area);
         app.ui_layout.preview = preview_area;
 
-        let group_idx = app.list_state.selected().unwrap_or(0);
-        let selected_paths: Vec<PathBuf> = app
-            .duplicates
-            .get(group_idx)
-            .map(|(_, paths)| paths.clone())
+        let entries = app
+            .selected_duplicate_group()
+            .map(|group| group.entries.clone())
             .unwrap_or_default();
+        let selected_paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| entry.file.path.clone())
+            .collect();
         let display = DuplicatePathDisplay::from_paths(&selected_paths);
         let paths_block = Block::default()
             .title(" Paths ")
@@ -150,6 +189,10 @@ impl Component for DuplicateComponent {
 
         let now = Instant::now();
         let marquee_config = MarqueeConfig::from_ui(&app.config.ui);
+        let group_key = app
+            .selected_duplicate_group_index()
+            .map(|index| index.to_string())
+            .unwrap_or_else(|| "none".to_string());
         let (header_rect, list_rect) = if let Some(prefix) =
             display.prefix.as_deref().filter(|_| paths_inner.height > 0)
         {
@@ -163,7 +206,7 @@ impl Component for DuplicateComponent {
             let header_text = format!(" Common: {}", prefix);
             let header_width = header_text.width();
             let viewport = header_rect.width as usize;
-            let key = format!("duplicates:prefix:{}:{}", group_idx, prefix);
+            let key = format!("duplicates:prefix:{}:{}", group_key, prefix);
             let rendered = render_scrolling_text(
                 &mut app.duplicate_prefix_marquee,
                 now,
@@ -191,11 +234,11 @@ impl Component for DuplicateComponent {
         let list_width = list_rect.width as usize;
         let viewport = list_width.saturating_sub(marker_width);
         let selected_path_idx = app.path_list_state.selected().unwrap_or(0);
-        let items: Vec<ListItem> = selected_paths
+        let items: Vec<ListItem> = entries
             .iter()
             .enumerate()
-            .map(|(idx, path)| {
-                let mark = if app.marked_paths.contains(path) {
+            .map(|(idx, entry)| {
+                let mark = if app.duplicate_marks.contains_key(&entry.file) {
                     "[x] "
                 } else {
                     "[ ] "
@@ -208,8 +251,8 @@ impl Component for DuplicateComponent {
                 let rendered = if idx == selected_path_idx {
                     let key = format!(
                         "duplicates:path:{}:{}:{}",
-                        group_idx,
-                        path.display(),
+                        group_key,
+                        entry.file.path.display(),
                         viewport
                     );
                     render_scrolling_text(
@@ -274,6 +317,33 @@ impl Component for DuplicateComponent {
                     let _ = app.update_preview().await;
                     return Ok(Message::Consume);
                 }
+                KeyCode::Char('/') => {
+                    app.notify_clear();
+                    app.input_mode = InputMode::DuplicateFilter;
+                    app.filter_original = Some(app.duplicate_group_filter.clone());
+                    app.input_value = app.duplicate_group_filter.clone();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('z') => {
+                    app.set_duplicate_sort(DuplicateSortBy::ReclaimableSize);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('c') => {
+                    app.set_duplicate_sort(DuplicateSortBy::Count);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('n') => {
+                    app.set_duplicate_sort(DuplicateSortBy::Hash);
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('C') => {
+                    app.clear_duplicate_marks();
+                    let _ = app.update_preview().await;
+                    return Ok(Message::Consume);
+                }
                 KeyCode::Char('A') => {
                     app.mark_all_in_group();
                     return Ok(Message::Consume);
@@ -299,7 +369,7 @@ impl Component for DuplicateComponent {
                     return Ok(Message::Consume);
                 }
                 KeyCode::Char('x') => {
-                    if !app.marked_paths.is_empty() {
+                    if !app.duplicate_marks.is_empty() {
                         let _ = app.delete_marked().await;
                     }
                     return Ok(Message::Consume);
@@ -337,19 +407,18 @@ impl Component for DuplicateComponent {
                 let paths_header = app.ui_layout.duplicate_paths_header.unwrap_or_default();
                 let paths_list = app.ui_layout.duplicate_paths_list.unwrap_or_default();
                 let preview_rect = app.ui_layout.preview.unwrap_or_default();
-                let group_idx = app.list_state.selected().unwrap_or(0);
-                let paths_len = app
-                    .duplicates
-                    .get(group_idx)
-                    .map(|(_, p)| p.len())
-                    .unwrap_or(0);
+                let group_order_len = app.duplicate_group_indices().len();
+                let entries = app
+                    .selected_duplicate_group()
+                    .map(|group| group.entries.clone())
+                    .unwrap_or_default();
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if rect_contains(groups_rect, x, y) {
                             if let Some(row) = list_row_at(
                                 groups_rect,
                                 app.list_state.offset(),
-                                app.duplicates.len(),
+                                group_order_len,
                                 false,
                                 y,
                             ) {
@@ -364,21 +433,16 @@ impl Component for DuplicateComponent {
                                 }
                             }
                         } else if rect_contains(paths_header, x, y) {
-                            // Consume clicks on the common-prefix header without
-                            // changing selection or focus.
+                            // Consume clicks on the common-prefix header.
                         } else if rect_contains(paths_list, x, y) {
                             if let Some(row) = list_content_row_at(
                                 paths_list,
                                 app.path_list_state.offset(),
-                                paths_len,
+                                entries.len(),
                                 y,
                             ) {
                                 let old_selected_path = app.current_preview_path();
-                                let Some(path) = app
-                                    .duplicates
-                                    .get(group_idx)
-                                    .and_then(|(_, paths)| paths.get(row).cloned())
-                                else {
+                                let Some(entry) = entries.get(row).cloned() else {
                                     return Ok(Message::Consume);
                                 };
                                 app.path_list_state.select(Some(row));
@@ -392,10 +456,12 @@ impl Component for DuplicateComponent {
                                         let _ = app.update_preview().await;
                                     }
                                 } else if self.double_click.is_double_click(x, y, row) {
-                                    if let Err(error) = app.open_path_location(path).await {
+                                    if let Err(error) =
+                                        app.open_path_location(entry.file.path).await
+                                    {
                                         return Ok(Message::Error(error.to_string()));
                                     }
-                                } else if old_selected_path != Some(path) {
+                                } else if old_selected_path != Some(entry.file.path) {
                                     let _ = app.update_preview().await;
                                 }
                             }

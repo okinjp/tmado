@@ -17,11 +17,13 @@ Rust 製の単一バイナリ (`tmado`) で、TUI とコアを分離し、非同
 - `src/core/onedrive.rs`: Microsoft Graph API 用 `StorageBackend`（`od://` 仮想ルート、OneDrive for Business、`od://sites/<slug>/<library>` の複数 SharePoint サイト、`od://shared` 共有アイテム、ページング、drive 単位 scope、drive 間 copy / copy+delete move のキャンセル対応と range 応答の長さ検証、OAuth2 デバイスフロー、トークン保存/読み込み）。転送先として upload session（`conflictBehavior=fail`、上書きは eTag/`If-Match`、`deferCommit` 後の明示コミット、中止時 `DELETE`、空ファイル対応）を実装する。期限ベースの refresh と失敗抑止は token path ごとの共有 token store で行う。
 - `src/core/rclone.rs`: `rclone` CLI 経由の `StorageBackend`（`rc://remote/path`、シェル非経由の `mkdir` / `copyto` / `moveto` / `deletefile` / `rmdir` / `purge`）。転送元はタスク単位の持続 `rclone cat` 子プロセスで範囲読み取りし、転送先は一時ファイルへの `rcat` と完了時の `moveto`、中止時の子プロセス kill と一時ファイル削除 best-effort を実装する。子プロセスは `ChildGuard` + `kill_on_drop` で失敗・ドロップ・キャンセル時に終了し、キャンセル可能な一覧取得・プレビュー入力転送に対応。
 - `src/core/ssh.rs` / `src/core/ssh_pty.rs`: OpenSSH + SFTP v3 の `SshBackend`（`ssh://user@host[:port]/path` / `--ssh`）、SFTP MKDIR/RMDIR/RENAME/SETSTAT と転送 session、タスク単位で閉じる持続 read handle / writer 接続、排他作成と trusted-directory 制約付き上書き、中止時の partial 削除 / 接続 kill、SSHオプション解決・認証 PTY・リモートコマンド組み立て・監視ヘルパー生成。
-- `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 + キャッシュ）。
-- `src/core/search.rs`: `SearchEngine`（キーワード検索）。
+- `src/core/file_ref.rs`: `FileRef` / `FileLocationId` / `ContentHash` / `HashAlgorithm` / `FileIdentity` / `LocationRegistry`（バックエンド非依存のファイル参照と location 解決）。
+- `src/core/walk.rs`: `PathFilter` / `FileVisitor` / `walk_files`（hidden・size・extension・glob フィルタと symlink を辿らない共通ファイル走査）。
+- `src/core/duplicate.rs`: `DuplicateDetector`（サイズグルーピング + BLAKE3 並列ハッシュ + キャッシュ + ハードリンク折りたたみ）、`DuplicateEntry` / `DuplicateGroup` / `DuplicateValidation`、`validate_delete_target`、SmartMark キーパー選択。
+- `src/core/search.rs`: `SearchEngine`（キーワード検索。`walk_files` と `PathFilter::allow_all()` を共有）。
 - `src/core/action.rs`: `ActionRunner`（Shell Action のプレースホルダ置換、`{source.uri}` / `{source.path}` / `{destination.uri}` / `{destination.path}` の location 展開、一括/個別コマンド生成）。
 - `src/core/archive.rs`: zip / tar / tar.gz / tar.zst / tar.xz / tar.bz2 の内容一覧（`StorageBackend::read_range` を使用）。
-- `src/core/config.rs`: `Config`、`PreviewConfig`、`TaskConfig`、`CacheConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
+- `src/core/config.rs`: `Config`、`PreviewConfig`、`DuplicateConfig`、`TaskConfig`、`CacheConfig`、画像スケール/背景設定、設定ファイル探索、`extra_actions` の既定 Action への追記、初回起動サンプル生成 (`config_template.toml` を `include_str!`、`TMADO_NO_CONFIG_SAMPLE=1` で無効化)。
 - `src/core/terminal.rs`: `portable-pty` + `vt100` による TUI 内ターミナルセッション（サイズ変更・終了監視・kill 対応）。
 - `src/tui/mod.rs`: 端末初期化、TUI イベントループ、コンポーネントへの配送、ターミナル入力変換。
 - `src/tui/app.rs`: `App` 状態、将来の複数タブ用 `WorkspaceTab` スケルトン（v0.1.4 では `WORKSPACE_TABS_ENABLED = false` でタブ UI / `tab://` を無効化し単一ワークスペース固定）、宛先補完（`ssh://` / `od://` / `rc://`）、転送衝突の待機状態と SaveAs 再入力復元、プレビュー処理、画像ズーム/パン、タスク管理、ファイル操作、マウス処理。
@@ -99,6 +101,23 @@ encode_cache_entries = 2
 
 旧トップレベル `preview_debounce_ms` は `preview.delay_ms` の互換エイリアスとして受け付ける（指定時は Local の遅延として優先）。
 その他の関連設定: `image_scale_mode`（既定 `FitAll`）、`image_background`（既定 `Checkerboard`）、`duplicate_preview`（既定 true）。
+
+### 重複検索設定（既定値）
+
+```toml
+[duplicates]
+include_hidden = false
+min_size = 1          # 0 includes empty files
+max_size = 0          # 0 disables the upper size limit
+include_extensions = []
+exclude_extensions = []
+include_globs = []
+exclude_globs = []
+hash_concurrency = 2  # parallel canonical hash workers
+verify_hash = false   # re-hash duplicates before deletion
+```
+
+`PathFilter::from_duplicate_config` は `max_size > 0 && min_size > max_size` と不正 glob をエラーにする。拡張子は大文字小文字・先頭 `.` を無視し、glob はルート相対パス全体または各パス要素境界からのサフィックスに一致させる。詳細は `docs/duplicates-extension-design.md`。
 プレビューは遅延後にバックグラウンドworkerでデコード/エンコード/構文ハイライトし、読み込み中はブランク領域に対象パスと任意のスピナーを表示する。エンコードは `encode_delay_ms` で連続操作をまとめて開始する。大きな画像は `max_pixels` で上限を守り、`max_dimension` へ縮小してからキャッシュするため常駐メモリを抑える。8MiB超のファイルは先読みしない。
 
 ### タスク設定（既定値）
@@ -181,7 +200,7 @@ max_age_days = 90    # 未使用エントリの期限（0で期限なし）
   - Guideは `Files` / `Preview/Edit` / `Duplicates` / `Information` の4セクション（Information は常に末尾）。`Tab`/矢印/数字/タブクリックで切替、Duplicates画面では `Duplicates` を既定表示、Informationで画像プロトコルを一時切替（`p`/`Shift-p`/`Backspace`/チップクリック）。
   - ソートキー `n/z/D` は同一列再指定で方向トグル（フロントエンドソートのみ）。再取得は `R` または `[input] refresh_alt_key`（既定`F5`）。`r` は従来通り最後の検索結果ジャンプ。
   - 一覧ホイールは1ノッチ1行（reverse_scroll対応、クランプ時はプレビュー再読込なし）。StatusBarの `[R/F5] Refresh` はクリックでも再取得可能。
-  - Explorer右クリックメニューは File（Open/Edit/Preview/Mark）/ Tools（Refresh/Search/Duplicate/GoTo/Tasks）/ Actions（設定action）をセクション表示し、ショートカットを併記する。画像表示中のEditは無効。
+  - Explorer右クリックメニューは File（Open/Edit/Preview/Mark）/ Tools（Refresh/Search/Duplicate/GoTo/Tasks）/ Actions（設定action）をセクション表示し、ショートカットを併記する。ディレクトリ選択時は Tools に `Duplicate Search in Folder` が追加され、`App::run_duplicate_search_at` で選択フォルダをルートに検索する。画像表示中のEditは無効。
   - 狭い画面でもポップアップは全画面化せず、`popup_bounds` 内へのクランプ、内部スクロール、ショートカット列省略、Guideタブ短縮、Quitボタン縦配置で適応する。
 
 ## TUI・プレビュー
@@ -252,13 +271,17 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - Explorer の `/` キーはキャッシュ済みエントリを対象にしたファイル名フィルタ（`InputMode::Filter`）。追加 API リクエストなしで絞り込み、`Esc` で解除。
 - Explorer の `.` キーは実行時の隠しファイル表示（`App.show_hidden`、初期値は `Config.show_hidden`）を切り替える。`directory_entries` から再構築し、設定ファイルは書き戻さない。選択パスが残れば維持し、消えた場合は近傍を選択して必要時のみ `update_preview` する。表示中は Files タイトルに `[Hidden]` を付ける。
 - Duplicates ビューは共通祖先パスを `Common:` 行にまとめ、相対パスを表示する。共通プレフィックスヘッダと選択中パス行は `duplicate_prefix_marquee` / `duplicate_path_marquee` でスクロール表示し、非選択行は末尾省略する。Paths 行はチェックボックス列クリックでマーク、ダブルクリックで位置ジャンプ、ホイールはフォーカスを奪わず対象ペインをスクロールする。
-- `SmartMark` は `TaskKind::SmartMark { groups, criterion }`。`N/O` は最新/最古、`L/S` は最長/最短パスを残し、各グループで1件だけ残して他をマークする。Groups フォーカスは全グループ、Paths フォーカスは選択グループが対象。同着は短いパス→辞書順、`modified=None` 混在時はパス順にフォールバックする。成功時は `TaskData::SmartMark { marks, target_paths }` で対象スコープの既存マークを置き換え、失敗・キャンセル時は変更しない。完了時に `DuplicateSearch` は `Found N duplicate groups`、`SmartMark` は `Smart mark: Marked N file(s)` の成功通知を出す。`DeleteFiles` は既存の `Deleted N file(s)` 通知を維持する。
+- Duplicates の Groups タイトルは表示件数（フィルタ時 `表示/全体`）・reclaimable 合計・ソート列/方向を表示する。`z`/`c`/`n` で reclaimable size / 件数 / ハッシュのソート（同一キーで方向トグル）、`/` で `InputMode::DuplicateFilter` のライブフィルタ（パス / 表示名 / ハッシュ、Enter 確定、Esc で元へ復元）、`C` で全マーク解除。`x` は全マークを確認つきで `TaskKind::DeleteFiles { targets: Vec<DeleteTarget>, verify_hash }` へ渡す。
+- 重複結果は `DuplicateGroup { hash: ContentHash, size, entries: Vec<DuplicateEntry> }`、各エントリは `FileRef` (`location` / `scope_id` / `path`)・`modified`・`identity` を持つ。ハードリンクは同一 `(device, inode)` を折りたたみ、`reclaimable_bytes()` は一意ファイル数から算出する。検出は `walk_files` + `PathFilter` の後に並列 BLAKE3 ハッシュ（`[duplicates].hash_concurrency`）を行い、ハッシュ前後で size/modified が変わったファイルを除外する。
+- マークは `duplicate_marks: HashMap<FileRef, DuplicateValidation>` で保持し、検出結果更新時は `reconcile_duplicate_marks` でスキャン時点と一致しないマークを警告つきで外す。削除ワーカーは `LocationRegistry` で `FileRef.location` の backend を解決し、`validate_delete_target` で size / modified / identity（および `verify_hash=true` なら BLAKE3 内容一致）を再検証してから削除する。Explorer 通常削除は `DeleteTarget { validation: None }`。削除失敗ファイルはマークと結果に残る。
+- `SmartMark` は `TaskKind::SmartMark { groups: Vec<Vec<FileRef>>, criterion }`。`N/O` は最新/最古、`L/S` は最長/最短パスを残し、各グループで1件だけ残して他をマークする。Groups フォーカスは全グループ、Paths フォーカスは選択グループが対象。同着は短いパス→辞書順、`modified=None` 混在時はパス順にフォールバックする。成功時は `TaskData::SmartMark { marks: Vec<FileRef>, target_paths: Vec<FileRef> }` で対象スコープの既存マークを置き換え、失敗・キャンセル時は変更しない。完了時に `DuplicateSearch` は `Found N duplicate groups`、`SmartMark` は `Smart mark: Marked N file(s)` の成功通知を出す。`DeleteFiles` は `TaskData::Deleted { deleted: Vec<FileRef>, errors }` を返し `Deleted N file(s)` 通知を維持する。
+- Search Results の選択中パスは `search_result_marquee` で `render_scrolling_text` を適用し、`App::marquee_animation_active` / `next_marquee_delay` の tick 対象にする。
 
 ## キャッシュ・状態データ
 
 - 実行時生成物はキャッシュと状態データに分離する。詳細は `docs/cache-storage-design.md`。
 - キャッシュ DB は `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`）の単一 SQLite DB とし、将来のキャッシュも別 DB を増やさずテーブル追加する。`PRAGMA user_version` で管理し、不一致時は disposable 前提で再作成する。
-- `file_metadata` は `path`（scope 付きキー）/ `size` / `modified` / `hash` / `last_used` を持つ。ヒット時は `last_used` を更新し、`modified IS ?` で NULL も一致させる。
+- `file_metadata` は `path`（scope 付きキー）/ `size` / `modified` / `hash` / `hash_algorithm` / `last_used` を持つ（schema v2）。ヒット時は `last_used` を更新し、`modified IS ?` で NULL も一致させる。ハッシュ参照はアルゴリズムも一致させ、v1 などバージョン不一致時は disposable として再作成する。
 - `[cache]` は `max_entries`（既定 100000、0で無制限）、`max_age_days`（既定 90、0で期限なし）。起動時に期限切れ→`(last_used, path)` 昇順の上限超過分を削除し、削除があれば `VACUUM`。実行中は書き込み1024回ごとに期限切れ・上限超過のみ削除する。
 - DB を開けない場合は警告を出して no-op キャッシュで継続し、実行中の読み書き・整理エラーでも一度警告してセッション内はキャッシュを無効化する。重複検出はキャッシュミス扱いで継続する。
 - 接続は `busy_timeout=2s`。旧 `~/.cache/tmado/metadata.db`、`./dd4x_cache.db`、旧 `~/.cache/tmado/onedrive_token.json` は移行・フォールバックしない。macOS の旧 `~/.local/state/tmado/onedrive_token.json` は新パスにトークンが無い場合のみ読み込みフォールバックし、保存は新パスへ行う。
@@ -266,6 +289,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 ## 将来実装の設計（未実装）
 
 - 複数タブ、タブ間転送、`tab://` 仮想ストレージ参照: `docs/tabs-design.md`
+- 重複検出拡張（結果モデル・フィルタ・並列ハッシュ・安全削除・UI）: `docs/duplicates-extension-design.md`
 - 選択・プレビュー UI 共通化、衝突画面の手動プレビュー、重複ビューのプレビュー修正、クロスバックエンド重複検出: `docs/shared-selection-preview-design.md`
 - ActionForm のソースヘッダ表示: `docs/action-form-source-header-design.md`
 - パス値・Action プレースホルダーの仕様: `docs/action-placeholders-design.md`

@@ -20,7 +20,7 @@ pub fn compact_task_title(task: &TaskRecord) -> String {
             let query = truncate_end_width(query, 18);
             format!("Search \"{}\"", query)
         }
-        TaskKind::DeleteFiles { paths } => format!("Delete {} files", paths.len()),
+        TaskKind::DeleteFiles { targets, .. } => format!("Delete {} files", targets.len()),
         TaskKind::SmartMark { groups, criterion } => format!(
             "Smart Mark {} ({} groups, {})",
             groups.iter().map(Vec::len).sum::<usize>(),

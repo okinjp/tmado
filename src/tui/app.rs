@@ -31,12 +31,15 @@ use crate::core::{
     config::{
         ActionConfig, Config, ElevationMode, ImageBackground, ImageScaleMode, PreviewSettings,
     },
-    duplicate::{select_smart_mark_marks, SmartMarkCriterion},
+    duplicate::{
+        select_smart_mark_marks, validate_delete_target, DuplicateEntry, DuplicateGroup,
+        DuplicateValidation, SmartMarkCriterion,
+    },
     local::LocalBackend,
     terminal::TerminalSession,
-    ActionRunner, BackendKind, BackendOperationKind, CopyOptions, DuplicateDetector, FileMetadata,
-    FileOperationArgs, MoveOptions, OperationContext, ProgressUpdate, SearchEngine, StorageBackend,
-    StorageLocation, TaskData,
+    ActionRunner, BackendKind, BackendOperationKind, CopyOptions, DeleteTarget, DuplicateDetector,
+    FileMetadata, FileOperationArgs, FileRef, LocationRegistry, MoveOptions, OperationContext,
+    PathFilter, ProgressUpdate, SearchEngine, StorageBackend, StorageLocation, TaskData,
 };
 use crate::tui::events::PreviewStage;
 use crate::tui::handler::InputControl;
@@ -149,7 +152,7 @@ pub struct ViewSnapshot {
     pub path_selected: Option<usize>,
     pub selected_task_id: Option<TaskId>,
     pub search_results: Vec<PathBuf>,
-    pub duplicates: Vec<(String, Vec<PathBuf>)>,
+    pub duplicates: Vec<DuplicateGroup>,
     pub entries: Vec<FileMetadata>,
     pub slideshow_active: bool,
 }
@@ -225,7 +228,7 @@ pub struct WorkspaceTab {
     pub name_filter: String,
     pub table_state: TableState,
     pub selected_paths: HashSet<PathBuf>,
-    pub marked_paths: HashSet<PathBuf>,
+    pub duplicate_marks: HashMap<FileRef, DuplicateValidation>,
     pub sort_by: SortBy,
     pub sort_direction: SortDirection,
     dirty: bool,
@@ -234,6 +237,7 @@ pub struct WorkspaceTab {
 struct QueuedBackend {
     backend: Arc<dyn StorageBackend>,
     ssh: Option<SshConnectionSpec>,
+    location_id: u64,
 }
 
 struct TabTransfer {
@@ -274,6 +278,7 @@ pub struct App {
     pub path_list_state: ListState,
     pub action_menu_state: ListState,
     pub backend: Arc<dyn StorageBackend>,
+    pub locations: LocationRegistry,
     pub ssh_connection: Option<SshConnectionSpec>,
     pub ssh_home: Option<PathBuf>,
     pub ssh_cli: SshCliOptions,
@@ -289,7 +294,11 @@ pub struct App {
     pub preview_scroll: u16,
     pub duplicate_detector: Arc<DuplicateDetector>,
     pub view_mode: ViewMode,
-    pub duplicates: Vec<(String, Vec<PathBuf>)>,
+    pub duplicates: Vec<DuplicateGroup>,
+    pub duplicate_marks: HashMap<FileRef, DuplicateValidation>,
+    pub duplicate_sort_by: DuplicateSortBy,
+    pub duplicate_sort_direction: SortDirection,
+    pub duplicate_group_filter: String,
     pub search_results: Vec<PathBuf>,
     pub sort_by: SortBy,
     pub sort_direction: SortDirection,
@@ -309,8 +318,7 @@ pub struct App {
     pub theme_set: Option<Arc<ThemeSet>>,
     pub picker: Option<ratatui_image::picker::Picker>,
     pub waiting_to_quit: bool,
-    pub pending_delete_confirm: Option<Vec<PathBuf>>,
-    pub marked_paths: HashSet<PathBuf>,
+    pub pending_delete_confirm: Option<Vec<DeleteTarget>>,
     pub selected_paths: HashSet<PathBuf>,
     pub path_cursor: usize,
     pub path_suggestions: Vec<PathSuggestion>,
@@ -356,6 +364,7 @@ pub struct App {
     pub explorer_marquee: MarqueeState,
     pub duplicate_prefix_marquee: MarqueeState,
     pub duplicate_path_marquee: MarqueeState,
+    pub search_result_marquee: MarqueeState,
     pub activity: Option<ActivityState>,
     pub activity_id: u64,
     pub pending_directory_load: Option<PendingDirectoryLoad>,
@@ -411,6 +420,7 @@ pub enum InputMode {
     Search,
     Path,
     Filter,
+    DuplicateFilter,
     Action,
 }
 
@@ -419,6 +429,13 @@ pub enum SortBy {
     Name,
     Size,
     Date,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum DuplicateSortBy {
+    Count,
+    ReclaimableSize,
+    Hash,
 }
 
 fn truncate_middle_width(text: &str, max_width: usize) -> String {
@@ -997,6 +1014,11 @@ impl App {
             list_state: ListState::default(),
             path_list_state: ListState::default(),
             action_menu_state: ListState::default(),
+            locations: {
+                let mut locations = LocationRegistry::new();
+                locations.insert(1, Arc::clone(&backend), terminal_info.backend.clone());
+                locations
+            },
             backend,
             ssh_connection,
             ssh_home,
@@ -1014,6 +1036,10 @@ impl App {
             duplicate_detector: Arc::new(DuplicateDetector::new(cache)),
             view_mode: ViewMode::Explorer,
             duplicates: Vec::new(),
+            duplicate_marks: HashMap::new(),
+            duplicate_sort_by: DuplicateSortBy::Count,
+            duplicate_sort_direction: SortDirection::Descending,
+            duplicate_group_filter: String::new(),
             search_results: Vec::new(),
             sort_by: SortBy::Name,
             sort_direction: SortDirection::Ascending,
@@ -1042,7 +1068,6 @@ impl App {
             picker: Some(picker),
             waiting_to_quit: false,
             pending_delete_confirm: None,
-            marked_paths: HashSet::new(),
             selected_paths: HashSet::new(),
             action_menu_open: false,
             active_terminal: None,
@@ -1080,6 +1105,7 @@ impl App {
             explorer_marquee: MarqueeState::new(),
             duplicate_prefix_marquee: MarqueeState::new(),
             duplicate_path_marquee: MarqueeState::new(),
+            search_result_marquee: MarqueeState::new(),
             activity: None,
             activity_id: 0,
             pending_directory_load: None,
@@ -1135,7 +1161,7 @@ impl App {
             name_filter: self.name_filter.clone(),
             table_state: self.table_state.clone(),
             selected_paths: self.selected_paths.clone(),
-            marked_paths: self.marked_paths.clone(),
+            duplicate_marks: self.duplicate_marks.clone(),
             sort_by: self.sort_by,
             sort_direction: self.sort_direction,
             dirty: self
@@ -1184,13 +1210,14 @@ impl App {
         self.ssh_connection = tab.ssh_connection;
         self.ssh_home = tab.ssh_home;
         self.terminal_info.backend = tab.backend_label;
+        self.register_current_location();
         self.entries = tab.entries;
         self.directory_entries = tab.directory_entries;
         self.directory_entries_dir = tab.directory_entries_dir;
         self.name_filter = tab.name_filter;
         self.table_state = tab.table_state;
         self.selected_paths = tab.selected_paths;
-        self.marked_paths = tab.marked_paths;
+        self.duplicate_marks = tab.duplicate_marks;
         self.sort_by = tab.sort_by;
         self.sort_direction = tab.sort_direction;
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
@@ -1231,12 +1258,21 @@ impl App {
         Ok(())
     }
 
+    fn register_current_location(&mut self) {
+        self.locations.insert(
+            self.backend_instance_id,
+            Arc::clone(&self.backend),
+            self.terminal_info.backend.clone(),
+        );
+    }
+
     fn remember_queued_backend(&mut self, id: TaskId) {
         self.queued_backends.insert(
             id,
             QueuedBackend {
                 backend: Arc::clone(&self.backend),
                 ssh: self.ssh_connection.clone(),
+                location_id: self.backend_instance_id,
             },
         );
         self.remember_task_origin(id);
@@ -2392,7 +2428,10 @@ impl App {
             && self.focus != Focus::Terminal
             && (self.duplicate_prefix_marquee.is_animating()
                 || self.duplicate_path_marquee.is_animating());
-        status_active || explorer_active || duplicate_active
+        let search_active = self.view_mode == ViewMode::Search
+            && self.focus != Focus::Terminal
+            && self.search_result_marquee.is_animating();
+        status_active || explorer_active || duplicate_active || search_active
     }
 
     fn marquee_modal_open(&self) -> bool {
@@ -2423,7 +2462,12 @@ impl App {
             } else {
                 (None, None)
             };
-        [status, explorer, duplicate_prefix, duplicate_path]
+        let search = if self.view_mode == ViewMode::Search && self.focus != Focus::Terminal {
+            self.search_result_marquee.next_deadline(now, &config)
+        } else {
+            None
+        };
+        [status, explorer, duplicate_prefix, duplicate_path, search]
             .into_iter()
             .flatten()
             .min()
@@ -3420,6 +3464,7 @@ impl App {
         self.ssh_connection = opened.ssh_connection;
         self.ssh_home = opened.ssh_home;
         self.terminal_info.backend = opened.label;
+        self.register_current_location();
         self.active_terminal = None;
         self.recent_paths.clear();
         self.cancel_path_suggestions();
@@ -3780,13 +3825,12 @@ impl App {
                 self.search_results.get(selected).cloned()
             }
             ViewMode::Duplicates => {
-                let group_idx = self.list_state.selected().unwrap_or(0);
-                if let Some((_, paths)) = self.duplicates.get(group_idx) {
-                    let path_idx = self.path_list_state.selected().unwrap_or(0);
-                    paths.get(path_idx).cloned()
-                } else {
-                    None
-                }
+                let group_idx = self.selected_duplicate_group_index()?;
+                let entry_idx = self.path_list_state.selected().unwrap_or(0);
+                self.duplicates
+                    .get(group_idx)
+                    .and_then(|group| group.entries.get(entry_idx))
+                    .map(|entry| entry.file.path.clone())
             }
             ViewMode::Tasks => None,
         }
@@ -3959,12 +4003,19 @@ impl App {
         if let Some(data) = &task.result {
             match data {
                 TaskData::Duplicates(groups) => {
-                    details.push_str(&format!("   {} duplicate groups found.\n", groups.len()));
-                    for (h, p) in groups.iter().take(5) {
+                    let reclaimable: u64 =
+                        groups.iter().map(|group| group.reclaimable_bytes()).sum();
+                    details.push_str(&format!(
+                        "   {} duplicate groups found ({} reclaimable).\n",
+                        groups.len(),
+                        crate::tui::utils::format_size(reclaimable)
+                    ));
+                    for group in groups.iter().take(5) {
                         details.push_str(&format!(
-                            "   - {}...: {} files\n",
-                            &h[..h.len().min(8)],
-                            p.len()
+                            "   - {}...: {} files ({})\n",
+                            group.hash.short(),
+                            group.entries.len(),
+                            crate::tui::utils::format_size(group.reclaimable_bytes())
                         ));
                     }
                     if groups.len() > 5 {
@@ -4025,14 +4076,18 @@ impl App {
                         errors.len()
                     ));
                     for p in deleted.iter().take(10) {
-                        details.push_str(&format!("   - deleted: {}\n", p.display()));
+                        details.push_str(&format!("   - deleted: {}\n", p.path.display()));
                     }
                     if deleted.len() > 10 {
                         details
                             .push_str(&format!("   ... and {} more deleted\n", deleted.len() - 10));
                     }
                     for (p, error) in errors.iter().take(10) {
-                        details.push_str(&format!("   - failed: {}: {}\n", p.display(), error));
+                        details.push_str(&format!(
+                            "   - failed: {}: {}\n",
+                            p.path.display(),
+                            error
+                        ));
                     }
                     if errors.len() > 10 {
                         details
@@ -4042,7 +4097,7 @@ impl App {
                 TaskData::SmartMark { marks, .. } => {
                     details.push_str(&format!("   {} path(s) marked.\n", marks.len()));
                     for p in marks.iter().take(10) {
-                        details.push_str(&format!("   - {}\n", p.display()));
+                        details.push_str(&format!("   - {}\n", p.path.display()));
                     }
                     if marks.len() > 10 {
                         details.push_str(&format!("   ... and {} more marked\n", marks.len() - 10));
@@ -4167,6 +4222,7 @@ impl App {
         self.focus = Focus::Explorer;
         self.slideshow_active = false;
         self.search_results = results;
+        self.search_result_marquee = MarqueeState::new();
         self.preview_last_click = None;
         self.last_click = None;
         if self.search_results.is_empty() {
@@ -4178,14 +4234,16 @@ impl App {
         let _ = self.update_preview().await;
     }
 
-    pub async fn enter_duplicates_view(&mut self, groups: Vec<(String, Vec<PathBuf>)>) {
+    pub async fn enter_duplicates_view(&mut self, groups: Vec<DuplicateGroup>) {
         if self.view_mode != ViewMode::Duplicates {
             self.push_view_snapshot();
         }
         self.duplicates = groups;
+        self.reconcile_duplicate_marks();
         self.view_mode = ViewMode::Duplicates;
         self.focus = Focus::DuplicateGroups;
         self.slideshow_active = false;
+        self.duplicate_group_filter.clear();
         self.list_state.select(Some(0));
         self.path_list_state.select(Some(0));
         self.preview_last_click = None;
@@ -4193,6 +4251,31 @@ impl App {
         self.duplicate_prefix_marquee = MarqueeState::new();
         self.duplicate_path_marquee = MarqueeState::new();
         let _ = self.update_preview().await;
+    }
+
+    fn reconcile_duplicate_marks(&mut self) {
+        let mut valid: HashMap<FileRef, DuplicateValidation> = HashMap::new();
+        for group in &self.duplicates {
+            for entry in &group.entries {
+                valid.insert(
+                    entry.file.clone(),
+                    DuplicateValidation::from_group_entry(group, entry),
+                );
+            }
+        }
+        let before = self.duplicate_marks.len();
+        self.duplicate_marks.retain(|file, validation| {
+            valid.get(file).is_some_and(|current| current == validation)
+        });
+        if self.duplicate_marks.len() < before {
+            self.notify(
+                NotificationLevel::Warning,
+                format!(
+                    "Removed {} stale duplicate mark(s)",
+                    before - self.duplicate_marks.len()
+                ),
+            );
+        }
     }
 
     pub async fn open_path_location(&mut self, path: PathBuf) -> Result<()> {
@@ -5224,7 +5307,7 @@ impl App {
         if self.config.reverse_scroll {
             delta = -delta;
         }
-        let max = self.duplicates.len();
+        let max = self.duplicate_group_indices().len();
         if max == 0 {
             return false;
         }
@@ -5248,11 +5331,9 @@ impl App {
         if self.config.reverse_scroll {
             delta = -delta;
         }
-        let group_idx = self.list_state.selected().unwrap_or(0);
         let paths_len = self
-            .duplicates
-            .get(group_idx)
-            .map(|(_, paths)| paths.len())
+            .selected_duplicate_group()
+            .map(|group| group.entries.len())
             .unwrap_or(0);
         if paths_len == 0 {
             return false;
@@ -5292,14 +5373,12 @@ impl App {
                 if self.focus == Focus::DuplicateGroups {
                     (
                         self.list_state.selected().unwrap_or(0),
-                        self.duplicates.len(),
+                        self.duplicate_group_indices().len(),
                     )
                 } else if self.focus == Focus::DuplicatePaths {
-                    let group_idx = self.list_state.selected().unwrap_or(0);
                     let paths_len = self
-                        .duplicates
-                        .get(group_idx)
-                        .map(|(_, p)| p.len())
+                        .selected_duplicate_group()
+                        .map(|group| group.entries.len())
                         .unwrap_or(0);
                     (self.path_list_state.selected().unwrap_or(0), paths_len)
                 } else {
@@ -5934,17 +6013,123 @@ impl App {
         Ok(())
     }
 
+    pub fn duplicate_group_indices(&self) -> Vec<usize> {
+        let needle = self.duplicate_group_filter.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .duplicates
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| {
+                if needle.is_empty() {
+                    return true;
+                }
+                group.hash.value.to_lowercase().contains(&needle)
+                    || group.entries.iter().any(|entry| {
+                        entry
+                            .file
+                            .path
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains(&needle)
+                            || entry
+                                .display_name
+                                .as_deref()
+                                .is_some_and(|name| name.to_lowercase().contains(&needle))
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        indices.sort_by(|a, b| {
+            let group_a = &self.duplicates[*a];
+            let group_b = &self.duplicates[*b];
+            let primary = match self.duplicate_sort_by {
+                DuplicateSortBy::Count => group_a.entries.len().cmp(&group_b.entries.len()),
+                DuplicateSortBy::ReclaimableSize => group_a
+                    .reclaimable_bytes()
+                    .cmp(&group_b.reclaimable_bytes()),
+                DuplicateSortBy::Hash => group_a.hash.value.cmp(&group_b.hash.value),
+            };
+            let primary = if self.duplicate_sort_direction == SortDirection::Descending {
+                primary.reverse()
+            } else {
+                primary
+            };
+            primary.then_with(|| group_a.hash.value.cmp(&group_b.hash.value))
+        });
+        indices
+    }
+
+    pub fn selected_duplicate_group_index(&self) -> Option<usize> {
+        let view = self.duplicate_group_indices();
+        let row = self.list_state.selected().unwrap_or(0);
+        view.get(row).copied()
+    }
+
+    pub fn selected_duplicate_group(&self) -> Option<&DuplicateGroup> {
+        let index = self.selected_duplicate_group_index()?;
+        self.duplicates.get(index)
+    }
+
+    pub fn selected_duplicate_entry(&self) -> Option<&DuplicateEntry> {
+        let group = self.selected_duplicate_group()?;
+        let index = self.path_list_state.selected().unwrap_or(0);
+        group.entries.get(index)
+    }
+
+    pub fn duplicate_validation_for_file(&self, file: &FileRef) -> Option<DuplicateValidation> {
+        for group in &self.duplicates {
+            if let Some(entry) = group.entries.iter().find(|entry| &entry.file == file) {
+                return Some(DuplicateValidation::from_group_entry(group, entry));
+            }
+        }
+        None
+    }
+
+    pub fn clear_duplicate_marks(&mut self) {
+        self.duplicate_marks.clear();
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+    }
+
+    pub fn set_duplicate_sort(&mut self, by: DuplicateSortBy) {
+        if self.duplicate_sort_by == by {
+            self.duplicate_sort_direction = match self.duplicate_sort_direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => SortDirection::Ascending,
+            };
+        } else {
+            self.duplicate_sort_by = by;
+            self.duplicate_sort_direction = match by {
+                DuplicateSortBy::Count | DuplicateSortBy::ReclaimableSize => {
+                    SortDirection::Descending
+                }
+                DuplicateSortBy::Hash => SortDirection::Ascending,
+            };
+        }
+        self.list_state.select(Some(0));
+        self.path_list_state.select(Some(0));
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+    }
+
+    pub fn set_duplicate_group_filter(&mut self, filter: String) {
+        if self.duplicate_group_filter == filter {
+            return;
+        }
+        self.duplicate_group_filter = filter;
+        self.list_state.select(Some(0));
+        self.path_list_state.select(Some(0));
+        self.explorer_revision = self.explorer_revision.wrapping_add(1);
+    }
+
     pub fn toggle_mark(&mut self) {
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates && self.focus == Focus::DuplicatePaths {
-            let group_idx = self.list_state.selected().unwrap_or(0);
-            let path_idx = self.path_list_state.selected().unwrap_or(0);
-            if let Some((_, paths)) = self.duplicates.get(group_idx) {
-                if let Some(path) = paths.get(path_idx) {
-                    if self.marked_paths.contains(path) {
-                        self.marked_paths.remove(path);
+            if let Some(entry) = self.selected_duplicate_entry().cloned() {
+                if let Some(group) = self.selected_duplicate_group().cloned() {
+                    let validation = DuplicateValidation::from_group_entry(&group, &entry);
+                    if self.duplicate_marks.contains_key(&entry.file) {
+                        self.duplicate_marks.remove(&entry.file);
                     } else {
-                        self.marked_paths.insert(path.clone());
+                        self.duplicate_marks.insert(entry.file, validation);
                     }
                 }
             }
@@ -5963,11 +6148,14 @@ impl App {
     pub fn mark_all_in_group(&mut self) {
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates {
-            let idx = self.list_state.selected().unwrap_or(0);
-            if let Some((_, paths)) = self.duplicates.get(idx) {
-                for p in paths {
-                    self.marked_paths.insert(p.clone());
-                }
+            let Some(group) = self.selected_duplicate_group().cloned() else {
+                return;
+            };
+            for entry in &group.entries {
+                self.duplicate_marks.insert(
+                    entry.file.clone(),
+                    DuplicateValidation::from_group_entry(&group, entry),
+                );
             }
         }
     }
@@ -5975,14 +6163,17 @@ impl App {
     pub fn invert_marks_in_group(&mut self) {
         self.explorer_revision = self.explorer_revision.wrapping_add(1);
         if self.view_mode == ViewMode::Duplicates {
-            let idx = self.list_state.selected().unwrap_or(0);
-            if let Some((_, paths)) = self.duplicates.get(idx) {
-                for p in paths {
-                    if self.marked_paths.contains(p) {
-                        self.marked_paths.remove(p);
-                    } else {
-                        self.marked_paths.insert(p.clone());
-                    }
+            let Some(group) = self.selected_duplicate_group().cloned() else {
+                return;
+            };
+            for entry in &group.entries {
+                if self.duplicate_marks.contains_key(&entry.file) {
+                    self.duplicate_marks.remove(&entry.file);
+                } else {
+                    self.duplicate_marks.insert(
+                        entry.file.clone(),
+                        DuplicateValidation::from_group_entry(&group, entry),
+                    );
                 }
             }
         }
@@ -5996,27 +6187,39 @@ impl App {
             Focus::DuplicateGroups => (
                 self.duplicates
                     .iter()
-                    .map(|(_, paths)| paths.clone())
+                    .map(|group| {
+                        group
+                            .entries
+                            .iter()
+                            .map(|entry| entry.file.clone())
+                            .collect::<Vec<_>>()
+                    })
                     .collect::<Vec<_>>(),
                 "all groups",
             ),
             Focus::DuplicatePaths => {
-                let idx = self.list_state.selected().unwrap_or(0);
-                let Some((_, paths)) = self.duplicates.get(idx) else {
+                let Some(group) = self.selected_duplicate_group() else {
                     return Ok(());
                 };
-                (vec![paths.clone()], "selected group")
+                (
+                    vec![group
+                        .entries
+                        .iter()
+                        .map(|entry| entry.file.clone())
+                        .collect::<Vec<_>>()],
+                    "selected group",
+                )
             }
             _ => return Ok(()),
         };
-        let groups: Vec<Vec<PathBuf>> = groups
+        let groups: Vec<Vec<FileRef>> = groups
             .into_iter()
-            .filter(|paths| paths.len() >= 2)
+            .filter(|group| group.len() >= 2)
             .collect();
         if groups.is_empty() {
             return Ok(());
         }
-        let target_paths: HashSet<PathBuf> = groups.iter().flatten().cloned().collect();
+        let target_paths: HashSet<FileRef> = groups.iter().flatten().cloned().collect();
         if let Some(task) = self.task_manager.tasks().iter().find(|task| {
             task.status.is_active()
                 && matches!(
@@ -6053,21 +6256,46 @@ impl App {
     }
 
     pub async fn delete_marked(&mut self) -> Result<()> {
-        let mut paths: Vec<PathBuf> = self.marked_paths.iter().cloned().collect();
+        let mut targets: Vec<DeleteTarget> = self
+            .duplicate_marks
+            .iter()
+            .map(|(file, validation)| DeleteTarget {
+                file: file.clone(),
+                validation: Some(validation.clone()),
+            })
+            .collect();
         if self.view_mode == ViewMode::Explorer {
-            paths.extend(self.selected_paths.iter().cloned());
+            targets.extend(
+                self.selected_paths
+                    .iter()
+                    .cloned()
+                    .map(|path| DeleteTarget {
+                        file: FileRef::from_backend(
+                            self.backend_instance_id,
+                            self.backend.as_ref(),
+                            path,
+                        ),
+                        validation: None,
+                    }),
+            );
         }
-        paths.sort();
-        paths.dedup();
-        if paths.is_empty() {
+        targets.sort_by(|a, b| {
+            a.file
+                .path
+                .cmp(&b.file.path)
+                .then_with(|| a.file.location.cmp(&b.file.location))
+        });
+        targets.dedup_by(|a, b| a.file == b.file);
+        if targets.is_empty() {
             return Ok(());
         }
+        let target_files: HashSet<FileRef> = targets.iter().map(|t| t.file.clone()).collect();
         if let Some(task) = self.task_manager.tasks().iter().find(|task| {
             task.status.is_active()
                 && matches!(
                     &task.kind,
-                    TaskKind::DeleteFiles { paths: active }
-                        if active.iter().any(|p| paths.contains(p))
+                    TaskKind::DeleteFiles { targets: active, .. }
+                        if active.iter().any(|t| target_files.contains(&t.file))
                 )
         }) {
             self.notify(
@@ -6076,23 +6304,24 @@ impl App {
             );
             return Ok(());
         }
-        self.pending_delete_confirm = Some(paths);
+        self.pending_delete_confirm = Some(targets);
         Ok(())
     }
 
     pub fn confirm_pending_delete(&mut self) {
-        let Some(paths) = self.pending_delete_confirm.take() else {
+        let Some(targets) = self.pending_delete_confirm.take() else {
             return;
         };
-        if paths.is_empty() {
+        if targets.is_empty() {
             return;
         }
+        let target_files: HashSet<FileRef> = targets.iter().map(|t| t.file.clone()).collect();
         if let Some(task) = self.task_manager.tasks().iter().find(|task| {
             task.status.is_active()
                 && matches!(
                     &task.kind,
-                    TaskKind::DeleteFiles { paths: active }
-                        if active.iter().any(|p| paths.contains(p))
+                    TaskKind::DeleteFiles { targets: active, .. }
+                        if active.iter().any(|t| target_files.contains(&t.file))
                 )
         }) {
             self.notify(
@@ -6106,8 +6335,14 @@ impl App {
             .as_ref()
             .map(|s| format!(" on {}", s.display_destination()))
             .unwrap_or_default();
-        let description = format!("Delete {} marked file(s){}", paths.len(), host);
-        if let Err(error) = self.submit_scan_task(TaskKind::DeleteFiles { paths }, description) {
+        let description = format!("Delete {} marked file(s){}", targets.len(), host);
+        if let Err(error) = self.submit_scan_task(
+            TaskKind::DeleteFiles {
+                targets,
+                verify_hash: self.config.duplicates.verify_hash,
+            },
+            description,
+        ) {
             self.notify(NotificationLevel::Error, error.to_string());
         }
     }
@@ -6504,6 +6739,10 @@ impl App {
             .map(|queued| Arc::clone(&queued.backend))
             .unwrap_or_else(|| Arc::clone(&self.backend));
         let queued_ssh = queued.as_ref().and_then(|queued| queued.ssh.clone());
+        let queued_location_id = queued
+            .as_ref()
+            .map(|queued| queued.location_id)
+            .unwrap_or(self.backend_instance_id);
         let detector = Arc::clone(&self.duplicate_detector);
         if let Some(transfer) = self.pending_transfers.remove(&id) {
             let resolver: Option<crate::core::transfer::ConflictResolver> =
@@ -6575,19 +6814,23 @@ impl App {
             return;
         }
         match kind {
-            TaskKind::DuplicateSearch { root } => {
+            TaskKind::DuplicateSearch { root, options } => {
+                let location_id = queued_location_id;
                 spawn_core_task(
                     id,
                     token,
                     event_tx,
                     move |progress_tx, work_token| async move {
-                        let duplicates = detector
-                            .find_duplicates(backend.as_ref(), &root, Some(progress_tx), work_token)
+                        let groups = detector
+                            .find_duplicates(
+                                backend,
+                                location_id,
+                                &root,
+                                &options,
+                                Some(progress_tx),
+                                work_token,
+                            )
                             .await?;
-                        let mut groups: Vec<(String, Vec<PathBuf>)> =
-                            duplicates.into_iter().collect();
-                        groups
-                            .sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
                         Ok(TaskData::Duplicates(groups))
                     },
                 );
@@ -6810,12 +7053,18 @@ impl App {
                     },
                 );
             }
-            TaskKind::DeleteFiles { paths } => {
+            TaskKind::DeleteFiles {
+                targets,
+                verify_hash,
+            } => {
                 let work_token = token.clone();
+                let locations = self.locations.clone();
+                let fallback_location = queued_location_id;
+                let fallback_backend = Arc::clone(&backend);
                 tokio::spawn(async move {
-                    let total = paths.len();
-                    let mut deleted = Vec::new();
-                    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                    let total = targets.len();
+                    let mut deleted: Vec<FileRef> = Vec::new();
+                    let mut errors: Vec<(FileRef, String)> = Vec::new();
                     let _ = event_tx.send(TaskEvent {
                         task_id: id,
                         update: TaskUpdate::Progress(TaskProgress {
@@ -6825,7 +7074,7 @@ impl App {
                             message: format!("Deleting {} file(s)...", total),
                         }),
                     });
-                    for (idx, path) in paths.iter().enumerate() {
+                    for (idx, target) in targets.iter().enumerate() {
                         if work_token.is_cancelled() {
                             break;
                         }
@@ -6835,13 +7084,45 @@ impl App {
                                 phase: "Deleting".to_string(),
                                 current: (idx + 1) as u64,
                                 total: total as u64,
-                                message: format!("Deleting {}", path.display()),
+                                message: format!("Deleting {}", target.file.path.display()),
                             }),
                         });
-                        match backend.delete_file(path).await {
-                            Ok(()) => deleted.push(path.clone()),
+                        let target_backend = match locations.resolve(&target.file) {
+                            Some(location) if location.id == target.file.location => {
+                                Arc::clone(&location.backend)
+                            }
+                            None if target.file.location == fallback_location => {
+                                Arc::clone(&fallback_backend)
+                            }
+                            _ => {
+                                errors.push((
+                                    target.file.clone(),
+                                    format!(
+                                        "Backend location {} is unavailable",
+                                        target.file.location
+                                    ),
+                                ));
+                                continue;
+                            }
+                        };
+                        if let Err(error) = validate_delete_target(
+                            target_backend.as_ref(),
+                            target,
+                            verify_hash,
+                            work_token.clone(),
+                        )
+                        .await
+                        {
+                            if work_token.is_cancelled() {
+                                break;
+                            }
+                            errors.push((target.file.clone(), format!("{:#}", error)));
+                            continue;
+                        }
+                        match target_backend.delete_file(&target.file.path).await {
+                            Ok(()) => deleted.push(target.file.clone()),
                             Err(error) => {
-                                errors.push((path.clone(), format!("{:#}", error)));
+                                errors.push((target.file.clone(), format!("{:#}", error)));
                             }
                         }
                     }
@@ -6859,7 +7140,9 @@ impl App {
                             TaskData::Deleted { deleted, errors } => {
                                 let detail = errors
                                     .iter()
-                                    .map(|(path, error)| format!("{}: {}", path.display(), error))
+                                    .map(|(file, error)| {
+                                        format!("{}: {}", file.path.display(), error)
+                                    })
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 TaskUpdate::Failed {
@@ -6887,7 +7170,7 @@ impl App {
             TaskKind::SmartMark { groups, criterion } => {
                 let work_token = token.clone();
                 tokio::spawn(async move {
-                    let target_paths: Vec<PathBuf> = groups.iter().flatten().cloned().collect();
+                    let target_paths: Vec<FileRef> = groups.iter().flatten().cloned().collect();
                     let total = target_paths.len();
                     let _ = event_tx.send(TaskEvent {
                         task_id: id,
@@ -6900,9 +7183,9 @@ impl App {
                     });
                     let mut modified: HashMap<PathBuf, Option<chrono::DateTime<chrono::Utc>>> =
                         HashMap::new();
-                    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+                    let mut errors: Vec<(FileRef, String)> = Vec::new();
                     if criterion.needs_modified() {
-                        for (idx, path) in target_paths.iter().enumerate() {
+                        for (idx, file) in target_paths.iter().enumerate() {
                             if work_token.is_cancelled() {
                                 break;
                             }
@@ -6919,12 +7202,12 @@ impl App {
                                     ),
                                 }),
                             });
-                            match backend.get_metadata(path).await {
+                            match backend.get_metadata(&file.path).await {
                                 Ok(meta) => {
-                                    modified.insert(path.clone(), meta.modified);
+                                    modified.insert(file.path.clone(), meta.modified);
                                 }
                                 Err(error) => {
-                                    errors.push((path.clone(), format!("{:#}", error)));
+                                    errors.push((file.clone(), format!("{:#}", error)));
                                 }
                             }
                         }
@@ -6947,7 +7230,7 @@ impl App {
                     } else if !errors.is_empty() {
                         let detail = errors
                             .iter()
-                            .map(|(path, error)| format!("{}: {}", path.display(), error))
+                            .map(|(file, error)| format!("{}: {}", file.path.display(), error))
                             .collect::<Vec<_>>()
                             .join("\n");
                         TaskUpdate::Failed {
@@ -6958,7 +7241,22 @@ impl App {
                             data: None,
                         }
                     } else {
-                        let marks = select_smart_mark_marks(&groups, criterion, &modified);
+                        let path_groups: Vec<Vec<PathBuf>> = groups
+                            .iter()
+                            .map(|group| {
+                                group
+                                    .iter()
+                                    .map(|file| file.path.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        let marked_paths =
+                            select_smart_mark_marks(&path_groups, criterion, &modified);
+                        let marks: Vec<FileRef> = target_paths
+                            .iter()
+                            .filter(|file| marked_paths.iter().any(|path| path == &file.path))
+                            .cloned()
+                            .collect();
                         TaskUpdate::Finished {
                             message: format!("Marked {} file(s)", marks.len()),
                             data: Some(TaskData::SmartMark {
@@ -7073,7 +7371,15 @@ impl App {
 
     pub async fn run_duplicate_search(&mut self) -> Result<()> {
         let root = self.current_dir.clone();
-        let kind = TaskKind::DuplicateSearch { root: root.clone() };
+        self.run_duplicate_search_at(root).await
+    }
+
+    pub async fn run_duplicate_search_at(&mut self, root: PathBuf) -> Result<()> {
+        PathFilter::from_duplicate_config(&self.config.duplicates)?;
+        let kind = TaskKind::DuplicateSearch {
+            root: root.clone(),
+            options: self.config.duplicates.clone(),
+        };
         let host = self
             .ssh_connection
             .as_ref()
@@ -7152,7 +7458,7 @@ impl App {
                 name_filter: String::new(),
                 table_state: TableState::default(),
                 selected_paths: HashSet::new(),
-                marked_paths: HashSet::new(),
+                duplicate_marks: HashMap::new(),
                 sort_by,
                 sort_direction,
                 dirty: true,
@@ -7167,13 +7473,14 @@ impl App {
             self.ssh_connection = origin.ssh_connection;
             self.ssh_home = origin.ssh_home;
             self.terminal_info.backend = origin.backend_label;
+            self.register_current_location();
             self.entries.clear();
             self.directory_entries.clear();
             self.directory_entries_dir = None;
             self.name_filter.clear();
             self.table_state = TableState::default();
             self.selected_paths.clear();
-            self.marked_paths.clear();
+            self.duplicate_marks.clear();
             self.explorer_revision = self.explorer_revision.wrapping_add(1);
             self.view_mode = ViewMode::Explorer;
             self.focus = Focus::Explorer;
@@ -7232,7 +7539,7 @@ impl App {
                     name_filter: String::new(),
                     table_state: TableState::default(),
                     selected_paths: HashSet::new(),
-                    marked_paths: HashSet::new(),
+                    duplicate_marks: HashMap::new(),
                     sort_by: self.sort_by,
                     sort_direction: self.sort_direction,
                     dirty: true,
@@ -8281,8 +8588,12 @@ impl App {
             paths.sort();
             return paths;
         }
-        if self.view_mode == ViewMode::Duplicates && !self.marked_paths.is_empty() {
-            let mut paths: Vec<PathBuf> = self.marked_paths.iter().cloned().collect();
+        if self.view_mode == ViewMode::Duplicates && !self.duplicate_marks.is_empty() {
+            let mut paths: Vec<PathBuf> = self
+                .duplicate_marks
+                .keys()
+                .map(|file| file.path.clone())
+                .collect();
             paths.sort();
             return paths;
         }
@@ -9073,18 +9384,22 @@ impl App {
             } => {
                 let completed_set: HashSet<PathBuf> = completed.iter().cloned().collect();
                 if *operation == BackendOperationKind::Delete {
-                    self.marked_paths.retain(|p| !completed_set.contains(p));
+                    self.duplicate_marks
+                        .retain(|file, _| !completed_set.contains(&file.path));
                     self.selected_paths.retain(|p| !completed_set.contains(p));
-                    for (_, paths) in &mut self.duplicates {
-                        paths.retain(|p| !completed_set.contains(p));
+                    for group in &mut self.duplicates {
+                        group
+                            .entries
+                            .retain(|entry| !completed_set.contains(&entry.file.path));
                     }
-                    self.duplicates.retain(|(_, paths)| paths.len() > 1);
+                    self.duplicates.retain(|group| group.entries.len() > 1);
                     self.search_results.retain(|p| !completed_set.contains(p));
                 } else if matches!(
                     operation,
                     BackendOperationKind::Move | BackendOperationKind::Rename
                 ) {
-                    self.marked_paths.retain(|p| !completed_set.contains(p));
+                    self.duplicate_marks
+                        .retain(|file, _| !completed_set.contains(&file.path));
                     self.selected_paths.retain(|p| !completed_set.contains(p));
                 }
                 if !errors.is_empty() {
@@ -9109,14 +9424,19 @@ impl App {
                 self.pending_refresh = true;
             }
             TaskData::Deleted { deleted, .. } => {
-                let deleted_set: HashSet<PathBuf> = deleted.iter().cloned().collect();
-                self.marked_paths.retain(|p| !deleted_set.contains(p));
-                self.selected_paths.retain(|p| !deleted_set.contains(p));
-                for (_, paths) in &mut self.duplicates {
-                    paths.retain(|p| !deleted_set.contains(p));
+                let deleted_files: HashSet<FileRef> = deleted.iter().cloned().collect();
+                let deleted_paths: HashSet<PathBuf> =
+                    deleted.iter().map(|file| file.path.clone()).collect();
+                self.duplicate_marks
+                    .retain(|file, _| !deleted_files.contains(file));
+                self.selected_paths.retain(|p| !deleted_paths.contains(p));
+                for group in &mut self.duplicates {
+                    group
+                        .entries
+                        .retain(|entry| !deleted_files.contains(&entry.file));
                 }
-                self.duplicates.retain(|(_, paths)| paths.len() > 1);
-                self.search_results.retain(|p| !deleted_set.contains(p));
+                self.duplicates.retain(|group| group.entries.len() > 1);
+                self.search_results.retain(|p| !deleted_paths.contains(p));
                 self.pending_refresh = true;
             }
             TaskData::SmartMark {
@@ -9124,10 +9444,12 @@ impl App {
                 target_paths,
             } => {
                 for path in target_paths {
-                    self.marked_paths.remove(path);
+                    self.duplicate_marks.remove(path);
                 }
                 for path in marks {
-                    self.marked_paths.insert(path.clone());
+                    if let Some(validation) = self.duplicate_validation_for_file(path) {
+                        self.duplicate_marks.insert(path.clone(), validation);
+                    }
                 }
                 self.explorer_revision = self.explorer_revision.wrapping_add(1);
             }
@@ -9194,8 +9516,11 @@ impl App {
                                 | BackendOperationKind::Delete
                                 | BackendOperationKind::Rename
                         ) {
-                            tab.selected_paths.retain(|path| !completed.contains(path));
-                            tab.marked_paths.retain(|path| !completed.contains(path));
+                            let completed_set: HashSet<&PathBuf> = completed.iter().collect();
+                            tab.selected_paths
+                                .retain(|path| !completed_set.contains(path));
+                            tab.duplicate_marks
+                                .retain(|file, _| !completed_set.contains(&file.path));
                         }
                     }
                 }

@@ -1,8 +1,17 @@
-use crate::core::{cache::Cache, ProgressUpdate, StorageBackend};
+use crate::core::config::DuplicateConfig;
+use crate::core::walk::{walk_files, FileVisitor, PathFilter};
+use crate::core::{
+    cache::Cache, ContentHash, DeleteTarget, FileIdentity, FileLocationId, FileMetadata, FileRef,
+    ProgressUpdate, StorageBackend,
+};
 use anyhow::Result;
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use futures::stream::{self, StreamExt};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
@@ -31,6 +40,86 @@ impl SmartMarkCriterion {
             SmartMarkCriterion::KeepNewest | SmartMarkCriterion::KeepOldest
         )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateEntry {
+    pub file: FileRef,
+    pub modified: Option<DateTime<Utc>>,
+    pub identity: Option<FileIdentity>,
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub hash: ContentHash,
+    pub size: u64,
+    pub entries: Vec<DuplicateEntry>,
+}
+
+impl DuplicateGroup {
+    pub fn reclaimable_bytes(&self) -> u64 {
+        self.size
+            .saturating_mul(self.entries.len().saturating_sub(1) as u64)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateValidation {
+    pub group_hash: ContentHash,
+    pub size: u64,
+    pub modified: Option<DateTime<Utc>>,
+    pub identity: Option<FileIdentity>,
+}
+
+impl DuplicateValidation {
+    pub fn from_group_entry(group: &DuplicateGroup, entry: &DuplicateEntry) -> Self {
+        Self {
+            group_hash: group.hash.clone(),
+            size: group.size,
+            modified: entry.modified,
+            identity: entry.identity,
+        }
+    }
+
+    pub fn matches_metadata(&self, meta: &FileMetadata, identity: Option<FileIdentity>) -> bool {
+        !meta.is_dir
+            && !meta.is_symlink
+            && meta.size == self.size
+            && meta.modified == self.modified
+            && identity == self.identity
+    }
+}
+
+/// Revalidate a duplicate deletion target before removing it. Metadata
+/// mismatches always block deletion; `verify_hash` additionally re-reads the
+/// content and compares its canonical BLAKE3 hash with the scan result.
+pub async fn validate_delete_target(
+    backend: &dyn StorageBackend,
+    target: &DeleteTarget,
+    verify_hash: bool,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let Some(validation) = &target.validation else {
+        return Ok(());
+    };
+    if cancel.is_cancelled() {
+        anyhow::bail!("Operation cancelled");
+    }
+    let current = backend.get_metadata(&target.file.path).await?;
+    let identity = backend.file_identity(&target.file.path).await?;
+    if !validation.matches_metadata(&current, identity) {
+        anyhow::bail!("file changed since duplicate scan");
+    }
+    if verify_hash {
+        let hash = backend
+            .canonical_hash_cancellable(&target.file.path, cancel)
+            .await?;
+        if hash != validation.group_hash {
+            anyhow::bail!("content changed since duplicate scan");
+        }
+    }
+    Ok(())
 }
 
 fn path_display_width(path: &Path) -> usize {
@@ -99,6 +188,37 @@ pub fn select_smart_mark_marks(
     marks
 }
 
+struct CollectVisitor {
+    files: Vec<FileMetadata>,
+    progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    scanned: u64,
+}
+
+#[async_trait]
+impl FileVisitor for CollectVisitor {
+    async fn visit_file(&mut self, _path: &PathBuf, meta: &FileMetadata) -> Result<()> {
+        self.files.push(meta.clone());
+        self.scanned += 1;
+        if let Some(tx) = &self.progress_tx {
+            if self.scanned % 10 == 0 {
+                let _ = tx.send(ProgressUpdate::Running {
+                    current: self.scanned,
+                    total: 0,
+                    message: format!("Found {} files", self.scanned),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+struct HashedCandidate {
+    meta: FileMetadata,
+    identity: Option<FileIdentity>,
+    scope_id: String,
+    hash: ContentHash,
+}
+
 pub struct DuplicateDetector {
     cache: Cache,
 }
@@ -110,137 +230,223 @@ impl DuplicateDetector {
 
     pub async fn find_duplicates(
         &self,
-        backend: &dyn StorageBackend,
-        root: &PathBuf,
+        backend: Arc<dyn StorageBackend>,
+        location: FileLocationId,
+        root: &Path,
+        options: &DuplicateConfig,
         progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         cancel_token: CancellationToken,
-    ) -> Result<HashMap<String, Vec<PathBuf>>> {
-        let mut size_map: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-        let mut duplicates: HashMap<String, Vec<PathBuf>> = HashMap::new();
-
+    ) -> Result<Vec<DuplicateGroup>> {
+        let filter = PathFilter::from_duplicate_config(options)?;
         if let Some(ref tx) = progress_tx {
             let _ = tx.send(ProgressUpdate::Started("Scanning files...".to_string()));
         }
+        let mut visitor = CollectVisitor {
+            files: Vec::new(),
+            progress_tx: progress_tx.clone(),
+            scanned: 0,
+        };
+        walk_files(backend.as_ref(), root, &filter, &cancel_token, &mut visitor).await?;
+        if cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
 
-        let mut stack = vec![root.clone()];
-        let mut file_count = 0;
-        while let Some(current_path) = stack.pop() {
-            if cancel_token.is_cancelled() {
-                return Ok(HashMap::new());
+        let mut size_map: HashMap<u64, Vec<FileMetadata>> = HashMap::new();
+        for meta in visitor.files {
+            size_map.entry(meta.size).or_default().push(meta);
+        }
+
+        let mut candidates: Vec<(FileMetadata, Option<FileIdentity>, String)> = Vec::new();
+        for (_size, entries) in size_map {
+            if entries.len() < 2 {
+                continue;
             }
-            let entries = backend.list_directory(&current_path).await?;
+            let mut seen_identities = HashSet::new();
+            let mut group_candidates = Vec::new();
             for entry in entries {
-                if entry.is_dir {
-                    // Do not descend into symlinked directories: it can create
-                    // traversal loops (e.g. a symlink pointing to an ancestor).
-                    if !entry.is_symlink {
-                        stack.push(entry.path);
+                if cancel_token.is_cancelled() {
+                    return Ok(Vec::new());
+                }
+                let identity = match backend.file_identity(&entry.path).await {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        log::warn!(
+                            "Duplicate scan skipped identity for {:?}: {}",
+                            entry.path,
+                            error
+                        );
+                        None
                     }
-                } else if !entry.is_symlink {
-                    file_count += 1;
-                    size_map.entry(entry.size).or_default().push(entry.path);
-                    if let Some(ref tx) = progress_tx {
-                        if file_count % 10 == 0 {
-                            let _ = tx.send(ProgressUpdate::Running {
-                                current: file_count,
-                                total: 0,
-                                message: format!("Found {} files", file_count),
-                            });
-                        }
+                };
+                if let Some(identity) = identity {
+                    if !seen_identities.insert(identity) {
+                        continue;
                     }
                 }
+                let scope_id = backend.scope_id_for_path(&entry.path);
+                group_candidates.push((entry, identity, scope_id));
+            }
+            if group_candidates.len() >= 2 {
+                candidates.extend(group_candidates);
             }
         }
 
-        let potential_dupes: Vec<_> = size_map.iter().filter(|(_, p)| p.len() > 1).collect();
-        let total_potential = potential_dupes.len() as u64;
-        let mut processed = 0;
-
-        for (_size, paths) in potential_dupes {
-            if cancel_token.is_cancelled() {
-                return Ok(HashMap::new());
-            }
-            processed += 1;
+        let total_candidates = candidates.len() as u64;
+        if total_candidates > 0 {
             if let Some(ref tx) = progress_tx {
                 let _ = tx.send(ProgressUpdate::Running {
-                    current: processed,
-                    total: total_potential,
-                    message: format!("Hashing files (Group {}/{})", processed, total_potential),
+                    current: 0,
+                    total: total_candidates,
+                    message: format!("Hashing files (0/{})", total_candidates),
                 });
             }
-
-            'paths: for path in paths {
-                if cancel_token.is_cancelled() {
-                    return Ok(HashMap::new());
-                }
-                let scope = backend.scope_id_for_path(path);
-                for attempt in 0..2 {
-                    let meta = match backend.get_metadata(path).await {
+        }
+        let done = Arc::new(AtomicU64::new(0));
+        let concurrency = options.hash_concurrency.max(1);
+        let cache = &self.cache;
+        let cancel = cancel_token.clone();
+        let progress_for_hash = progress_tx.clone();
+        let hashed: Vec<HashedCandidate> = stream::iter(candidates.into_iter().map(
+            |(listing_meta, identity, scope_id)| {
+                let backend = Arc::clone(&backend);
+                let cancel = cancel.clone();
+                let cache = cache;
+                let progress_for_hash = progress_for_hash.clone();
+                let done = Arc::clone(&done);
+                async move {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let path = listing_meta.path.clone();
+                    let current = match backend.get_metadata(&path).await {
                         Ok(meta) => meta,
                         Err(error) => {
                             log::warn!("Duplicate scan skipped metadata for {:?}: {}", path, error);
-                            continue 'paths;
+                            return None;
                         }
                     };
-                    if let Some(cached_hash) =
-                        self.cache
-                            .get_hash_scoped(&scope, path, meta.size, meta.modified)
-                    {
-                        duplicates
-                            .entry(cached_hash)
-                            .or_default()
-                            .push(path.clone());
-                        continue 'paths;
-                    }
-                    let new_hash = match backend
-                        .hash_file_cancellable(path, cancel_token.clone())
-                        .await
-                    {
-                        Ok(hash) => hash,
-                        Err(error) => {
-                            if cancel_token.is_cancelled() {
-                                return Ok(HashMap::new());
+                    let mut hash_value = cache.get_hash_scoped_algorithm(
+                        &scope_id,
+                        &path,
+                        current.size,
+                        current.modified,
+                        "blake3",
+                    );
+                    if hash_value.is_none() {
+                        let hash = match backend
+                            .canonical_hash_cancellable(&path, cancel.clone())
+                            .await
+                        {
+                            Ok(hash) => hash,
+                            Err(error) => {
+                                if cancel.is_cancelled() {
+                                    return None;
+                                }
+                                log::warn!("Duplicate scan skipped {:?}: {}", path, error);
+                                return None;
                             }
-                            log::warn!("Duplicate scan skipped {:?}: {}", path, error);
-                            continue 'paths;
-                        }
-                    };
-                    let after = match backend.get_metadata(path).await {
-                        Ok(after) => after,
-                        Err(error) => {
-                            if attempt == 1 {
+                        };
+                        let after = match backend.get_metadata(&path).await {
+                            Ok(after) => after,
+                            Err(error) => {
                                 log::warn!(
                                     "Duplicate scan skipped metadata after hashing {:?}: {}",
                                     path,
                                     error
                                 );
+                                return None;
                             }
-                            continue;
+                        };
+                        if current.size != after.size || current.modified != after.modified {
+                            log::warn!(
+                                "Duplicate scan skipped {:?}: file changed while hashing",
+                                path
+                            );
+                            return None;
                         }
-                    };
-                    if meta.size == after.size && meta.modified == after.modified {
-                        self.cache.update_hash_scoped(
-                            &scope,
-                            path,
-                            meta.size,
-                            meta.modified,
-                            &new_hash,
+                        cache.update_hash_scoped_algorithm(
+                            &scope_id,
+                            &path,
+                            current.size,
+                            current.modified,
+                            hash.algorithm.label(),
+                            &hash.value,
                         );
-                        duplicates.entry(new_hash).or_default().push(path.clone());
-                        continue 'paths;
+                        hash_value = Some(hash.value);
                     }
-                    if attempt == 1 {
-                        log::warn!(
-                            "Duplicate scan skipped {:?}: file changed while hashing",
-                            path
-                        );
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(tx) = &progress_for_hash {
+                        if finished == total_candidates || finished % 10 == 0 {
+                            let _ = tx.send(ProgressUpdate::Running {
+                                current: finished,
+                                total: total_candidates,
+                                message: format!(
+                                    "Hashing files ({}/{})",
+                                    finished, total_candidates
+                                ),
+                            });
+                        }
                     }
+                    hash_value.map(|value| HashedCandidate {
+                        meta: current,
+                        identity,
+                        scope_id,
+                        hash: ContentHash::blake3(value),
+                    })
                 }
-            }
+            },
+        ))
+        .buffer_unordered(concurrency)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await;
+        if cancel_token.is_cancelled() {
+            return Ok(Vec::new());
         }
 
-        duplicates.retain(|_, p| p.len() > 1);
-        Ok(duplicates)
+        let mut grouped: HashMap<(u64, String), (u64, ContentHash, Vec<DuplicateEntry>)> =
+            HashMap::new();
+        for item in hashed {
+            let key = (item.meta.size, item.hash.value.clone());
+            let file = FileRef {
+                location,
+                scope_id: item.scope_id,
+                path: item.meta.path.clone(),
+            };
+            let entry = DuplicateEntry {
+                file,
+                modified: item.meta.modified,
+                identity: item.identity,
+                display_name: item.meta.display_name.clone(),
+            };
+            grouped
+                .entry(key)
+                .or_insert_with(|| (item.meta.size, item.hash, Vec::new()))
+                .2
+                .push(entry);
+        }
+
+        let mut groups: Vec<DuplicateGroup> = grouped
+            .into_values()
+            .filter_map(|(size, hash, mut entries)| {
+                if entries.len() < 2 {
+                    return None;
+                }
+                entries.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+                Some(DuplicateGroup {
+                    hash,
+                    size,
+                    entries,
+                })
+            })
+            .collect();
+        groups.sort_by(|a, b| {
+            b.entries
+                .len()
+                .cmp(&a.entries.len())
+                .then_with(|| a.hash.value.cmp(&b.hash.value))
+        });
+        Ok(groups)
     }
 }
 
@@ -255,6 +461,10 @@ mod tests {
 
     fn modified_at(seconds: i64) -> Option<DateTime<Utc>> {
         DateTime::from_timestamp(seconds, 0)
+    }
+
+    fn duplicate_config() -> DuplicateConfig {
+        DuplicateConfig::default()
     }
 
     #[test]
@@ -343,7 +553,7 @@ mod tests {
         let db_path = dir.path().join("cache.db");
         let cache = Cache::new(&db_path)?;
         let detector = DuplicateDetector::new(cache);
-        let backend = LocalBackend;
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
 
         let file1 = dir.path().join("file1.txt");
         let file2 = dir.path().join("file2.txt");
@@ -355,16 +565,124 @@ mod tests {
 
         let duplicates = detector
             .find_duplicates(
-                &backend,
-                &dir.path().to_path_buf(),
+                Arc::clone(&backend),
+                1,
+                dir.path(),
+                &duplicate_config(),
                 None,
                 CancellationToken::new(),
             )
             .await?;
 
         assert_eq!(duplicates.len(), 1);
-        let paths = duplicates.values().next().unwrap();
-        assert_eq!(paths.len(), 2);
+        assert_eq!(duplicates[0].entries.len(), 2);
+        assert_eq!(duplicates[0].size, b"duplicate content".len() as u64);
+        assert_eq!(
+            duplicates[0].reclaimable_bytes(),
+            b"duplicate content".len() as u64
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_detector_filters_and_zero_byte() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
+        let detector = DuplicateDetector::new(cache);
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
+        fs::write(dir.path().join("a.txt"), b"same").await?;
+        fs::write(dir.path().join("b.txt"), b"same").await?;
+        fs::write(dir.path().join(".a.txt"), b"same").await?;
+        fs::write(dir.path().join("empty1"), b"").await?;
+        fs::write(dir.path().join("empty2"), b"").await?;
+        fs::write(dir.path().join("skip.tmp"), b"same").await?;
+
+        let groups = detector
+            .find_duplicates(
+                Arc::clone(&backend),
+                1,
+                dir.path(),
+                &duplicate_config(),
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].entries.len(), 3); // a.txt, b.txt, skip.tmp
+        assert!(groups[0]
+            .entries
+            .iter()
+            .all(|entry| entry.file.path.file_name().unwrap() != ".a.txt"));
+
+        let mut exclude = duplicate_config();
+        exclude.exclude_globs = vec!["*.tmp".into()];
+        let groups = detector
+            .find_duplicates(
+                Arc::clone(&backend),
+                1,
+                dir.path(),
+                &exclude,
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].entries.len(), 2);
+
+        let mut include_empty = duplicate_config();
+        include_empty.min_size = 0;
+        let groups = detector
+            .find_duplicates(
+                backend,
+                1,
+                dir.path(),
+                &include_empty,
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(groups
+            .iter()
+            .any(|group| group.size == 0 && group.entries.len() == 2));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_duplicate_detector_collapses_hardlinks() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
+        let detector = DuplicateDetector::new(cache);
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"same").await?;
+        std::fs::hard_link(&a, &b)?;
+        let groups = detector
+            .find_duplicates(
+                Arc::clone(&backend),
+                1,
+                dir.path(),
+                &duplicate_config(),
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(groups.is_empty());
+        let c = dir.path().join("c.txt");
+        fs::write(&c, b"same").await?;
+        let groups = detector
+            .find_duplicates(
+                backend,
+                1,
+                dir.path(),
+                &duplicate_config(),
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].entries.len(), 2);
         Ok(())
     }
 
@@ -372,10 +690,9 @@ mod tests {
     #[tokio::test]
     async fn test_duplicate_detector_skips_symlink_dirs() -> Result<()> {
         let dir = tempdir()?;
-        let db_path = dir.path().join("cache.db");
-        let cache = Cache::new(&db_path)?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
         let detector = DuplicateDetector::new(cache);
-        let backend = LocalBackend;
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
 
         let sub = dir.path().join("sub");
         fs::create_dir(&sub).await?;
@@ -385,33 +702,37 @@ mod tests {
 
         let duplicates = detector
             .find_duplicates(
-                &backend,
-                &dir.path().to_path_buf(),
+                Arc::clone(&backend),
+                1,
+                dir.path(),
+                &duplicate_config(),
                 None,
                 CancellationToken::new(),
             )
             .await?;
 
         assert_eq!(duplicates.len(), 1);
-        assert_eq!(duplicates.values().next().unwrap().len(), 2);
+        assert_eq!(duplicates[0].entries.len(), 2);
         Ok(())
     }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_duplicate_detector_skips_symlink_files() -> Result<()> {
         let dir = tempdir()?;
-        let db_path = dir.path().join("cache.db");
-        let cache = Cache::new(&db_path)?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
         let detector = DuplicateDetector::new(cache);
-        let backend = LocalBackend;
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
         let file1 = dir.path().join("file1.txt");
         let link = dir.path().join("link.txt");
         fs::write(&file1, b"same").await?;
         std::os::unix::fs::symlink(&file1, &link)?;
         let duplicates = detector
             .find_duplicates(
-                &backend,
-                &dir.path().to_path_buf(),
+                backend,
+                1,
+                dir.path(),
+                &duplicate_config(),
                 None,
                 CancellationToken::new(),
             )
@@ -423,16 +744,15 @@ mod tests {
     #[tokio::test]
     async fn test_duplicate_detector_cancellation() -> Result<()> {
         let dir = tempdir()?;
-        let db_path = dir.path().join("cache.db");
-        let cache = Cache::new(&db_path)?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
         let detector = DuplicateDetector::new(cache);
-        let backend = LocalBackend;
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
         fs::write(dir.path().join("a.txt"), b"same").await?;
         fs::write(dir.path().join("b.txt"), b"same").await?;
         let cancel = CancellationToken::new();
         cancel.cancel();
         let duplicates = detector
-            .find_duplicates(&backend, &dir.path().to_path_buf(), None, cancel)
+            .find_duplicates(backend, 1, dir.path(), &duplicate_config(), None, cancel)
             .await?;
         assert!(duplicates.is_empty());
         Ok(())
@@ -445,11 +765,11 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for MutatingBackend {
-        async fn list_directory(&self, path: &PathBuf) -> Result<Vec<crate::core::FileMetadata>> {
+        async fn list_directory(&self, path: &PathBuf) -> Result<Vec<FileMetadata>> {
             LocalBackend.list_directory(path).await
         }
 
-        async fn get_metadata(&self, path: &PathBuf) -> Result<crate::core::FileMetadata> {
+        async fn get_metadata(&self, path: &PathBuf) -> Result<FileMetadata> {
             LocalBackend.get_metadata(path).await
         }
 
@@ -457,12 +777,14 @@ mod tests {
             LocalBackend.calculate_hash(path).await
         }
 
-        async fn hash_file_cancellable(
+        async fn canonical_hash_cancellable(
             &self,
             path: &PathBuf,
             cancel: CancellationToken,
-        ) -> Result<String> {
-            let hash = LocalBackend.hash_file_cancellable(path, cancel).await?;
+        ) -> Result<ContentHash> {
+            let hash = LocalBackend
+                .canonical_hash_cancellable(path, cancel)
+                .await?;
             if path == &self.target && !self.changed.swap(true, Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 fs::write(path, b"zzzz").await?;
@@ -496,14 +818,16 @@ mod tests {
         fs::write(&file2, b"aaaa").await?;
         let cache = Cache::new(&dir.path().join("cache.db"))?;
         let detector = DuplicateDetector::new(cache);
-        let backend = MutatingBackend {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MutatingBackend {
             target: file1,
             changed: AtomicBool::new(false),
-        };
+        });
         let duplicates = detector
             .find_duplicates(
-                &backend,
-                &dir.path().to_path_buf(),
+                backend,
+                1,
+                dir.path(),
+                &duplicate_config(),
                 None,
                 CancellationToken::new(),
             )
@@ -512,6 +836,68 @@ mod tests {
             duplicates.is_empty(),
             "changed file must not be reported from the old hash: {duplicates:?}"
         );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn test_validate_delete_target_checks_metadata_and_optional_hash() -> Result<()> {
+        let dir = tempdir()?;
+        let file = dir.path().join("a.txt");
+        let other = dir.path().join("b.txt");
+        fs::write(&file, b"same").await?;
+        fs::write(&other, b"same").await?;
+        let cache = Cache::new(&dir.path().join("cache.db"))?;
+        let detector = DuplicateDetector::new(cache);
+        let backend: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
+        let groups = detector
+            .find_duplicates(
+                Arc::clone(&backend),
+                1,
+                dir.path(),
+                &duplicate_config(),
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        let group = &groups[0];
+        let entry = group
+            .entries
+            .iter()
+            .find(|entry| entry.file.path == file)
+            .unwrap()
+            .clone();
+        let target = DeleteTarget {
+            file: entry.file.clone(),
+            validation: Some(DuplicateValidation::from_group_entry(group, &entry)),
+        };
+        validate_delete_target(backend.as_ref(), &target, true, CancellationToken::new()).await?;
+
+        // Same size and timestamp: metadata-only validation still accepts the
+        // file, while verify_hash detects the altered content.
+        let original_mtime = std::fs::metadata(&file)?.modified()?;
+        fs::write(&file, b"zzzz").await?;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(original_mtime)?;
+        validate_delete_target(backend.as_ref(), &target, false, CancellationToken::new()).await?;
+        let error =
+            validate_delete_target(backend.as_ref(), &target, true, CancellationToken::new())
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("content changed"));
+        assert!(
+            validate_delete_target(backend.as_ref(), &target, false, CancellationToken::new(),)
+                .await
+                .is_ok()
+        );
+
+        // A size or timestamp change is always rejected.
+        fs::write(&file, b"zzzzz").await?;
+        let error =
+            validate_delete_target(backend.as_ref(), &target, false, CancellationToken::new())
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("file changed"));
         Ok(())
     }
 }

@@ -26,6 +26,7 @@ pub enum ContextMenuAction {
     Refresh,
     KeywordSearch,
     DuplicateSearch,
+    DuplicateSearchFolder,
     GoToPath,
     TaskHistory,
     ConfiguredAction(usize),
@@ -232,6 +233,18 @@ impl ActionMenuComponent {
                 disabled_reason: None,
                 action: ContextMenuAction::DuplicateSearch,
             },
+        ];
+        if entry.is_some_and(|entry| entry.is_dir) {
+            items.push(ContextMenuItem {
+                group: "Tools",
+                label: "Duplicate Search in Folder".to_string(),
+                shortcut: None,
+                enabled: true,
+                disabled_reason: None,
+                action: ContextMenuAction::DuplicateSearchFolder,
+            });
+        }
+        items.extend([
             ContextMenuItem {
                 group: "Tools",
                 label: "Go to Path".to_string(),
@@ -248,7 +261,7 @@ impl ActionMenuComponent {
                 disabled_reason: None,
                 action: ContextMenuAction::TaskHistory,
             },
-        ];
+        ]);
         let elevation_supported = app.backend.capabilities().elevation;
         for (idx, action) in app.config.actions.iter().enumerate() {
             let mut flags = Vec::new();
@@ -409,6 +422,17 @@ impl ActionMenuComponent {
             ContextMenuAction::DuplicateSearch => {
                 app.notify_clear();
                 match app.run_duplicate_search().await {
+                    Ok(()) => Message::Consume,
+                    Err(e) => Message::Error(format!("Search failed: {}", e)),
+                }
+            }
+            ContextMenuAction::DuplicateSearchFolder => {
+                let selected = app.table_state.selected().unwrap_or(0);
+                let Some(root) = app.entries.get(selected).map(|entry| entry.path.clone()) else {
+                    return Ok(Message::Consume);
+                };
+                app.notify_clear();
+                match app.run_duplicate_search_at(root).await {
                     Ok(()) => Message::Consume,
                     Err(e) => Message::Error(format!("Search failed: {}", e)),
                 }

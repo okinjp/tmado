@@ -27,11 +27,11 @@
 ## キャッシュ DB
 
 - SQLite ファイルは `cache.db` の1本のみとし、将来のキャッシュも別 DB を増やさずテーブルとして追加する。
-- スキーマバージョンは `PRAGMA user_version` で管理する。現行バージョンは `1`。
+- スキーマバージョンは `PRAGMA user_version` で管理する。現行バージョンは `2`。
 - バージョン不一致時はキャッシュが disposable である前提で既存テーブルを破棄して再作成する。データ移行は行わない。
 - 接続時に `busy_timeout = 2s` を設定し、複数プロセス起動時の一時的なロック競合を吸収する。
 
-### スキーマ v1
+### スキーマ v2
 
 ```sql
 CREATE TABLE file_metadata (
@@ -39,12 +39,15 @@ CREATE TABLE file_metadata (
     size INTEGER NOT NULL,
     modified TEXT,              -- RFC3339。未取得時は NULL
     hash TEXT NOT NULL,
+    hash_algorithm TEXT NOT NULL, -- 例: "blake3"
     last_used INTEGER NOT NULL  -- Unix 秒。参照・更新時に更新
 );
 CREATE INDEX idx_file_metadata_last_used ON file_metadata(last_used);
 ```
 
 - `modified IS ?` で NULL も一致判定する。
+- ハッシュ参照は `size` / `modified` / `hash_algorithm` が一致する行のみをヒットとする。重複検出は BLAKE3 正規化ハッシュ (`hash_algorithm = "blake3"`) を使用する。
+- v1 からのデータ移行は行わず、バージョン不一致時にテーブルを再作成する（キャッシュは disposable なため）。
 - キャッシュヒット時は `last_used` を現在時刻へ更新する。
 - 書き込み時は同一パスの行を upsert する。
 
@@ -79,6 +82,6 @@ max_age_days = 90      # 0 で期限なし
 ## テスト方針
 
 - パス解決: XDG 優先・空文字フォールバック・HOME フォールバック・解決不能。
-- キャッシュ: 読み書き/scoped キー/NULL modified、旧スキーマの再作成、TTL と件数上限の LRU 削除、ヒット時の `last_used` 更新、開けないパスでの無効化フォールバック。
+- キャッシュ: 読み書き/scoped キー/NULL modified/アルゴリズム別ヒット、旧スキーマの再作成、TTL と件数上限の LRU 削除、ヒット時の `last_used` 更新、開けないパスでの無効化フォールバック。
 - トークン: 保存・読み込みラウンドトリップとUnix権限 `0600`。
 - 設定: `[cache]` の既定値と上書き。

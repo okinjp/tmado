@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod duplicate;
 pub mod file_info;
+pub mod file_ref;
 pub mod image_format;
 pub mod local;
 pub mod onedrive;
@@ -16,6 +17,7 @@ pub mod ssh;
 pub(crate) mod ssh_pty;
 pub mod terminal;
 pub mod transfer;
+pub mod walk;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -27,7 +29,9 @@ use tokio_util::sync::CancellationToken;
 pub use action::ActionRunner;
 pub use duplicate::DuplicateDetector;
 pub use file_info::{FileInfo, FileKind};
+pub use file_ref::{ContentHash, FileIdentity, FileLocationId, FileRef, LocationRegistry};
 pub use search::SearchEngine;
+pub use walk::PathFilter;
 
 /// Optional backend-specific identity used to detect source replacement before
 /// deleting a moved source. Backends without a stable identity return `None`.
@@ -212,9 +216,15 @@ pub struct FileOperationArgs {
     pub overwrite: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteTarget {
+    pub file: FileRef,
+    pub validation: Option<crate::core::duplicate::DuplicateValidation>,
+}
+
 #[derive(Debug, Clone)]
 pub enum TaskData {
-    Duplicates(Vec<(String, Vec<PathBuf>)>),
+    Duplicates(Vec<crate::core::duplicate::DuplicateGroup>),
     Search(Vec<PathBuf>),
     FileOperation {
         operation: BackendOperationKind,
@@ -223,12 +233,12 @@ pub enum TaskData {
         errors: Vec<(PathBuf, String)>,
     },
     Deleted {
-        deleted: Vec<PathBuf>,
-        errors: Vec<(PathBuf, String)>,
+        deleted: Vec<FileRef>,
+        errors: Vec<(FileRef, String)>,
     },
     SmartMark {
-        marks: Vec<PathBuf>,
-        target_paths: Vec<PathBuf>,
+        marks: Vec<FileRef>,
+        target_paths: Vec<FileRef>,
     },
 }
 
@@ -393,6 +403,41 @@ pub trait StorageBackend: Send + Sync {
             anyhow::bail!("Operation cancelled");
         }
         Ok(hash)
+    }
+
+    /// Canonical content hash used for cross-backend duplicate grouping.
+    /// Backends whose native hash is already BLAKE3 should override this;
+    /// the default streams bounded range reads into BLAKE3.
+    async fn canonical_hash_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<ContentHash> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut offset = 0u64;
+        loop {
+            if cancel.is_cancelled() {
+                anyhow::bail!("Operation cancelled");
+            }
+            let chunk = self.read_range(path, offset, 256 * 1024).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            hasher.update(&chunk);
+            offset = offset.saturating_add(chunk.len() as u64);
+        }
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation cancelled");
+        }
+        Ok(ContentHash::blake3(hasher.finalize().to_hex().to_string()))
+    }
+
+    /// Optional stable file identity for hardlink detection.
+    async fn file_identity(&self, _path: &PathBuf) -> Result<Option<FileIdentity>> {
+        Ok(None)
     }
 
     /// Search a file for a byte query without loading the entire file into memory.

@@ -78,7 +78,19 @@ impl Component for DeleteConfirmComponent {
             self.no_rect = None;
             return;
         }
-        let question = format!("Delete {} selected/marked file(s)?", count);
+        let marked_bytes: u64 = paths
+            .iter()
+            .filter_map(|target| target.validation.as_ref().map(|validation| validation.size))
+            .sum();
+        let question = if marked_bytes > 0 {
+            format!(
+                "Delete {} file(s)? ({} duplicate data)",
+                count,
+                crate::tui::utils::format_size(marked_bytes)
+            )
+        } else {
+            format!("Delete {} selected/marked file(s)?", count)
+        };
         let question_area = Rect::new(
             inner.x,
             inner.y,

@@ -44,8 +44,10 @@ src/
     ssh_pty.rs       SFTP pipe と分離した SSH 認証用制御端末
     onedrive.rs      Microsoft Graph バックエンド、OAuth2 デバイスフロー、範囲読み取り検証
     rclone.rs        rclone CLI バックエンド、子プロセス RAII / キャンセル終了
-    duplicate.rs     重複検出（サイズ + BLAKE3 + キャッシュ）
-    search.rs        キーワード検索
+    file_ref.rs      バックエンド非依存の FileRef / ContentHash / LocationRegistry
+    walk.rs          共通ファイル走査と PathFilter（隠し・サイズ・拡張子・glob）
+    duplicate.rs     重複検出（サイズ + BLAKE3 + 並列ハッシュ + キャッシュ + 削除検証）
+    search.rs        キーワード検索（共通 walker を使用）
     cache.rs         SQLite ハッシュキャッシュ、TTL/LRU 整理
     paths.rs         XDG キャッシュ・状態データパス解決
     config.rs        設定読み込み、既定値、初回サンプル生成
@@ -77,6 +79,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 - **TUI**: `ratatui` + `crossterm`。`Component` trait で描画と入力処理を分離し、`App` が画面状態とフォーカスを管理します。
 - **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
 - **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。転送の衝突待ちは共通の通知・Tasks・ステータスバーから開き直せます。
+- **重複検出**: 共通の `FileRef` / `LocationRegistry` / `walk_files` / `PathFilter` を使い、サイズ + BLAKE3（並列・キャッシュ・ハードリンク折りたたみ）で検出します。重複ビューの削除は `DeleteTarget` のスキャン時メタデータ（と任意の再ハッシュ）を再検証してから実行します。設定は `[duplicates]`（既定: hidden 除外 / min_size 1 / max_size 0 / hash_concurrency 2 / verify_hash false）。
 - **タブと転送**: `WorkspaceTab` はバックエンド Arc・場所・一覧・選択を保持し、タスクは開始元タブ ID と backend handle/location を保持します。v0.1.4 では `WORKSPACE_TABS_ENABLED = false` でタブ UI・`Alt` ショートカット・タブクリック・`tab://` を無効化し、タスク復帰は単一タブ内で復元します（タブ有効化は v0.2.0）。`ssh://` / `od://` / `rc://` など URI 宛ての Copy/Move が `core::transfer` コーディネーターを使い、通常パスは従来のバックエンド操作を使います。転送先は Local / SSH / rclone / OneDrive（SharePoint 含む）に対応し、OneDrive は upload session と `deferCommit`、rclone は一時ファイル + `moveto` を使います（原子的 no-clobber の完全保証はありません）。
 - **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。
 - **ランタイムデータ**: キャッシュと認証状態を分離し、XDG ディレクトリ配下へ保存します（後述）。
@@ -125,7 +128,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 
 | データ | パス | 扱い |
 |---|---|---|
-| ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | disposable。削除可 |
+| ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | disposable。schema v2（hash_algorithm 付き）。削除可 |
 | OneDrive トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時: macOS `~/Library/Application Support/tmado/onedrive_token.json`、その他 `~/.local/state/tmado/onedrive_token.json`） | 状態データ。Unix は `0600` |
 
 - 詳細は [`docs/cache-storage-design.md`](docs/cache-storage-design.md) を参照してください。
@@ -227,6 +230,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/action-placeholders-design.md`](docs/action-placeholders-design.md) | パス値・Action プレースホルダー（`source` / `destination` URI・path）の設計 |
 | [`docs/backend-transfer-design.md`](docs/backend-transfer-design.md) | ストレージバックエンド間転送、衝突解決、排他作成・上書き・中止時の制限 |
 | [`docs/duplicates-view-design.md`](docs/duplicates-view-design.md) | 重複排除ビューの Guide・マウス・共通パス表示・SmartMark の判定/スコープ/通知 |
+| [`docs/duplicates-extension-design.md`](docs/duplicates-extension-design.md) | 重複検出の結果モデル・フィルタ・並列ハッシュ・安全削除・UI 拡張・共通走査 |
 | [`docs/hidden-files-toggle-design.md`](docs/hidden-files-toggle-design.md) | Explorer の隠しファイル表示トグル（実行時状態、キャッシュ再構築、UI 表示） |
 | [`docs/shared-selection-preview-design.md`](docs/shared-selection-preview-design.md) | 衝突・重複画面の選択/プレビュー UI 共通化、手動プレビュー、クロスバックエンド重複の将来設計 |
 | [`docs/tabs-design.md`](docs/tabs-design.md) | 複数タブ、タブ間転送、`tab://` 仮想ストレージ参照の将来設計（v0.1.4 では無効） |

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const PRUNE_WRITE_INTERVAL: u64 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,10 +117,11 @@ impl Cache {
                     size INTEGER NOT NULL,
                     modified TEXT,
                     hash TEXT NOT NULL,
+                    hash_algorithm TEXT NOT NULL,
                     last_used INTEGER NOT NULL
                  );
                  CREATE INDEX idx_file_metadata_last_used ON file_metadata(last_used);
-                 PRAGMA user_version = 1;",
+                 PRAGMA user_version = 2;",
             )?;
             conn.execute_batch("VACUUM")?;
         }
@@ -182,20 +183,33 @@ impl Cache {
         modified: Option<DateTime<Utc>>,
         hash: &str,
     ) {
+        self.update_hash_scoped_algorithm(scope, path, size, modified, "blake3", hash);
+    }
+
+    pub fn update_hash_scoped_algorithm(
+        &self,
+        scope: &str,
+        path: &Path,
+        size: u64,
+        modified: Option<DateTime<Utc>>,
+        algorithm: &str,
+        hash: &str,
+    ) {
         let modified_str = modified.map(|m| m.to_rfc3339());
         let key = Self::cache_key(scope, path);
         let now = Utc::now().timestamp();
         let wrote = self
             .with_connection("write", |conn| {
                 conn.execute(
-                    "INSERT INTO file_metadata (path, size, modified, hash, last_used)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO file_metadata (path, size, modified, hash, hash_algorithm, last_used)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(path) DO UPDATE SET
                         size = excluded.size,
                         modified = excluded.modified,
                         hash = excluded.hash,
+                        hash_algorithm = excluded.hash_algorithm,
                         last_used = excluded.last_used",
-                    params![key, size as i64, modified_str, hash, now],
+                    params![key, size as i64, modified_str, hash, algorithm, now],
                 )?;
                 Ok(())
             })
@@ -221,6 +235,17 @@ impl Cache {
         size: u64,
         modified: Option<DateTime<Utc>>,
     ) -> Option<String> {
+        self.get_hash_scoped_algorithm(scope, path, size, modified, "blake3")
+    }
+
+    pub fn get_hash_scoped_algorithm(
+        &self,
+        scope: &str,
+        path: &Path,
+        size: u64,
+        modified: Option<DateTime<Utc>>,
+        algorithm: &str,
+    ) -> Option<String> {
         modified?;
         let modified_str = modified.map(|m| m.to_rfc3339());
         let key = Self::cache_key(scope, path);
@@ -229,16 +254,16 @@ impl Cache {
             let hash: Option<String> = conn
                 .query_row(
                     "SELECT hash FROM file_metadata
-                     WHERE path = ?1 AND size = ?2 AND modified IS ?3",
-                    params![key, size as i64, modified_str],
+                     WHERE path = ?1 AND size = ?2 AND modified IS ?3 AND hash_algorithm = ?4",
+                    params![key, size as i64, modified_str, algorithm],
                     |row| row.get(0),
                 )
                 .optional()?;
             if hash.is_some() {
                 conn.execute(
                     "UPDATE file_metadata SET last_used = ?1
-                     WHERE path = ?2 AND size = ?3 AND modified IS ?4",
-                    params![now, key, size as i64, modified_str],
+                     WHERE path = ?2 AND size = ?3 AND modified IS ?4 AND hash_algorithm = ?5",
+                    params![now, key, size as i64, modified_str, algorithm],
                 )?;
             }
             Ok(hash)

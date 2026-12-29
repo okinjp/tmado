@@ -10,7 +10,7 @@ tmado は Rust で実装されたターミナル向けファイルマネージ�
   - 画像: Sixel / Kitty graphics / iTerm2 / Halfblocks フォールバック、ズーム・パン・スケールモード・背景切替・スライドショー
   - テキスト: シンタックスハイライト
   - アーカイブ: zip / tar / tar.gz / tar.zst / tar.xz / tar.bz2 の内容一覧
-- **重複ファイル検出**: ファイルサイズによるグルーピングと BLAKE3 ハッシュによる検索。SQLite キャッシュで再検索を高速化します。
+- **重複ファイル検出**: ファイルサイズによるグルーピングと BLAKE3 ハッシュによる検索。隠しファイル・サイズ・拡張子・glob フィルタ、ハードリンク折りたたみ、並列ハッシュ、SQLite キャッシュ、削除前のメタデータ / 任意ハッシュ検証に対応します。
 - **キーワード検索**: 現在のディレクトリ以下のファイル内容を検索します。
 - **並列タスク**: 検索・重複検出・ファイル操作・アクション・ターミナルをバックグラウンドで管理し、進捗表示・キャンセル・履歴に対応します。
 - **バックエンド間転送**: Local / SSH / OneDrive / rclone 間で URI 宛ての Copy / Move と衝突解決を利用できます。
@@ -252,7 +252,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **Tab**: フォーカスの切り替え（リスト ↔ プレビュー）
 - **s**: ファイル内容の検索
 - **/**: 現在の一覧をファイル名で絞り込み（キャッシュ済みエントリを対象。追加取得なし）。`Esc` で解除
-- **d**: 現在のディレクトリで重複ファイル検索を開始
+- **d**: 現在のディレクトリで重複ファイル検索を開始（Actions メニューの `Duplicate Search in Folder` で選択中のディレクトリを対象にできます）
 - **e**: 外部エディタで開く。`.`（カレントディレクトリ）を選択している場合は既定シェルを Terminal で開く（Local / SSH のみ）
 - **i**: 選択項目のファイル情報を表示
 - **a**: アクションメニューを表示（削除はメニューの Delete から確認付きで実行できます）
@@ -310,17 +310,23 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **Up / Down**: 現在のフォーカス（Groups / Paths）の行移動
 - **Tab**: フォーカス切替（Groups → Paths → Preview）
 - **Space**: Paths フォーカス時、選択パスのマーク切替
+- **/**: グループをパス / 表示名 / ハッシュでフィルタ（ライブ絞り込み、Enter で確定、Esc で戻す）
+- **z / c / n**: グループを reclaimable size / 件数 / ハッシュでソート（同じキーで昇順・降順切替）
+- **C**: 全マークを解除
 - **A / I**: 選択グループの全マーク / マーク反転
 - **N / O**: SmartMark（最新 / 最古を残す）
 - **L / S**: SmartMark（最長 / 最短パスを残す）
 - SmartMark は Groups フォーカスでは全グループ、Paths フォーカスでは選択グループが対象。グループごとに1件を残し、それ以外をマークする。対象グループの既存マークは置き換える
-- **x**: 全グループのマーク済みファイルを削除（確認あり）
+- **x**: 全グループのマーク済みファイルを削除（確認あり。削除前にスキャン時点の size / modified / identity を再検証し、`[duplicates].verify_hash = true` なら BLAKE3 を再計算して内容変更も拒否する）
 - **Enter / 右矢印**: Paths フォーカス時、選択ファイルの位置へジャンプ
 - **i**: 選択パスのファイル情報
 - **t**: タスク履歴
 - **R / F5**: ディレクトリとプレビューの更新
 - **Esc**: Explorer へ戻る
+- Groups タイトルに表示中の件数、reclaimable 合計、ソート状態を表示する
 - Paths ペインは選択グループの共通祖先パスを `Common:` 行に表示し、各行は相対パスを表示する。長い共通プレフィックスと選択中パスは自動スクロール表示する
+- 検出対象は `[duplicates]` の設定で絞り込めます（既定: 隠しファイル除外、0 バイト除外、並列ハッシュ 2）。ハードリンクは同一ファイルとして1件に折りたたみます
+- マークしたファイルを別の重複検索や削除操作で更新した場合、一致しなくなったマークは自動的に外れます
 - **マウス**: Groups / Paths クリック選択、チェックボックス列クリックでマーク、Paths 行ダブルクリックで位置ジャンプ、Preview クリックでフォーカス・ダブルクリックで Edit、ホイールでホバー中のペインをスクロール（フォーカスは奪わない）
 - 重複検索完了時は `Found N duplicate groups`、SmartMark 完了時は `Smart mark: Marked N file(s)` を通知する
 
@@ -331,6 +337,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **e**: 選択結果を Edit で開く（画像表示中は不可）
 - **Tab**: 一覧 ↔ Preview のフォーカス切替。Preview の **Esc** は一覧へ戻る
 - **Esc（一覧）**: Explorer へ戻る
+- 選択中の長いパスは一覧幅に合わせて自動スクロール表示する
 - Preview は通常の Preview と同じ操作（スクロール、画像ズーム / パン、`n/p`、ダブルクリック Edit、`e` Edit）
 
 #### タスク画面
@@ -407,6 +414,17 @@ show_current = true
 duplicate_preview = true
 image_scale_mode = "FitAll"
 image_background = "Checkerboard"
+
+[duplicates]
+include_hidden = false
+min_size = 1
+max_size = 0
+include_extensions = []
+exclude_extensions = []
+include_globs = []
+exclude_globs = []
+hash_concurrency = 2
+verify_hash = false
 
 [storage.local]
 default_path = "/home/user/Documents"
@@ -530,6 +548,22 @@ marquee_max_cycles = 2
 | `image_background` | `"Checkerboard"` | 画像背景（`None` / `Gray` / `Checkerboard`） |
 | `editor_command` | なし | 外部エディタコマンド。未指定時は `$EDITOR` または `vim` |
 
+### 重複検索設定 (`[duplicates]`)
+
+| キー | 既定値 | 説明 |
+|---|---:|---|
+| `duplicates.include_hidden` | `false` | `.` で始まる隠しファイル・ディレクトリを重複検索に含める |
+| `duplicates.min_size` | `1` | 対象にする最小サイズ（バイト）。`0` で空ファイルも含める |
+| `duplicates.max_size` | `0` | 対象にする最大サイズ（バイト）。`0` で上限なし |
+| `duplicates.include_extensions` | `[]` | 対象拡張子の許可リスト（大文字小文字・先頭 `.` を無視） |
+| `duplicates.exclude_extensions` | `[]` | 対象外にする拡張子 |
+| `duplicates.include_globs` | `[]` | ルート相対パスに一致させる include glob（`*` / `**` / `?` / 文字クラス） |
+| `duplicates.exclude_globs` | `[]` | 除外する exclude glob。各ディレクトリ名位置からの一致も対象 |
+| `duplicates.hash_concurrency` | `2` | 並列ハッシュ worker 数（1 以上） |
+| `duplicates.verify_hash` | `false` | 重複ビューからの削除前に BLAKE3 を再計算して内容を検証する |
+
+`min_size > max_size`（`max_size > 0` のとき）や不正な glob は重複検索開始時にエラーになります。
+
 ### ストレージ設定
 
 | キー | 既定値 | 説明 |
@@ -603,7 +637,7 @@ marquee_max_cycles = 2
 
 ### キャッシュと状態データ
 
-- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）に保存します。削除しても次回起動時に自動再生成されます
+- ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）に保存します。削除しても次回起動時に自動再生成されます。スキーマはアルゴリズム列付きの v2 で、旧 DB は disposable として再作成されます
 - OneDrive トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）に `0600` で保存します
 
 | キー | 既定値 | 説明 |

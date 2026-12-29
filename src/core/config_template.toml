@@ -126,6 +126,18 @@
 # watch_mode = "off"                   # off | auto | inotify | python | poll
 # watch_interval_ms = 1000
 
+# --- Duplicates ---
+# [duplicates]
+# include_hidden = false
+# min_size = 1
+# max_size = 0
+# include_extensions = []
+# exclude_extensions = []
+# include_globs = []
+# exclude_globs = []
+# hash_concurrency = 2
+# verify_hash = false
+
 # --- Actions ---
 # Built-in actions (no configuration needed):
 #   Copy / Move / Delete                  (backend operations; all backends)

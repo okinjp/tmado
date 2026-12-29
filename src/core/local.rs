@@ -317,6 +317,37 @@ impl StorageBackend for LocalBackend {
         Ok(hasher.finalize().to_string())
     }
 
+    async fn canonical_hash_cancellable(
+        &self,
+        path: &PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<crate::core::ContentHash> {
+        Ok(crate::core::ContentHash::blake3(
+            self.hash_file_cancellable(path, cancel).await?,
+        ))
+    }
+
+    async fn file_identity(&self, path: &PathBuf) -> Result<Option<crate::core::FileIdentity>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = path.clone();
+            let identity = tokio::task::spawn_blocking(move || {
+                std::fs::symlink_metadata(&path).map(|meta| crate::core::FileIdentity {
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                })
+            })
+            .await??;
+            Ok(Some(identity))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(None)
+        }
+    }
+
     async fn file_contains(
         &self,
         path: &PathBuf,

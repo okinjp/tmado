@@ -1,7 +1,10 @@
 use crate::tui::app::{App, Focus, ViewMode};
 use crate::tui::components::preview::render_preview_pane;
 use crate::tui::components::{Component, Message};
-use crate::tui::ui::{list_row_at, rect_contains, DoubleClickTracker, LIST_WHEEL_STEP};
+use crate::tui::marquee::{render_scrolling_text, MarqueeConfig};
+use crate::tui::ui::{
+    list_row_at, rect_contains, truncate_end_width, DoubleClickTracker, LIST_WHEEL_STEP,
+};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
@@ -10,6 +13,8 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
+use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 pub struct SearchComponent {
     last_click: DoubleClickTracker,
 }
@@ -58,10 +63,33 @@ impl Component for SearchComponent {
                 inner,
             );
         } else {
+            let now = Instant::now();
+            let marquee_config = MarqueeConfig::from_ui(&app.config.ui);
+            let viewport = main_chunks[0].width.saturating_sub(2) as usize;
+            let selected = app.list_state.selected().unwrap_or(0);
             let items: Vec<ListItem> = app
                 .search_results
                 .iter()
-                .map(|p| ListItem::new(p.display().to_string()))
+                .enumerate()
+                .map(|(index, path)| {
+                    let text = path.display().to_string();
+                    let rendered = if index == selected {
+                        let key = format!("search:{}:{}", text, viewport);
+                        render_scrolling_text(
+                            &mut app.search_result_marquee,
+                            now,
+                            &marquee_config,
+                            key,
+                            &text,
+                            text.width(),
+                            viewport,
+                            truncate_end_width,
+                        )
+                    } else {
+                        truncate_end_width(&text, viewport)
+                    };
+                    ListItem::new(rendered)
+                })
                 .collect();
             f.render_stateful_widget(
                 List::new(items)

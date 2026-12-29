@@ -1,6 +1,6 @@
 # 重複排除ビュー UI・SmartMark 設計
 
-状態: 実装済み。対象は Duplicates ビュー、Guide、SmartMark タスク、関連する共通ヘルパー。
+状態: 実装済み。対象は Duplicates ビュー、Guide、SmartMark タスク、関連する共通ヘルパー。結果モデル・フィルタ・安全削除・並列ハッシュ・UI 拡張の詳細は `docs/duplicates-extension-design.md` を参照。
 
 ## 目的
 
@@ -75,8 +75,8 @@
 
 ### マーク更新とタスク
 
-- `TaskKind::SmartMark { groups: Vec<Vec<PathBuf>>, criterion }` とし、グループごとにキーパーを選ぶ。
-- `TaskData::SmartMark { marks, target_paths }` を返し、成功時は `target_paths` のマークをすべて外してから `marks` を設定する。
+- `TaskKind::SmartMark { groups: Vec<Vec<FileRef>>, criterion }` とし、グループごとにキーパーを選ぶ。
+- `TaskData::SmartMark { marks: Vec<FileRef>, target_paths: Vec<FileRef> }` を返し、成功時は `target_paths` のマークをすべて外してから `marks` を設定する。
   - 失敗・キャンセル時はマークを変更しない。
   - グループ単位実行では他グループのマークを維持する。
 - 同じパスを含む実行中 SmartMark タスクがある場合は起動を拒否する。
@@ -85,7 +85,8 @@
   - `DuplicateSearch`: `Found N duplicate groups`
   - `SmartMark`: `Smart mark: Marked N file(s)`
   - `DeleteFiles`: 既存の `Deleted N file(s)` を維持
-- SmartMark はマークのみを行い、`x` の削除確認後に `DeleteFiles` で削除する。`x` は全グループのマークを対象とする。
+- SmartMark はマークのみを行い、`x` の削除確認後に `TaskKind::DeleteFiles { targets: Vec<DeleteTarget>, verify_hash }` で削除する。`x` は全グループのマークを対象とし、削除前にスキャン時点のメタデータ（と任意でハッシュ）を再検証する。
+- フィルタ・ソート・グループ要約・全マーク解除の詳細は `docs/duplicates-extension-design.md` を参照する。
 
 ## 共通化したコード
 
@@ -103,3 +104,4 @@
 - SmartMark の基準別キーパー選択、全グループ/選択グループのスコープ、同着・`modified=None` のフォールバック、単一グループ除外。
 - SmartMark 成功時の対象スコープのマーク置換、失敗・キャンセル時の非変更、重複起動拒否。
 - `DuplicateSearch` / `SmartMark` 完了通知、`DeleteFiles` 既存通知の維持。
+- フィルタ・ソート・安全削除・Search 結果スクロール等は `docs/duplicates-extension-design.md` のテスト一覧を参照。

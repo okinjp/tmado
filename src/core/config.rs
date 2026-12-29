@@ -48,6 +48,8 @@ pub struct Config {
     #[serde(default = "default_duplicate_preview")]
     pub duplicate_preview: bool,
     #[serde(default)]
+    pub duplicates: DuplicateConfig,
+    #[serde(default)]
     pub image_scale_mode: ImageScaleMode,
     #[serde(default)]
     pub image_background: ImageBackground,
@@ -93,6 +95,55 @@ fn default_cache_max_entries() -> usize {
 }
 fn default_cache_max_age_days() -> u64 {
     90
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DuplicateConfig {
+    #[serde(default = "default_duplicate_include_hidden")]
+    pub include_hidden: bool,
+    #[serde(default = "default_duplicate_min_size")]
+    pub min_size: u64,
+    /// 0 disables the upper size limit.
+    #[serde(default)]
+    pub max_size: u64,
+    #[serde(default)]
+    pub include_extensions: Vec<String>,
+    #[serde(default)]
+    pub exclude_extensions: Vec<String>,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default = "default_duplicate_hash_concurrency")]
+    pub hash_concurrency: usize,
+    #[serde(default)]
+    pub verify_hash: bool,
+}
+
+impl Default for DuplicateConfig {
+    fn default() -> Self {
+        Self {
+            include_hidden: default_duplicate_include_hidden(),
+            min_size: default_duplicate_min_size(),
+            max_size: 0,
+            include_extensions: Vec::new(),
+            exclude_extensions: Vec::new(),
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            hash_concurrency: default_duplicate_hash_concurrency(),
+            verify_hash: false,
+        }
+    }
+}
+
+fn default_duplicate_include_hidden() -> bool {
+    false
+}
+fn default_duplicate_min_size() -> u64 {
+    1
+}
+fn default_duplicate_hash_concurrency() -> usize {
+    2
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -790,6 +841,7 @@ impl Default for Config {
             show_dotdot: true,
             show_current: true,
             duplicate_preview: true,
+            duplicates: DuplicateConfig::default(),
             image_scale_mode: ImageScaleMode::default(),
             image_background: ImageBackground::default(),
             editor_command: None,
@@ -1039,6 +1091,58 @@ mod tests {
         assert_eq!(config.tasks.max_terminals, 6);
         assert_eq!(config.tasks.history_limit, 20);
         assert!(!config.tasks.deduplicate);
+    }
+
+    #[test]
+    fn test_duplicate_config_defaults_and_partial_override() {
+        let config = Config::default();
+        assert!(!config.duplicates.include_hidden);
+        assert_eq!(config.duplicates.min_size, 1);
+        assert_eq!(config.duplicates.max_size, 0);
+        assert!(config.duplicates.include_extensions.is_empty());
+        assert!(config.duplicates.exclude_extensions.is_empty());
+        assert!(config.duplicates.include_globs.is_empty());
+        assert!(config.duplicates.exclude_globs.is_empty());
+        assert_eq!(config.duplicates.hash_concurrency, 2);
+        assert!(!config.duplicates.verify_hash);
+
+        let config: Config = toml::from_str(
+            r#"
+            [duplicates]
+            include_hidden = true
+            min_size = 0
+            max_size = 4096
+            include_extensions = ["jpg", ".PNG"]
+            exclude_extensions = ["tmp"]
+            include_globs = ["**/*.jpg"]
+            exclude_globs = ["*~"]
+            hash_concurrency = 4
+            verify_hash = true
+            "#,
+        )
+        .unwrap();
+        assert!(config.duplicates.include_hidden);
+        assert_eq!(config.duplicates.min_size, 0);
+        assert_eq!(config.duplicates.max_size, 4096);
+        assert_eq!(config.duplicates.include_extensions, vec!["jpg", ".PNG"]);
+        assert_eq!(config.duplicates.exclude_extensions, vec!["tmp"]);
+        assert_eq!(config.duplicates.include_globs, vec!["**/*.jpg"]);
+        assert_eq!(config.duplicates.exclude_globs, vec!["*~"]);
+        assert_eq!(config.duplicates.hash_concurrency, 4);
+        assert!(config.duplicates.verify_hash);
+
+        let partial: Config = toml::from_str("[duplicates]\nmin_size = 10\n").unwrap();
+        assert_eq!(partial.duplicates.min_size, 10);
+        assert_eq!(partial.duplicates.max_size, 0);
+        assert_eq!(partial.duplicates.hash_concurrency, 2);
+    }
+
+    #[test]
+    fn test_sample_config_parses() {
+        let config: Config = toml::from_str(include_str!("../../tmado.toml.sample")).unwrap();
+        assert!(!config.duplicates.include_hidden);
+        assert_eq!(config.duplicates.min_size, 1);
+        assert_eq!(config.storage.local.default_path, PathBuf::from("."));
     }
 
     #[test]
