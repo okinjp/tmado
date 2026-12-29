@@ -9455,9 +9455,12 @@ auto_load = "none"
         )
         .await?;
         app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        let short_len = short_path.display().to_string().len();
+        let needed_viewport = short_len + 6;
+        let terminal_width = ((needed_viewport as f64 / 0.4).ceil() as u16 + 4).max(40);
         app.enter_search_view(vec![long_path, short_path]).await;
         let mut search = SearchComponent::new();
-        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 12))?;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(terminal_width, 12))?;
         terminal.draw(|f| search.draw(f, f.area(), &mut app))?;
         assert!(app.search_result_marquee.is_animating());
         assert!(app.marquee_animation_active());
