@@ -72,8 +72,8 @@ cargo install tmado
 - `SHA256SUMS` で検証できます
 
 ```bash
-# 例: v0.1.9 の amd64 バイナリを取得する場合
-VERSION=0.1.9
+# 例: v0.1.10 の amd64 バイナリを取得する場合
+VERSION=0.1.10
 ARCH=amd64  # arm64 も選択可能
 
 curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
