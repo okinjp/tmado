@@ -72,8 +72,8 @@ cargo install tmado
 - `SHA256SUMS` で検証できます
 
 ```bash
-# 例: v0.1.8 の amd64 バイナリを取得する場合
-VERSION=0.1.8
+# 例: v0.1.9 の amd64 バイナリを取得する場合
+VERSION=0.1.9
 ARCH=amd64  # arm64 も選択可能
 
 curl -LO "https://github.com/okinjp/tmado/releases/download/v${VERSION}/tmado-${VERSION}-linux-${ARCH}.tar.gz"
@@ -585,7 +585,6 @@ marquee_max_cycles = 2
 
 - ハッシュキャッシュは `$XDG_CACHE_HOME/tmado/cache.db`（未設定時は `~/.cache/tmado/cache.db`）に保存します。削除しても次回起動時に自動再生成されます
 - OneDrive トークンは `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時は Linux `~/.local/state/tmado/onedrive_token.json`、macOS `~/Library/Application Support/tmado/onedrive_token.json`）に `0600` で保存します
-- 旧 `metadata.db` やカレントディレクトリの旧 DB は読み込みません
 
 | キー | 既定値 | 説明 |
 |---|---:|---|
