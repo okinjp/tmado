@@ -39,7 +39,7 @@ image = { version = "0.25", default-features = false, features = [
     "qoi", "tga", "tiff", "webp",
 ] }
 # WORKAROUND(#41): 12.x relies on rustix::shm, which is not available on Android.
-ratatui-image = { version = "11.1", default-features = false, features = ["crossterm", "tokio"] }
+ratatui-image = { version = "12.0", default-features = false, features = ["crossterm", "tokio"] }
 notify = "9.0"
 
 tar = "0.4"
